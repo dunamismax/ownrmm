@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pending_seed_key_version AS \"version!\", count(*) AS \"count!\"\n           FROM app.ceremonies\n           WHERE pending_seed_sealed IS NOT NULL\n           GROUP BY pending_seed_key_version\n           ORDER BY pending_seed_key_version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "pending_seed_key_version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      null
+    ]
+  },
+  "hash": "98d2f57df7076a7a2c7b3d00297eb068eb51d299c5d59211e62d86e520462c64"
+}

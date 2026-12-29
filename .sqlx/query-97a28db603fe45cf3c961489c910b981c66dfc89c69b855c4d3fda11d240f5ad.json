@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                          tenant_id,\n                          secret_sealed AS \"secret_sealed!\",\n                          secret_key_version AS \"secret_key_version!\"\n                   FROM app.alert_routes\n                   WHERE secret_sealed IS NOT NULL\n                     AND secret_key_version <> $1\n                     AND ($2::uuid IS NULL OR id > $2)\n                   ORDER BY id\n                   LIMIT $3\n                   FOR NO KEY UPDATE SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "secret_sealed!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "secret_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "secret_key_version!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "secret_key_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "97a28db603fe45cf3c961489c910b981c66dfc89c69b855c4d3fda11d240f5ad"
+}

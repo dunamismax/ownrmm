@@ -1688,6 +1688,97 @@ impl TestDatabase {
         execute_each(&mut admin, statements).await;
         let _ = admin.close().await;
     }
+
+    /// Drops empty schema `app` on an unmigrated throwaway database so `pg_restore --no-owner --no-privileges`
+    /// can restore a `--schema=app` custom dump cleanly (`P6.3a`, `TM-53`).
+    ///
+    /// # Panics
+    ///
+    /// If PostgreSQL refuses the drop.
+    pub async fn drop_app_schema_for_restore(&self) {
+        let mut admin = self.connect_as_superuser(true).await;
+        execute_each(&mut admin, vec!["DROP SCHEMA IF EXISTS app CASCADE".to_owned()]).await;
+        let _ = admin.close().await;
+    }
+
+    /// Seeds both stale (> 30 d sessions/setup tokens, > 24 h ceremonies, with `sa_view_uses`) and
+    /// retained (recent/active) auth rows for server maintenance worker tests (`P6.3a`, `MT-313`, `MT-314`).
+    ///
+    /// # Panics
+    ///
+    /// If any seed statement fails.
+    pub async fn seed_stale_auth_rows(&self, operator_id: &ownrmm_proto::encoding::Id) {
+        let op = operator_id.as_str();
+        let mut admin = self.connect_as_superuser(true).await;
+        let statements = vec![
+            format!(
+                "INSERT INTO app.sessions
+                     (id, operator_id, token_sha256, created_at, expires_at, last_seen_at, step_up_at)
+                 VALUES
+                     ('f0000001-0000-4000-8000-000000000001'::uuid, '{op}'::uuid, decode(repeat('e1', 32), 'hex'),
+                      now() - interval '45 days 12 hours', now() - interval '45 days',
+                      now() - interval '45 days 1 hour', now() - interval '45 days 2 hours'),
+                     ('f0000001-0000-4000-8000-000000000002'::uuid, '{op}'::uuid, decode(repeat('e2', 32), 'hex'),
+                      now() - interval '10 days 12 hours', now() - interval '10 days',
+                      now() - interval '10 days 1 hour', NULL)"
+            ),
+            "INSERT INTO app.sa_view_uses (session_id, view, hour)
+             VALUES
+                 ('f0000001-0000-4000-8000-000000000001'::uuid, 'tenants', date_trunc('hour', now() - interval '45 days 1 hour', 'UTC')),
+                 ('f0000001-0000-4000-8000-000000000002'::uuid, 'tenants', date_trunc('hour', now() - interval '10 days 1 hour', 'UTC'))"
+                .to_owned(),
+            format!(
+                "INSERT INTO app.operator_setup_tokens
+                     (id, operator_id, token_sha256, issued_at, expires_at, spent_at)
+                 VALUES
+                     ('f0000002-0000-4000-8000-000000000001'::uuid, '{op}'::uuid, decode(repeat('f1', 32), 'hex'),
+                      now() - interval '40 days 1 hour', now() - interval '40 days', now() - interval '40 days 30 minutes'),
+                     ('f0000002-0000-4000-8000-000000000002'::uuid, '{op}'::uuid, decode(repeat('f2', 32), 'hex'),
+                      now() - interval '5 days 1 hour', now() - interval '5 days', now() - interval '5 days 30 minutes')"
+            ),
+            format!(
+                "INSERT INTO app.ceremonies
+                     (id, purpose, challenge, browser_sha256, session_id, operator_id, begun_at, expires_at)
+                 VALUES
+                     ('f0000003-0000-4000-8000-000000000001'::uuid, 'step_up', decode(repeat('c1', 32), 'hex'),
+                      decode(repeat('d1', 32), 'hex'), 'f0000001-0000-4000-8000-000000000001'::uuid, '{op}'::uuid,
+                      now() - interval '45 days 1 hour', now() - interval '45 days')"
+            ),
+            "INSERT INTO app.ceremonies
+                 (id, purpose, challenge, browser_sha256, begun_at, expires_at)
+             VALUES
+                 ('f0000003-0000-4000-8000-000000000002'::uuid, 'sign_in', decode(repeat('c2', 32), 'hex'),
+                  decode(repeat('d2', 32), 'hex'), now() - interval '48 hours', now() - interval '47 hours'),
+                 ('f0000003-0000-4000-8000-000000000003'::uuid, 'sign_in', decode(repeat('c3', 32), 'hex'),
+                  decode(repeat('d3', 32), 'hex'), now() - interval '2 hours', now() - interval '1 hour')"
+                .to_owned(),
+        ];
+        execute_each(&mut admin, statements).await;
+        let _ = admin.close().await;
+    }
+
+    /// Returns `(ceremonies, sa_view_uses, sessions, setup_tokens)` row counts for `P6.3a` purge tests.
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn count_auth_tables(&self) -> (i64, i64, i64, i64) {
+        let mut admin = self.connect_as_superuser(true).await;
+        let counts: (i64, i64, i64, i64) = match sqlx::query_as(
+            "SELECT (SELECT count(*) FROM app.ceremonies),
+                    (SELECT count(*) FROM app.sa_view_uses),
+                    (SELECT count(*) FROM app.sessions),
+                    (SELECT count(*) FROM app.operator_setup_tokens)",
+        )
+        .fetch_one(&mut admin)
+        .await
+        {
+            Ok(counts) => counts,
+            Err(error) => panic!("counting auth tables failed: {}", crate::Error::from(error)),
+        };
+        let _ = admin.close().await;
+        counts
+    }
 }
 
 /// Fixture identifiers for [`TestDatabase::seed_pre_0037_rollout_handover`] (`P4.5`).

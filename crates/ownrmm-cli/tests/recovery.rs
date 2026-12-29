@@ -352,3 +352,336 @@ fn tm_33_tm_53_q_48_cli_sealing_anchor_quarantine_withdrawals_and_release() {
         database.destroy().await;
     });
 }
+
+fn pg_restore_into(target_db: &TestDatabase, dump_file: &std::path::Path) {
+    let url = target_db.migration_url();
+    let Some(rest) = url.strip_prefix("postgres://") else {
+        panic!("expected postgres:// URL");
+    };
+    let (before_query, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let Some((authority, db_name)) = before_query.split_once('/') else {
+        panic!("expected database path in URL");
+    };
+    let Some((userinfo, hostport)) = authority.rsplit_once('@') else {
+        panic!("expected userinfo in URL");
+    };
+    let Some((user, password)) = userinfo.split_once(':') else {
+        panic!("expected user:password in URL");
+    };
+    let Some((mut host, port)) = hostport.rsplit_once(':') else {
+        panic!("expected host:port in URL");
+    };
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        if let Some(("host", h)) = pair.split_once('=') {
+            host = h;
+        }
+    }
+    let owner_role = format!("{}_owner", target_db.name());
+    let out = match Command::new("pg_restore")
+        .arg("--no-owner")
+        .arg("--no-privileges")
+        .arg(format!("--role={owner_role}"))
+        .arg("--dbname")
+        .arg(db_name)
+        .arg("--exit-on-error")
+        .arg(dump_file)
+        .env("PGHOST", host)
+        .env("PGPORT", port)
+        .env("PGUSER", user)
+        .env("PGPASSWORD", password)
+        .env("PGDATABASE", db_name)
+        .output()
+    {
+        Ok(out) => out,
+        Err(error) => panic!("pg_restore failed to launch: {error}"),
+    };
+    assert!(
+        out.status.success(),
+        "pg_restore failed (status {:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn p6_3a_mt_310_to_312_cli_sealing_status_reseal_retire_and_distinct_backup_keys() {
+    const K1: &str = "1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+    const K1_K2: &str = "1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a,\
+                         2:7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c";
+    const K2: &str = "2:7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c";
+
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let work = std::env::temp_dir().join(format!("ownrmm-cli-p63a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).expect("work dir");
+
+        // 1. Seed operator TOTP + tenant + job secret under K1.
+        let boot = cli()
+            .args(["bootstrap", "rotate@example.test", "Rotate Admin"])
+            .env("OWNRMM_DATABASE_URL", database.web_url())
+            .env("OWNRMM_SEALING_KEYS", K1)
+            .output()
+            .expect("bootstrap");
+        assert!(boot.status.success(), "{}", String::from_utf8_lossy(&boot.stderr));
+
+        let db = database.connect(2).await;
+        let (admin_op, _) = operator_for_sign_in(&db, "rotate@example.test").await.expect("lookup").expect("admin");
+        let admin_id = admin_op.id;
+        let session_id = Id::from_bytes([0x91; 16]);
+        let mut ptx = PlatformTx::begin(&db).await.expect("ptx");
+        ptx.create_session(&NewSession {
+            id: session_id.clone(),
+            operator: admin_id.clone(),
+            token_sha256: [0x92; 32],
+            created_ms: 1_800_000_000_000,
+            expires_ms: 1_800_043_200_000,
+            step_up_ms: Some(1_800_000_000_000),
+        })
+        .await
+        .expect("session");
+        ptx.commit().await.expect("commit session");
+
+        let view = SuperAdminView::for_session(&db, &admin_id, &session_id).await.expect("view").expect("some");
+        let tenant_id = Id::from_bytes([0x93; 16]);
+        let scope = TenantScope::for_new_tenant(&view, &tenant_id).expect("scope");
+        let mut ttx = scope.begin(&db).await.expect("ttx");
+        ttx.create_tenant("RotateCo", false, &admin_id, 1_800_000_000_100).await.expect("tenant");
+        ttx.commit().await.expect("commit tenant");
+
+        let site_id = Id::from_bytes([0x94; 16]);
+        let device_id = Id::from_bytes([0x95; 16]);
+        let job_id = Id::from_bytes([0x96; 16]);
+        let mut stx = scope.begin(&db).await.expect("stx");
+        stx.lock_tenant(Hold::Exclusive).await.expect("lock tenant");
+        stx.create_site(&site_id, "HQ", 1_800_000_000_110, SITES_PER_TENANT).await.expect("site");
+        stx.commit().await.expect("commit site");
+
+        let mut dtx = scope.begin(&db).await.expect("dtx");
+        dtx.insert_device(&NewDevice {
+            id: device_id.clone(),
+            site: site_id.clone(),
+            public_key: [0x98; 32],
+            enrollment_token: None,
+            enrolled_ms: 1_800_000_000_120,
+            hostname: Some("rot-pc".to_owned()),
+            os_family: None,
+            os_version: None,
+            arch: None,
+            agent_version: None,
+        })
+        .await
+        .expect("device");
+        dtx.commit().await.expect("commit device");
+
+        let parsed_k1 = SealingKeys::parse(K1).expect("k1");
+        let secret_values = BTreeMap::from([("ROTATE_TOKEN".to_owned(), "never-print-this-secret".to_owned())]);
+        let sealed_job = seal_job_secret_env(&parsed_k1, &job_id, [0x97; 24], &secret_values).expect("seal job");
+        let mut jtx = scope.begin(&db).await.expect("jtx");
+        jtx.lock_tenant(Hold::Shared).await.expect("lock");
+        jtx.lock_devices_for_run(std::slice::from_ref(&device_id)).await.expect("lock dev");
+        jtx.enqueue_job(&NewJob {
+            id: job_id.clone(),
+            device: device_id.clone(),
+            author: admin_id.clone(),
+            tenant_script_version: None,
+            global_script_version: None,
+            interpreter: Interpreter::Powershell,
+            body: "Write-Output ok".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            stdin: None,
+            secret_env: vec!["ROTATE_TOKEN".to_owned()],
+            secret_env_sealed: Some(sealed_job),
+            timeout_s: 60,
+            output_cap_bytes: 4096,
+            created_ms: 1_800_000_000_130,
+            expires_ms: 1_800_086_400_130,
+            request_id: None,
+            request_fingerprint: None,
+        })
+        .await
+        .expect("job");
+        jtx.commit().await.expect("commit job");
+
+        // 2. Capture pre-rotation backup (`old.dump`) when PostgreSQL 18 `pg_dump` is available.
+        let has_pg18 = pg_dump_major_version().is_some_and(|major| major >= 18);
+        let old_dump = work.join("old.dump");
+        let old_anchor = work.join("old-anchor.json");
+        if has_pg18 {
+            let snap = cli()
+                .args(["backup", "snapshot", old_dump.to_str().expect("u"), old_anchor.to_str().expect("u")])
+                .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+                .output()
+                .expect("old snapshot");
+            assert!(snap.status.success(), "{}", String::from_utf8_lossy(&snap.stderr));
+        }
+
+        // 3. `sealing status` lists all 5 columns (including zero-count columns) and refuses malformed env.
+        let status = cli()
+            .args(["sealing", "status"])
+            .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+            .env("OWNRMM_SEALING_KEYS", K1_K2)
+            .output()
+            .expect("status");
+        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        let status_out = String::from_utf8_lossy(&status.stdout);
+        for col in [
+            "operator_totp.seed_sealed",
+            "ceremonies.pending_seed_sealed",
+            "jobs.secret_env_sealed",
+            "jobs.statement_salt_sealed",
+            "alert_routes.secret_sealed",
+        ] {
+            assert!(status_out.contains(col), "missing {col} in:\n{status_out}");
+        }
+        assert!(status_out.contains("active=v2") && status_out.contains("v1=1"), "{status_out}");
+        assert!(!status_out.contains("5a5a") && !status_out.contains("7c7c") && !status_out.contains("never-print"));
+
+        let bad_status = cli()
+            .args(["sealing", "status"])
+            .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+            .env("OWNRMM_SEALING_KEYS", "malformed")
+            .output()
+            .expect("bad status");
+        assert_eq!(bad_status.status.code(), Some(2));
+
+        // 4. `sealing check-retire 1` MUST REFUSE before resealing (exit 1) and `check-retire 2` (active) MUST REFUSE.
+        let early = cli()
+            .args(["sealing", "check-retire", "1"])
+            .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+            .env("OWNRMM_SEALING_KEYS", K1_K2)
+            .output()
+            .expect("early retire");
+        assert_eq!(early.status.code(), Some(1));
+        let early_err = String::from_utf8_lossy(&early.stderr);
+        assert!(
+            early_err.contains("operator_totp.seed_sealed") && early_err.contains("jobs.secret_env_sealed"),
+            "{early_err}"
+        );
+        assert!(!early_err.contains("never-print") && !early_err.contains("5a5a") && !early_err.contains("7c7c"));
+
+        let active_retire = cli()
+            .args(["sealing", "check-retire", "2"])
+            .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+            .env("OWNRMM_SEALING_KEYS", K1_K2)
+            .output()
+            .expect("active retire");
+        assert_eq!(active_retire.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&active_retire.stderr).contains("active_key_cannot_be_retired"));
+
+        // Invalid version argument exits 2.
+        let bad_ver = cli()
+            .args(["sealing", "check-retire", "01"])
+            .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+            .env("OWNRMM_SEALING_KEYS", K1_K2)
+            .output()
+            .expect("bad ver");
+        assert_eq!(bad_ver.status.code(), Some(2));
+
+        // 5. Interruptible reseal: `--batch-size 1 --max-rows 1` updates 1 row, leaves 1 row on v1!
+        let part1 = cli()
+            .args(["sealing", "reseal", "--batch-size", "1", "--max-rows", "1"])
+            .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+            .env("OWNRMM_SEALING_KEYS", K1_K2)
+            .output()
+            .expect("part1");
+        assert!(part1.status.success(), "{}", String::from_utf8_lossy(&part1.stderr));
+        let p1_out = String::from_utf8_lossy(&part1.stdout);
+        assert!(p1_out.contains("rows_resealed=1") && p1_out.contains("remaining_values=1"), "{p1_out}");
+
+        // Still refuses retiring v1 mid-rotation!
+        let mid_retire = cli()
+            .args(["sealing", "check-retire", "1"])
+            .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+            .env("OWNRMM_SEALING_KEYS", K1_K2)
+            .output()
+            .expect("mid retire");
+        assert_eq!(mid_retire.status.code(), Some(1));
+
+        // 6. Resume reseal without `--max-rows`: completes remaining row, exits 0!
+        let part2 = cli()
+            .args(["sealing", "reseal", "--batch-size", "1"])
+            .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+            .env("OWNRMM_SEALING_KEYS", K1_K2)
+            .output()
+            .expect("part2");
+        assert!(part2.status.success(), "{}", String::from_utf8_lossy(&part2.stderr));
+        let p2_out = String::from_utf8_lossy(&part2.stdout);
+        assert!(p2_out.contains("rows_resealed=1") && p2_out.contains("remaining_values=0"), "{p2_out}");
+        assert!(!p2_out.contains("never-print") && !p2_out.contains("5a5a") && !p2_out.contains("7c7c"));
+
+        // 7. `check-retire 1` NOW PASSES under BOTH K1_K2 and idempotently under K2 alone!
+        for keys_env in [K1_K2, K2] {
+            let ok_retire = cli()
+                .args(["sealing", "check-retire", "1"])
+                .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+                .env("OWNRMM_SEALING_KEYS", keys_env)
+                .output()
+                .expect("ok retire");
+            assert!(ok_retire.status.success(), "{}", String::from_utf8_lossy(&ok_retire.stderr));
+        }
+
+        // 8. Capture post-rotation backup (`new.dump`), restore BOTH dumps into separate scratch DBs, and verify:
+        //    - old.dump verifies under K1 and FAILS with `missing_key_version` under K2 alone!
+        //    - new.dump verifies under K2 alone!
+        if has_pg18 {
+            let new_dump = work.join("new.dump");
+            let new_anchor = work.join("new-anchor.json");
+            let snap_new = cli()
+                .args(["backup", "snapshot", new_dump.to_str().expect("u"), new_anchor.to_str().expect("u")])
+                .env("OWNRMM_MIGRATION_DATABASE_URL", database.migration_url())
+                .output()
+                .expect("new snapshot");
+            assert!(snap_new.status.success(), "{}", String::from_utf8_lossy(&snap_new.stderr));
+
+            let Some(old_scratch) = TestDatabase::create_unmigrated().await else { return };
+            old_scratch.drop_app_schema_for_restore().await;
+            pg_restore_into(&old_scratch, &old_dump);
+
+            let old_with_k1 = cli()
+                .args(["sealing", "verify"])
+                .env("OWNRMM_MIGRATION_DATABASE_URL", old_scratch.migration_url())
+                .env("OWNRMM_SEALING_KEYS", K1)
+                .output()
+                .expect("old k1");
+            assert!(old_with_k1.status.success(), "{}", String::from_utf8_lossy(&old_with_k1.stderr));
+            assert!(String::from_utf8_lossy(&old_with_k1.stdout).contains("2 rows checked, 0 failures"));
+
+            let old_with_k2 = cli()
+                .args(["sealing", "verify"])
+                .env("OWNRMM_MIGRATION_DATABASE_URL", old_scratch.migration_url())
+                .env("OWNRMM_SEALING_KEYS", K2)
+                .output()
+                .expect("old k2");
+            assert_eq!(old_with_k2.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&old_with_k2.stderr).contains("missing_key_version"));
+            old_scratch.destroy().await;
+
+            let Some(new_scratch) = TestDatabase::create_unmigrated().await else { return };
+            new_scratch.drop_app_schema_for_restore().await;
+            pg_restore_into(&new_scratch, &new_dump);
+
+            let new_with_k2 = cli()
+                .args(["sealing", "verify"])
+                .env("OWNRMM_MIGRATION_DATABASE_URL", new_scratch.migration_url())
+                .env("OWNRMM_SEALING_KEYS", K2)
+                .output()
+                .expect("new k2");
+            assert!(new_with_k2.status.success(), "{}", String::from_utf8_lossy(&new_with_k2.stderr));
+            assert!(String::from_utf8_lossy(&new_with_k2.stdout).contains("2 rows checked, 0 failures"));
+
+            let new_audit = cli()
+                .args(["audit", "verify", "--anchor", new_anchor.to_str().expect("u")])
+                .env("OWNRMM_MIGRATION_DATABASE_URL", new_scratch.migration_url())
+                .output()
+                .expect("new audit");
+            assert!(new_audit.status.success(), "{}", String::from_utf8_lossy(&new_audit.stderr));
+            new_scratch.destroy().await;
+        }
+
+        let _ = std::fs::remove_dir_all(&work);
+        db.close().await;
+        database.destroy().await;
+    });
+}

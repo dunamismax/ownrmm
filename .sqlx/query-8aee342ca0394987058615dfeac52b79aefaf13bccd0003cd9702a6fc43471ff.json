@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT seed_key_version AS \"version!\", count(*) AS \"count!\"\n           FROM app.operator_totp\n           GROUP BY seed_key_version\n           ORDER BY seed_key_version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "operator_totp",
+            "name": "seed_key_version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "8aee342ca0394987058615dfeac52b79aefaf13bccd0003cd9702a6fc43471ff"
+}

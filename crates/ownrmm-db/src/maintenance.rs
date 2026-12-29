@@ -4,8 +4,9 @@
 //! transaction; pre-reopen restore quarantine, host withdrawals and retention reconciliation (MT-111, PR-148,
 //! Q-56, TM-53) run as the migration role becoming the owner before listeners reopen.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::time::Duration;
 
 use ownrmm_proto::audit::{AuditActor, AuditChain, ChainError, ChainVerifier};
 use ownrmm_proto::encoding::Id;
@@ -13,6 +14,7 @@ use ownrmm_proto::json::Value;
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::types::Uuid;
 use sqlx::{Connection, Postgres, Transaction};
+use zeroize::Zeroizing;
 
 use crate::audit::{self, AuditRecord, ChainHead, Row};
 use crate::convert;
@@ -627,6 +629,29 @@ impl SealedColumnsReport {
     }
 }
 
+fn open_sealed_row(
+    keys: &SealingKeys,
+    place: SealedPlace,
+    row_id: Uuid,
+    bytes: Vec<u8>,
+    key_version: i32,
+) -> Result<Zeroizing<Vec<u8>>, SealedColumnFailure> {
+    let id = convert::id(row_id);
+    let Ok(version) = u32::try_from(key_version) else {
+        return Err(SealedColumnFailure { column: place.column_name(), row_id: id, key_version, missing_key: true });
+    };
+    if !keys.has_version(version) {
+        return Err(SealedColumnFailure { column: place.column_name(), row_id: id, key_version, missing_key: true });
+    }
+    let sealed = Sealed { key_version: version, bytes };
+    keys.open(place, &id, &sealed).map(Zeroizing::new).map_err(|_| SealedColumnFailure {
+        column: place.column_name(),
+        row_id: id,
+        key_version,
+        missing_key: false,
+    })
+}
+
 fn check_sealed_row(
     keys: &SealingKeys,
     place: SealedPlace,
@@ -635,29 +660,20 @@ fn check_sealed_row(
     key_version: i32,
     failures: &mut Vec<SealedColumnFailure>,
 ) {
-    let id = convert::id(row_id);
-    let Ok(version) = u32::try_from(key_version) else {
-        failures.push(SealedColumnFailure { column: place.column_name(), row_id: id, key_version, missing_key: true });
-        return;
-    };
-    if !keys.has_version(version) {
-        failures.push(SealedColumnFailure { column: place.column_name(), row_id: id, key_version, missing_key: true });
-        return;
-    }
-    let sealed = Sealed { key_version: version, bytes };
-    // Immediately discard plaintext: verification confirms key availability and AEAD integrity only.
-    if keys.open(place, &id, &sealed).is_err() {
-        failures.push(SealedColumnFailure { column: place.column_name(), row_id: id, key_version, missing_key: false });
+    // Wrap decrypted plaintext in Zeroizing and drop immediately: verification confirms key availability and
+    // AEAD integrity only (`TM-34`, `MT-310`).
+    match open_sealed_row(keys, place, row_id, bytes, key_version) {
+        Ok(plaintext) => drop(plaintext),
+        Err(failure) => failures.push(failure),
     }
 }
 
+fn zeroed_sealed_counts() -> BTreeMap<&'static str, u64> {
+    SealedPlace::ALL.iter().map(|place| (place.column_name(), 0u64)).collect()
+}
+
 async fn verify_sealed_columns_in_tx(tx: &mut PgConnection, keys: &SealingKeys) -> Result<SealedColumnsReport, Error> {
-    let mut checked = BTreeMap::from([
-        (SealedPlace::OperatorTotpSeed.column_name(), 0u64),
-        (SealedPlace::CeremonyPendingSeed.column_name(), 0u64),
-        (SealedPlace::JobSecretEnv.column_name(), 0u64),
-        (SealedPlace::AlertRouteSecret.column_name(), 0u64),
-    ]);
+    let mut checked = zeroed_sealed_counts();
     let mut failures = Vec::new();
 
     // 1. operator_totp.seed_sealed
@@ -873,6 +889,839 @@ pub fn verify_sealed_columns_blocking(url: &str, keys: &SealingKeys) -> Result<S
         .build()
         .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
         .block_on(verify_sealed_columns(url, keys))
+}
+
+/// Default batch size for [`reseal_sealed_columns`] (`MT-311`).
+pub const DEFAULT_RESEAL_BATCH_SIZE: u32 = 100;
+
+/// Maximum batch size for [`reseal_sealed_columns`] (`MT-311`).
+pub const MAX_RESEAL_BATCH_SIZE: u32 = 1_000;
+
+/// Per-column distribution of sealing key versions across schema `app` (`MT-310`, `MT-312`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealingStatusReport {
+    /// For every column in [`SealedPlace::ALL`], counts of non-null sealed rows grouped by `key_version`.
+    pub columns: BTreeMap<&'static str, BTreeMap<i32, u64>>,
+}
+
+impl SealingStatusReport {
+    /// Total non-null sealed values across all columns in [`SealedPlace::ALL`].
+    #[must_use]
+    pub fn total_rows(&self) -> u64 {
+        self.columns.values().flat_map(|by_ver| by_ver.values().copied()).sum()
+    }
+
+    /// Columns that currently hold at least one row sealed under `version`.
+    #[must_use]
+    pub fn rows_for_version(&self, version: i32) -> BTreeMap<&'static str, u64> {
+        let mut out = BTreeMap::new();
+        for (&column, by_ver) in &self.columns {
+            if let Some(&count) = by_ver.get(&version)
+                && count > 0
+            {
+                out.insert(column, count);
+            }
+        }
+        out
+    }
+
+    /// Columns that currently hold at least one row whose key version differs from `target_version`.
+    #[must_use]
+    pub fn rows_not_on_version(&self, target_version: i32) -> BTreeMap<&'static str, u64> {
+        let mut out = zeroed_sealed_counts();
+        for (&column, by_ver) in &self.columns {
+            let count: u64 = by_ver.iter().filter(|&(&ver, _)| ver != target_version).map(|(_, &n)| n).sum();
+            out.insert(column, count);
+        }
+        out
+    }
+}
+
+async fn sealing_key_status_in_tx(tx: &mut PgConnection) -> Result<SealingStatusReport, Error> {
+    let mut columns: BTreeMap<&'static str, BTreeMap<i32, u64>> =
+        SealedPlace::ALL.iter().map(|place| (place.column_name(), BTreeMap::new())).collect();
+
+    let totp = sqlx::query!(
+        r#"SELECT seed_key_version AS "version!", count(*) AS "count!"
+           FROM app.operator_totp
+           GROUP BY seed_key_version
+           ORDER BY seed_key_version"#
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in totp {
+        let entry = columns.entry(SealedPlace::OperatorTotpSeed.column_name()).or_default();
+        entry.insert(row.version, convert::unsigned(row.count)?);
+    }
+
+    let ceremonies = sqlx::query!(
+        r#"SELECT pending_seed_key_version AS "version!", count(*) AS "count!"
+           FROM app.ceremonies
+           WHERE pending_seed_sealed IS NOT NULL
+           GROUP BY pending_seed_key_version
+           ORDER BY pending_seed_key_version"#
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in ceremonies {
+        let entry = columns.entry(SealedPlace::CeremonyPendingSeed.column_name()).or_default();
+        entry.insert(row.version, convert::unsigned(row.count)?);
+    }
+
+    let jobs_env = sqlx::query!(
+        r#"SELECT secret_key_version AS "version!", count(*) AS "count!"
+           FROM app.jobs
+           WHERE secret_env_sealed IS NOT NULL
+           GROUP BY secret_key_version
+           ORDER BY secret_key_version"#
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in jobs_env {
+        let entry = columns.entry(SealedPlace::JobSecretEnv.column_name()).or_default();
+        entry.insert(row.version, convert::unsigned(row.count)?);
+    }
+
+    let jobs_salt = sqlx::query!(
+        r#"SELECT secret_key_version AS "version!", count(*) AS "count!"
+           FROM app.jobs
+           WHERE statement_salt_sealed IS NOT NULL
+           GROUP BY secret_key_version
+           ORDER BY secret_key_version"#
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in jobs_salt {
+        let entry = columns.entry(SealedPlace::JobStatementSalt.column_name()).or_default();
+        entry.insert(row.version, convert::unsigned(row.count)?);
+    }
+
+    let routes = sqlx::query!(
+        r#"SELECT secret_key_version AS "version!", count(*) AS "count!"
+           FROM app.alert_routes
+           WHERE secret_sealed IS NOT NULL
+           GROUP BY secret_key_version
+           ORDER BY secret_key_version"#
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in routes {
+        let entry = columns.entry(SealedPlace::AlertRouteSecret.column_name()).or_default();
+        entry.insert(row.version, convert::unsigned(row.count)?);
+    }
+
+    Ok(SealingStatusReport { columns })
+}
+
+/// Reports per-column sealing key version counts across every column in [`SealedPlace::ALL`] in one
+/// `REPEATABLE READ READ ONLY` transaction (`MT-310`, `MT-312`).
+///
+/// # Errors
+///
+/// A database error.
+pub async fn sealing_key_status(url: &str) -> Result<SealingStatusReport, Error> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    sealing_key_status_with(options).await
+}
+
+pub(crate) async fn sealing_key_status_with(options: PgConnectOptions) -> Result<SealingStatusReport, Error> {
+    let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+    let mut tx = connection.begin().await?;
+    sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
+    let report = sealing_key_status_in_tx(&mut tx).await?;
+    tx.rollback().await?;
+    connection.close().await?;
+    Ok(report)
+}
+
+/// [`sealing_key_status`] for `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`sealing_key_status`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn sealing_key_status_blocking(url: &str) -> Result<SealingStatusReport, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(sealing_key_status(url))
+}
+
+/// Result of checking whether a sealing key version can safely be removed from live `OWNRMM_SEALING_KEYS`
+/// (`MT-312`, `TM-34`, `TM-53`, `R-13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetireCheckReport {
+    /// Key version evaluated for retirement.
+    pub version: u32,
+    /// `true` when `version` is currently the active (highest) key in `OWNRMM_SEALING_KEYS`.
+    pub is_active_key: bool,
+    /// `true` when removing `version` leaves zero keys in `OWNRMM_SEALING_KEYS`.
+    pub would_leave_no_keys: bool,
+    /// Non-empty columns still holding rows sealed under `version`.
+    pub blocking_rows: BTreeMap<&'static str, u64>,
+    /// Full verification across all five sealed columns under `keys.without_version(version)` when non-empty.
+    pub verification_without_key: Option<SealedColumnsReport>,
+}
+
+impl RetireCheckReport {
+    /// `true` iff `version` is not active, removing it leaves at least one key, zero rows across all five
+    /// sealed columns reference `version`, and every non-null sealed row opens without `version`.
+    #[must_use]
+    pub fn can_retire(&self) -> bool {
+        !self.is_active_key
+            && !self.would_leave_no_keys
+            && self.blocking_rows.is_empty()
+            && self.verification_without_key.as_ref().is_some_and(SealedColumnsReport::is_ok)
+    }
+}
+
+/// Checks in one `REPEATABLE READ READ ONLY` transaction whether `version` can be retired from live
+/// `OWNRMM_SEALING_KEYS` (`MT-312`). Refuses if `version` is active, leaves zero keys, is still referenced
+/// by any row in any of the five sealed columns, or if any sealed row fails to open without `version`.
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] when `version == 0` or exceeds `i32::MAX`, or a database error.
+pub async fn check_sealing_key_retire(url: &str, keys: &SealingKeys, version: u32) -> Result<RetireCheckReport, Error> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    check_sealing_key_retire_with(options, keys, version).await
+}
+
+pub(crate) async fn check_sealing_key_retire_with(
+    options: PgConnectOptions,
+    keys: &SealingKeys,
+    version: u32,
+) -> Result<RetireCheckReport, Error> {
+    let version_i32 = i32::try_from(version)
+        .ok()
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| Error::new(ErrorKind::Invalid, "sealing key version must be between 1 and 999999999"))?;
+    let is_active_key = version == keys.current_version();
+    let reduced = keys.without_version(version);
+    let would_leave_no_keys = reduced.is_none();
+
+    let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+    let mut tx = connection.begin().await?;
+    sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
+
+    let status = sealing_key_status_in_tx(&mut tx).await?;
+    let blocking_rows = status.rows_for_version(version_i32);
+    let verification_without_key = match &reduced {
+        Some(reduced_keys) => Some(verify_sealed_columns_in_tx(&mut tx, reduced_keys).await?),
+        None => None,
+    };
+
+    tx.rollback().await?;
+    connection.close().await?;
+
+    Ok(RetireCheckReport { version, is_active_key, would_leave_no_keys, blocking_rows, verification_without_key })
+}
+
+/// [`check_sealing_key_retire`] for `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`check_sealing_key_retire`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn check_sealing_key_retire_blocking(
+    url: &str,
+    keys: &SealingKeys,
+    version: u32,
+) -> Result<RetireCheckReport, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(check_sealing_key_retire(url, keys, version))
+}
+
+/// Options controlling one online, interruptible resealing run (`MT-311`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResealOptions {
+    /// Maximum rows locked and updated per short transaction (`1..=1,000`, default `100`).
+    pub batch_size: u32,
+    /// Optional cap on total table rows updated in this run (`>= 1` when `Some`).
+    pub max_rows: Option<u64>,
+}
+
+impl Default for ResealOptions {
+    fn default() -> Self {
+        Self { batch_size: DEFAULT_RESEAL_BATCH_SIZE, max_rows: None }
+    }
+}
+
+/// Summary of an online sealing-key rotation run (`MT-311`, `TM-34`). Never carries secrets or key bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResealReport {
+    /// Active key version targeted by this run (`SealingKeys::current_version()`).
+    pub target_version: u32,
+    /// Total table rows updated across `operator_totp`, `ceremonies`, `jobs`, and `alert_routes`.
+    pub rows_resealed: u64,
+    /// Per-column count of sealed values re-encrypted (all five [`SealedPlace::ALL`] columns).
+    pub columns_resealed: BTreeMap<&'static str, u64>,
+    /// Number of committed non-empty batch transactions.
+    pub batches: u64,
+    /// Remaining rows whose key version still differs from `target_version`, per column.
+    pub remaining_by_column: BTreeMap<&'static str, u64>,
+    /// Rows that failed key lookup or AEAD opening (left completely untouched).
+    pub failures: Vec<SealedColumnFailure>,
+}
+
+impl ResealReport {
+    /// `true` when any column still holds rows whose key version differs from `target_version`.
+    #[must_use]
+    pub fn has_remaining(&self) -> bool {
+        self.remaining_by_column.values().any(|&count| count > 0)
+    }
+
+    /// `true` when zero failures occurred and zero rows remain on non-target key versions.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.failures.is_empty() && !self.has_remaining()
+    }
+}
+
+fn next_batch_limit(batch_size: u32, max_rows: Option<u64>, rows_resealed: u64) -> i64 {
+    let base = i64::from(batch_size);
+    match max_rows {
+        None => base,
+        Some(limit) => {
+            let rem = limit.saturating_sub(rows_resealed);
+            i64::try_from(rem).unwrap_or(i64::MAX).min(base)
+        }
+    }
+}
+
+const RESEAL_RETRY_BACKOFFS: [Duration; 3] =
+    [Duration::from_millis(100), Duration::from_millis(250), Duration::from_millis(500)];
+
+/// Online, interruptible, resumable sealing-key rotation across all five sealed columns in [`SealedPlace::ALL`]
+/// (`MT-310`, `MT-311`, `MT-95`, `TM-34`).
+///
+/// Each batch commits in its own short transaction (`SET LOCAL lock_timeout = '5s'`, `FOR NO KEY UPDATE SKIP
+/// LOCKED`), decrypts into `Zeroizing<Vec<u8>>`, re-seals under `keys.current_version()` with fresh 24-byte
+/// nonces from `next_nonce`, updates `jobs.secret_env_sealed` and `jobs.statement_salt_sealed` atomically in
+/// one `UPDATE`, and appends one `sealing.reseal` platform audit entry in a final short transaction when
+/// `rows_resealed > 0`.
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] for invalid `options`, [`ErrorKind::Unavailable`] for a bad URL, or a database /
+/// nonce-generation error. Per-row decryption/missing-key failures are recorded in [`ResealReport::failures`].
+pub async fn reseal_sealed_columns(
+    url: &str,
+    keys: &SealingKeys,
+    options: ResealOptions,
+    now_ms: u64,
+    next_nonce: impl FnMut() -> Option<[u8; 24]>,
+) -> Result<ResealReport, Error> {
+    let connect = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    reseal_sealed_columns_with(connect, keys, options, now_ms, next_nonce).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn reseal_sealed_columns_with(
+    connect: PgConnectOptions,
+    keys: &SealingKeys,
+    options: ResealOptions,
+    now_ms: u64,
+    mut next_nonce: impl FnMut() -> Option<[u8; 24]>,
+) -> Result<ResealReport, Error> {
+    if !(1..=MAX_RESEAL_BATCH_SIZE).contains(&options.batch_size) {
+        return Err(Error::new(ErrorKind::Invalid, "reseal batch size must be between 1 and 1000"));
+    }
+    if options.max_rows == Some(0) {
+        return Err(Error::new(ErrorKind::Invalid, "reseal max rows must be at least 1"));
+    }
+    let target_version = keys.current_version();
+    let target_i32 = i32::try_from(target_version)
+        .ok()
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| Error::new(ErrorKind::Invalid, "active sealing key version is invalid"))?;
+
+    let mut connection = PgConnection::connect_with(&connect.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+
+    let mut rows_resealed = 0u64;
+    let mut batches = 0u64;
+    let mut columns_resealed = zeroed_sealed_counts();
+    let mut failures = Vec::new();
+    let mut failed_rows: BTreeSet<(u8, Uuid)> = BTreeSet::new();
+
+    for pass in 0..=RESEAL_RETRY_BACKOFFS.len() {
+        // 1. app.operator_totp (seed_sealed, seed_key_version)
+        let mut after: Option<Uuid> = None;
+        loop {
+            let limit = next_batch_limit(options.batch_size, options.max_rows, rows_resealed);
+            if limit <= 0 {
+                break;
+            }
+            let mut tx = connection.begin().await?;
+            sqlx::query!("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
+            let rows = sqlx::query!(
+                "SELECT operator_id, seed_sealed, seed_key_version
+                 FROM app.operator_totp
+                 WHERE seed_key_version <> $1
+                   AND ($2::uuid IS NULL OR operator_id > $2)
+                 ORDER BY operator_id
+                 LIMIT $3
+                 FOR NO KEY UPDATE SKIP LOCKED",
+                target_i32,
+                after,
+                limit,
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let Some(last) = rows.last() else {
+                tx.rollback().await?;
+                break;
+            };
+            after = Some(last.operator_id);
+            let mut batch_updated = 0u64;
+            for row in rows {
+                if failed_rows.contains(&(0, row.operator_id)) {
+                    continue;
+                }
+                let id = convert::id(row.operator_id);
+                let plaintext = match open_sealed_row(
+                    keys,
+                    SealedPlace::OperatorTotpSeed,
+                    row.operator_id,
+                    row.seed_sealed.clone(),
+                    row.seed_key_version,
+                ) {
+                    Ok(pt) => pt,
+                    Err(failure) => {
+                        failed_rows.insert((0, row.operator_id));
+                        failures.push(failure);
+                        continue;
+                    }
+                };
+                let nonce =
+                    next_nonce().ok_or_else(|| Error::new(ErrorKind::Unavailable, "random source unavailable"))?;
+                let resealed = keys
+                    .seal(SealedPlace::OperatorTotpSeed, &id, nonce, &plaintext)
+                    .map_err(|_| Error::new(ErrorKind::Invalid, "sealed value could not be re-encrypted"))?;
+                drop(plaintext);
+                let done = sqlx::query!(
+                    "UPDATE app.operator_totp
+                     SET seed_sealed = $1, seed_key_version = $2
+                     WHERE operator_id = $3
+                       AND seed_key_version = $4
+                       AND seed_sealed = $5",
+                    resealed.bytes,
+                    target_i32,
+                    row.operator_id,
+                    row.seed_key_version,
+                    row.seed_sealed,
+                )
+                .execute(&mut *tx)
+                .await?;
+                if done.rows_affected() == 1 {
+                    batch_updated = batch_updated.saturating_add(1);
+                    rows_resealed = rows_resealed.saturating_add(1);
+                    let entry = columns_resealed.entry(SealedPlace::OperatorTotpSeed.column_name()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+            if batch_updated > 0 {
+                tx.commit().await?;
+                batches = batches.saturating_add(1);
+            } else {
+                tx.rollback().await?;
+            }
+        }
+
+        // 2. app.ceremonies (pending_seed_sealed, pending_seed_key_version)
+        after = None;
+        loop {
+            let limit = next_batch_limit(options.batch_size, options.max_rows, rows_resealed);
+            if limit <= 0 {
+                break;
+            }
+            let mut tx = connection.begin().await?;
+            sqlx::query!("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
+            let rows = sqlx::query!(
+                r#"SELECT id,
+                          pending_seed_sealed AS "pending_seed_sealed!",
+                          pending_seed_key_version AS "pending_seed_key_version!"
+                   FROM app.ceremonies
+                   WHERE pending_seed_sealed IS NOT NULL
+                     AND pending_seed_key_version <> $1
+                     AND ($2::uuid IS NULL OR id > $2)
+                   ORDER BY id
+                   LIMIT $3
+                   FOR NO KEY UPDATE SKIP LOCKED"#,
+                target_i32,
+                after,
+                limit,
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let Some(last) = rows.last() else {
+                tx.rollback().await?;
+                break;
+            };
+            after = Some(last.id);
+            let mut batch_updated = 0u64;
+            for row in rows {
+                if failed_rows.contains(&(1, row.id)) {
+                    continue;
+                }
+                let id = convert::id(row.id);
+                let plaintext = match open_sealed_row(
+                    keys,
+                    SealedPlace::CeremonyPendingSeed,
+                    row.id,
+                    row.pending_seed_sealed.clone(),
+                    row.pending_seed_key_version,
+                ) {
+                    Ok(pt) => pt,
+                    Err(failure) => {
+                        failed_rows.insert((1, row.id));
+                        failures.push(failure);
+                        continue;
+                    }
+                };
+                let nonce =
+                    next_nonce().ok_or_else(|| Error::new(ErrorKind::Unavailable, "random source unavailable"))?;
+                let resealed = keys
+                    .seal(SealedPlace::CeremonyPendingSeed, &id, nonce, &plaintext)
+                    .map_err(|_| Error::new(ErrorKind::Invalid, "sealed value could not be re-encrypted"))?;
+                drop(plaintext);
+                let done = sqlx::query!(
+                    "UPDATE app.ceremonies
+                     SET pending_seed_sealed = $1, pending_seed_key_version = $2
+                     WHERE id = $3
+                       AND pending_seed_key_version = $4
+                       AND pending_seed_sealed = $5",
+                    resealed.bytes,
+                    target_i32,
+                    row.id,
+                    row.pending_seed_key_version,
+                    row.pending_seed_sealed,
+                )
+                .execute(&mut *tx)
+                .await?;
+                if done.rows_affected() == 1 {
+                    batch_updated = batch_updated.saturating_add(1);
+                    rows_resealed = rows_resealed.saturating_add(1);
+                    let entry = columns_resealed.entry(SealedPlace::CeremonyPendingSeed.column_name()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+            if batch_updated > 0 {
+                tx.commit().await?;
+                batches = batches.saturating_add(1);
+            } else {
+                tx.rollback().await?;
+            }
+        }
+
+        // 3. app.jobs (secret_env_sealed + optional statement_salt_sealed, sharing secret_key_version atomically)
+        after = None;
+        loop {
+            let limit = next_batch_limit(options.batch_size, options.max_rows, rows_resealed);
+            if limit <= 0 {
+                break;
+            }
+            let mut tx = connection.begin().await?;
+            sqlx::query!("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
+            let rows = sqlx::query!(
+                r#"SELECT id,
+                          tenant_id,
+                          secret_env_sealed AS "secret_env_sealed!",
+                          statement_salt_sealed,
+                          secret_key_version AS "secret_key_version!"
+                   FROM app.jobs
+                   WHERE secret_env_sealed IS NOT NULL
+                     AND secret_key_version <> $1
+                     AND ($2::uuid IS NULL OR id > $2)
+                   ORDER BY id
+                   LIMIT $3
+                   FOR NO KEY UPDATE SKIP LOCKED"#,
+                target_i32,
+                after,
+                limit,
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let Some(last) = rows.last() else {
+                tx.rollback().await?;
+                break;
+            };
+            after = Some(last.id);
+            let mut batch_updated = 0u64;
+            for row in rows {
+                if failed_rows.contains(&(2, row.id)) {
+                    continue;
+                }
+                let id = convert::id(row.id);
+                // Open BOTH columns before issuing any UPDATE so a corrupt salt or corrupt env leaves the row
+                // completely untouched and records every failing column (`MT-311`).
+                let env_pt = open_sealed_row(
+                    keys,
+                    SealedPlace::JobSecretEnv,
+                    row.id,
+                    row.secret_env_sealed.clone(),
+                    row.secret_key_version,
+                );
+                let salt_pt = row.statement_salt_sealed.as_ref().map(|salt_bytes| {
+                    open_sealed_row(
+                        keys,
+                        SealedPlace::JobStatementSalt,
+                        row.id,
+                        salt_bytes.clone(),
+                        row.secret_key_version,
+                    )
+                });
+                let (env_plain, salt_plain) = match (env_pt, salt_pt) {
+                    (Ok(env_plain), None) => (env_plain, None),
+                    (Ok(env_plain), Some(Ok(salt_plain))) => (env_plain, Some(salt_plain)),
+                    (env_res, salt_res) => {
+                        failed_rows.insert((2, row.id));
+                        if let Err(failure) = env_res {
+                            failures.push(failure);
+                        }
+                        if let Some(Err(failure)) = salt_res {
+                            failures.push(failure);
+                        }
+                        continue;
+                    }
+                };
+                let env_nonce =
+                    next_nonce().ok_or_else(|| Error::new(ErrorKind::Unavailable, "random source unavailable"))?;
+                let resealed_env = keys
+                    .seal(SealedPlace::JobSecretEnv, &id, env_nonce, &env_plain)
+                    .map_err(|_| Error::new(ErrorKind::Invalid, "sealed value could not be re-encrypted"))?;
+                drop(env_plain);
+                let resealed_salt = match salt_plain {
+                    Some(salt_plain) => {
+                        let salt_nonce = next_nonce()
+                            .ok_or_else(|| Error::new(ErrorKind::Unavailable, "random source unavailable"))?;
+                        let sealed = keys
+                            .seal(SealedPlace::JobStatementSalt, &id, salt_nonce, &salt_plain)
+                            .map_err(|_| Error::new(ErrorKind::Invalid, "sealed value could not be re-encrypted"))?;
+                        drop(salt_plain);
+                        Some(sealed.bytes)
+                    }
+                    None => None,
+                };
+                let has_salt = resealed_salt.is_some();
+                let done = sqlx::query!(
+                    "UPDATE app.jobs
+                     SET secret_env_sealed = $1,
+                         statement_salt_sealed = $2,
+                         secret_key_version = $3
+                     WHERE tenant_id = $4
+                       AND id = $5
+                       AND secret_key_version = $6
+                       AND secret_env_sealed = $7
+                       AND statement_salt_sealed IS NOT DISTINCT FROM $8",
+                    resealed_env.bytes,
+                    resealed_salt.as_deref(),
+                    target_i32,
+                    row.tenant_id,
+                    row.id,
+                    row.secret_key_version,
+                    row.secret_env_sealed,
+                    row.statement_salt_sealed.as_deref(),
+                )
+                .execute(&mut *tx)
+                .await?;
+                if done.rows_affected() == 1 {
+                    batch_updated = batch_updated.saturating_add(1);
+                    rows_resealed = rows_resealed.saturating_add(1);
+                    let env_entry = columns_resealed.entry(SealedPlace::JobSecretEnv.column_name()).or_insert(0);
+                    *env_entry = env_entry.saturating_add(1);
+                    if has_salt {
+                        let salt_entry =
+                            columns_resealed.entry(SealedPlace::JobStatementSalt.column_name()).or_insert(0);
+                        *salt_entry = salt_entry.saturating_add(1);
+                    }
+                }
+            }
+            if batch_updated > 0 {
+                tx.commit().await?;
+                batches = batches.saturating_add(1);
+            } else {
+                tx.rollback().await?;
+            }
+        }
+
+        // 4. app.alert_routes (secret_sealed, secret_key_version; leaves route_revision & updated_at untouched)
+        after = None;
+        loop {
+            let limit = next_batch_limit(options.batch_size, options.max_rows, rows_resealed);
+            if limit <= 0 {
+                break;
+            }
+            let mut tx = connection.begin().await?;
+            sqlx::query!("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
+            let rows = sqlx::query!(
+                r#"SELECT id,
+                          tenant_id,
+                          secret_sealed AS "secret_sealed!",
+                          secret_key_version AS "secret_key_version!"
+                   FROM app.alert_routes
+                   WHERE secret_sealed IS NOT NULL
+                     AND secret_key_version <> $1
+                     AND ($2::uuid IS NULL OR id > $2)
+                   ORDER BY id
+                   LIMIT $3
+                   FOR NO KEY UPDATE SKIP LOCKED"#,
+                target_i32,
+                after,
+                limit,
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let Some(last) = rows.last() else {
+                tx.rollback().await?;
+                break;
+            };
+            after = Some(last.id);
+            let mut batch_updated = 0u64;
+            for row in rows {
+                if failed_rows.contains(&(3, row.id)) {
+                    continue;
+                }
+                let id = convert::id(row.id);
+                let plaintext = match open_sealed_row(
+                    keys,
+                    SealedPlace::AlertRouteSecret,
+                    row.id,
+                    row.secret_sealed.clone(),
+                    row.secret_key_version,
+                ) {
+                    Ok(pt) => pt,
+                    Err(failure) => {
+                        failed_rows.insert((3, row.id));
+                        failures.push(failure);
+                        continue;
+                    }
+                };
+                let nonce =
+                    next_nonce().ok_or_else(|| Error::new(ErrorKind::Unavailable, "random source unavailable"))?;
+                let resealed = keys
+                    .seal(SealedPlace::AlertRouteSecret, &id, nonce, &plaintext)
+                    .map_err(|_| Error::new(ErrorKind::Invalid, "sealed value could not be re-encrypted"))?;
+                drop(plaintext);
+                let done = sqlx::query!(
+                    "UPDATE app.alert_routes
+                     SET secret_sealed = $1, secret_key_version = $2
+                     WHERE tenant_id = $3
+                       AND id = $4
+                       AND secret_key_version = $5
+                       AND secret_sealed = $6",
+                    resealed.bytes,
+                    target_i32,
+                    row.tenant_id,
+                    row.id,
+                    row.secret_key_version,
+                    row.secret_sealed,
+                )
+                .execute(&mut *tx)
+                .await?;
+                if done.rows_affected() == 1 {
+                    batch_updated = batch_updated.saturating_add(1);
+                    rows_resealed = rows_resealed.saturating_add(1);
+                    let entry = columns_resealed.entry(SealedPlace::AlertRouteSecret.column_name()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+            if batch_updated > 0 {
+                tx.commit().await?;
+                batches = batches.saturating_add(1);
+            } else {
+                tx.rollback().await?;
+            }
+        }
+
+        if options.max_rows.is_some() {
+            break;
+        }
+
+        // Check whether any retryable (non-failed) rows still have key_version <> target_i32.
+        let mut probe_tx = connection.begin().await?;
+        sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *probe_tx).await?;
+        let status = sealing_key_status_in_tx(&mut probe_tx).await?;
+        probe_tx.rollback().await?;
+        let remaining = status.rows_not_on_version(target_i32);
+        let failed_by_table = |idx: u8| failed_rows.iter().filter(|&&(t, _)| t == idx).count() as u64;
+        let retryable = remaining.get(SealedPlace::OperatorTotpSeed.column_name()).copied().unwrap_or(0)
+            > failed_by_table(0)
+            || remaining.get(SealedPlace::CeremonyPendingSeed.column_name()).copied().unwrap_or(0) > failed_by_table(1)
+            || remaining.get(SealedPlace::JobSecretEnv.column_name()).copied().unwrap_or(0) > failed_by_table(2)
+            || remaining.get(SealedPlace::AlertRouteSecret.column_name()).copied().unwrap_or(0) > failed_by_table(3);
+        if !retryable {
+            break;
+        }
+        if let Some(&delay) = RESEAL_RETRY_BACKOFFS.get(pass) {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    // Append one summary `sealing.reseal` platform audit entry in a separate short transaction whenever at
+    // least one table row was updated (`MT-311` item 4).
+    if rows_resealed > 0 {
+        let mut audit_tx = connection.begin().await?;
+        sqlx::query!("SET LOCAL lock_timeout = '5s'").execute(&mut *audit_tx).await?;
+        let mut detail = BTreeMap::from([
+            ("rows_resealed".to_owned(), Value::Int(convert::ms(rows_resealed)?)),
+            ("target_version".to_owned(), Value::Int(i64::from(target_version))),
+        ]);
+        for (&column, &count) in &columns_resealed {
+            detail.insert(column.to_owned(), Value::Int(convert::ms(count)?));
+        }
+        let record = AuditRecord {
+            time_ms: now_ms,
+            actor: AuditActor::System,
+            action: "sealing.reseal".to_owned(),
+            target: None,
+            detail,
+        };
+        audit::append_platform(&mut audit_tx, &[record]).await?;
+        audit_tx.commit().await?;
+    }
+
+    let mut read_tx = connection.begin().await?;
+    sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *read_tx).await?;
+    let final_status = sealing_key_status_in_tx(&mut read_tx).await?;
+    read_tx.rollback().await?;
+    connection.close().await?;
+
+    Ok(ResealReport {
+        target_version,
+        rows_resealed,
+        columns_resealed,
+        batches,
+        remaining_by_column: final_status.rows_not_on_version(target_i32),
+        failures,
+    })
+}
+
+/// [`reseal_sealed_columns`] for `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`reseal_sealed_columns`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn reseal_sealed_columns_blocking(
+    url: &str,
+    keys: &SealingKeys,
+    options: ResealOptions,
+    now_ms: u64,
+    next_nonce: impl FnMut() -> Option<[u8; 24]>,
+) -> Result<ResealReport, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(reseal_sealed_columns(url, keys, options, now_ms, next_nonce))
 }
 
 /// [`crate::migrate`] for a caller with no async runtime of its own.
@@ -1116,6 +1965,8 @@ pub struct RestoreDatabaseReport {
     pub expired_output_rows_deleted: u64,
     /// Expired (> 400 days) patch evidence, outcomes, exceptions and decision-history rows purged (`WU-108`, `MT-292`).
     pub expired_patch_evidence_rows_deleted: u64,
+    /// Stale auth rows (`ceremonies` > 24 h, `sessions` / `sa_view_uses` / `operator_setup_tokens` > 30 d) purged (`MT-313`, `MT-314`).
+    pub stale_auth_rows_deleted: u64,
 }
 
 /// Sanitizes a restored database before listeners reopen (TM-53, PR-148, Q-56, MT-111):
@@ -1271,6 +2122,16 @@ pub(crate) async fn restore_quarantine_db_with(
             break;
         }
     }
+    let mut stale_auth_rows_deleted = 0u64;
+    loop {
+        let purged =
+            cross_tenant::purge_stale_auth_data_on(&mut connection, cross_tenant::STALE_AUTH_PURGE_BATCH).await?;
+        let total = purged.total_deleted();
+        stale_auth_rows_deleted = stale_auth_rows_deleted.saturating_add(total);
+        if total == 0 {
+            break;
+        }
+    }
     connection.close().await?;
 
     Ok(RestoreDatabaseReport {
@@ -1286,6 +2147,7 @@ pub(crate) async fn restore_quarantine_db_with(
         partitions_changed: retention.partitions_changed,
         expired_output_rows_deleted: retention.rows_deleted,
         expired_patch_evidence_rows_deleted,
+        stale_auth_rows_deleted,
     })
 }
 
@@ -1605,7 +2467,7 @@ pub fn restore_disable_operator_blocking(url: &str, email: &str, now_ms: u64) ->
 pub struct RestoreReadinessReport {
     /// End-to-end audit verification (plus optional anchor prefix-extension mismatches).
     pub audit: AnchorVerificationReport,
-    /// Sealing-key verification across all four sealed columns.
+    /// Sealing-key verification across all five sealed columns in [`SealedPlace::ALL`].
     pub sealed: SealedColumnsReport,
     /// Unrevoked operator sessions remaining in `app.sessions` (must be 0).
     pub active_sessions: u64,

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.ceremonies\n                     SET pending_seed_sealed = $1, pending_seed_key_version = $2\n                     WHERE id = $3\n                       AND pending_seed_key_version = $4\n                       AND pending_seed_sealed = $5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Int4",
+        "Uuid",
+        "Int4",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a9285f140968c95ad46e911fdb0bc8293f5fa50ce26d67c201d58f4e5dc039e1"
+}

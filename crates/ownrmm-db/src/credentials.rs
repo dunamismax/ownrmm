@@ -29,6 +29,7 @@ use hmac::{Hmac, Mac};
 use ownrmm_proto::encoding::{Id, b64_decode, b64_encode};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 mod key_file;
 mod passkey;
@@ -241,10 +242,64 @@ pub enum SealedPlace {
 }
 
 impl SealedPlace {
+    /// Complete, authoritative list of every sealed column in schema `app` (`MT-310`).
+    ///
+    /// `crates/ownrmm-db/src/tests/catalog.rs` checks this slice bi-directionally against `pg_catalog.pg_attribute`.
+    pub const ALL: &'static [Self] = &[
+        Self::OperatorTotpSeed,
+        Self::CeremonyPendingSeed,
+        Self::JobSecretEnv,
+        Self::JobStatementSalt,
+        Self::AlertRouteSecret,
+    ];
+
     /// The canonical `table.column` name bound into associated data and shown in diagnostics.
     #[must_use]
     pub const fn column_name(self) -> &'static str {
         self.name()
+    }
+
+    /// Unqualified PostgreSQL table name inside schema `app`.
+    #[must_use]
+    pub const fn table_name(self) -> &'static str {
+        match self {
+            Self::OperatorTotpSeed => "operator_totp",
+            Self::CeremonyPendingSeed => "ceremonies",
+            Self::JobSecretEnv | Self::JobStatementSalt => "jobs",
+            Self::AlertRouteSecret => "alert_routes",
+        }
+    }
+
+    /// PostgreSQL `bytea` column name holding the sealed ciphertext.
+    #[must_use]
+    pub const fn sealed_column_name(self) -> &'static str {
+        match self {
+            Self::OperatorTotpSeed => "seed_sealed",
+            Self::CeremonyPendingSeed => "pending_seed_sealed",
+            Self::JobSecretEnv => "secret_env_sealed",
+            Self::JobStatementSalt => "statement_salt_sealed",
+            Self::AlertRouteSecret => "secret_sealed",
+        }
+    }
+
+    /// PostgreSQL `integer` column name storing the sealing key version beside this column.
+    #[must_use]
+    pub const fn version_column_name(self) -> &'static str {
+        match self {
+            Self::OperatorTotpSeed => "seed_key_version",
+            Self::CeremonyPendingSeed => "pending_seed_key_version",
+            Self::JobSecretEnv | Self::JobStatementSalt => "secret_key_version",
+            Self::AlertRouteSecret => "secret_key_version",
+        }
+    }
+
+    /// PostgreSQL `uuid` primary-key column bound as the row identifier in associated data.
+    #[must_use]
+    pub const fn row_id_column_name(self) -> &'static str {
+        match self {
+            Self::OperatorTotpSeed => "operator_id",
+            Self::CeremonyPendingSeed | Self::JobSecretEnv | Self::JobStatementSalt | Self::AlertRouteSecret => "id",
+        }
     }
 
     const fn name(self) -> &'static str {
@@ -283,10 +338,11 @@ const MAX_KEYS: usize = 8;
 /// database: the server and the operator tool read them from their environment.
 ///
 /// Each key has a version, from 1. The highest version seals; every version opens what it sealed, so a key
-/// is replaced by adding a higher version and keeping the old one until no row names it.
+/// is replaced by adding a higher version and keeping the old one until no row names it. Raw key material is
+/// wrapped in [`Zeroizing`] so copies are scrubbed on drop (`TM-34`, `MT-310`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct SealingKeys {
-    keys: BTreeMap<u32, [u8; KEY_BYTES]>,
+    keys: BTreeMap<u32, Zeroizing<[u8; KEY_BYTES]>>,
 }
 
 impl fmt::Debug for SealingKeys {
@@ -316,6 +372,14 @@ fn key_from_hex(text: &str) -> Option<[u8; KEY_BYTES]> {
 }
 
 impl SealingKeys {
+    /// Parses one canonical sealing-key version (`1..=999_999_999`, no leading zero), matching [`Self::parse`]
+    /// and `ownrmm-cli sealing check-retire` (`MT-312`).
+    #[must_use]
+    pub fn parse_version(text: &str) -> Option<u32> {
+        let canonical = !text.is_empty() && text.len() <= 9 && !text.starts_with('0');
+        if canonical && text.bytes().all(|byte| byte.is_ascii_digit()) { text.parse().ok() } else { None }
+    }
+
     /// Reads the keys from their setting: one or more `version:key` entries separated by commas, where
     /// `version` is a number from 1 and `key` is 32 bytes as 64 lower-case hexadecimal characters.
     ///
@@ -327,17 +391,28 @@ impl SealingKeys {
         let mut keys = BTreeMap::new();
         for entry in text.split(',') {
             let (version, key) = entry.split_once(':').ok_or(CredentialError::Keys)?;
-            let canonical = !version.is_empty() && version.len() <= 9 && !version.starts_with('0');
-            if !canonical || !version.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(CredentialError::Keys);
-            }
-            let version: u32 = version.parse().map_err(|_| CredentialError::Keys)?;
+            let version = Self::parse_version(version).ok_or(CredentialError::Keys)?;
             let key = key_from_hex(key).filter(|key| key != &[0; KEY_BYTES]).ok_or(CredentialError::Keys)?;
-            if keys.insert(version, key).is_some() || keys.len() > MAX_KEYS {
+            if keys.insert(version, Zeroizing::new(key)).is_some() || keys.len() > MAX_KEYS {
                 return Err(CredentialError::Keys);
             }
         }
         Ok(Self { keys })
+    }
+
+    /// All configured key versions in ascending order.
+    #[must_use]
+    pub fn versions(&self) -> Vec<u32> {
+        self.keys.keys().copied().collect()
+    }
+
+    /// Returns a copy of this key set with `version` removed, or `None` if removing `version` would leave
+    /// zero keys (`MT-312`).
+    #[must_use]
+    pub fn without_version(&self, version: u32) -> Option<Self> {
+        let mut remaining = self.keys.clone();
+        remaining.remove(&version);
+        if remaining.is_empty() { None } else { Some(Self { keys: remaining }) }
     }
 
     /// The version that seals: the highest.
@@ -379,7 +454,7 @@ impl SealingKeys {
     ) -> Result<Sealed, CredentialError> {
         let key_version = self.current_version();
         let key = self.keys.get(&key_version).ok_or(CredentialError::Sealed)?;
-        let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|_| CredentialError::Sealed)?;
+        let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice()).map_err(|_| CredentialError::Sealed)?;
         let bound = Self::bound_to(place, row, key_version);
         let sealed = cipher
             .encrypt(&XNonce::from(nonce), Payload { msg: plaintext, aad: &bound })
@@ -400,7 +475,7 @@ impl SealingKeys {
         let key = self.keys.get(&sealed.key_version).ok_or(CredentialError::Sealed)?;
         let (nonce, body) = sealed.bytes.split_at_checked(NONCE_BYTES).ok_or(CredentialError::Sealed)?;
         let nonce = <[u8; NONCE_BYTES]>::try_from(nonce).map_err(|_| CredentialError::Sealed)?;
-        let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|_| CredentialError::Sealed)?;
+        let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice()).map_err(|_| CredentialError::Sealed)?;
         let bound = Self::bound_to(place, row, sealed.key_version);
         cipher.decrypt(&XNonce::from(nonce), Payload { msg: body, aad: &bound }).map_err(|_| CredentialError::Sealed)
     }
@@ -681,6 +756,17 @@ mod tests {
         let sealed_by_old = old.seal(SealedPlace::OperatorTotpSeed, &row(1), [3; 24], b"seed").expect("sealed");
         let both = SealingKeys::parse(&format!("2:{KEY_2},1:{KEY_1}")).expect("keys");
         assert_eq!(both.current_version(), 2);
+        assert_eq!(both.versions(), vec![1, 2]);
+        assert_eq!(both.without_version(1).expect("v2 remains").versions(), vec![2]);
+        assert_eq!(both.without_version(2).expect("v1 remains").versions(), vec![1]);
+        assert_eq!(both.without_version(99).expect("unchanged").versions(), vec![1, 2]);
+        assert!(old.without_version(1).is_none());
+        assert_eq!(SealingKeys::parse_version("1"), Some(1));
+        assert_eq!(SealingKeys::parse_version("999999999"), Some(999_999_999));
+        for bad_ver in ["", "0", "01", "-1", "1000000000", "1a"] {
+            assert_eq!(SealingKeys::parse_version(bad_ver), None, "{bad_ver}");
+        }
+        assert_eq!(SealedPlace::ALL.len(), 5);
         assert_eq!(both.open(SealedPlace::OperatorTotpSeed, &row(1), &sealed_by_old).expect("opens"), b"seed");
         let sealed_by_new = both.seal(SealedPlace::OperatorTotpSeed, &row(1), [3; 24], b"seed").expect("sealed");
         assert_eq!(sealed_by_new.key_version, 2);

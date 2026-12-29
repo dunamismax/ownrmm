@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT secret_key_version AS \"version!\", count(*) AS \"count!\"\n           FROM app.jobs\n           WHERE statement_salt_sealed IS NOT NULL\n           GROUP BY secret_key_version\n           ORDER BY secret_key_version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_key_version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      null
+    ]
+  },
+  "hash": "8d28b8035e3edd75121a915e5eabbe425e671bb7f59645ae3e7138445eacea8b"
+}

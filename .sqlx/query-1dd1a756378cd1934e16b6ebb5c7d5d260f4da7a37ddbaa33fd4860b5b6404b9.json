@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                          tenant_id,\n                          secret_env_sealed AS \"secret_env_sealed!\",\n                          statement_salt_sealed,\n                          secret_key_version AS \"secret_key_version!\"\n                   FROM app.jobs\n                   WHERE secret_env_sealed IS NOT NULL\n                     AND secret_key_version <> $1\n                     AND ($2::uuid IS NULL OR id > $2)\n                   ORDER BY id\n                   LIMIT $3\n                   FOR NO KEY UPDATE SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "secret_env_sealed!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_env_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "statement_salt_sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "statement_salt_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "secret_key_version!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_key_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "1dd1a756378cd1934e16b6ebb5c7d5d260f4da7a37ddbaa33fd4860b5b6404b9"
+}

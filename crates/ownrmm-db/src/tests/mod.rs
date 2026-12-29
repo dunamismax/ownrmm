@@ -32,6 +32,7 @@ mod releases;
 mod remote_access;
 mod rollouts;
 mod rules;
+mod sealing_and_purge;
 mod signature_withdrawals;
 mod signed_rules;
 mod signing;
@@ -161,6 +162,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_presence_flush",
     "x_purge_expired_job_output",
     "x_purge_expired_patch_evidence",
+    "x_purge_stale_auth_data",
     "x_roll_partitions",
     "x_rollup_metrics",
     "x_sa_active_tenant_scope",

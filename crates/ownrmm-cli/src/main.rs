@@ -19,6 +19,7 @@ use ownrmm_db::platform::{
 };
 use ownrmm_proto::audit::{AuditChain, ChainError};
 use ownrmm_proto::encoding::{Id, b64_encode, hex_encode, sha256};
+use zeroize::Zeroizing;
 
 /// The variable that holds the migration role's connection string. It is a secret, so it is read from the
 /// environment and never from the command line, where every local account could read it.
@@ -141,6 +142,20 @@ ON THE SERVER
   sealing verify Verify every non-null sealed column opens with OWNRMM_SEALING_KEYS without
                  printing any secret. Reads OWNRMM_MIGRATION_DATABASE_URL and OWNRMM_SEALING_KEYS.
 
+  sealing status Report per-column row counts by sealing key version across all five sealed columns
+                 (active and archived tenants). Reads OWNRMM_MIGRATION_DATABASE_URL and optional
+                 OWNRMM_SEALING_KEYS.
+
+  sealing reseal [--batch-size <1..=1000>] [--max-rows <N>]
+                 Online, interruptible, resumable resealing of all sealed columns to the active
+                 (highest) version in OWNRMM_SEALING_KEYS using FOR NO KEY UPDATE SKIP LOCKED.
+                 Reads OWNRMM_MIGRATION_DATABASE_URL and OWNRMM_SEALING_KEYS.
+
+  sealing check-retire <version>
+                 Refuse (exit 1) if <version> is the active/sole key, still referenced by any row in
+                 any sealed column, or if any sealed row fails to open without <version>.
+                 Reads OWNRMM_MIGRATION_DATABASE_URL and OWNRMM_SEALING_KEYS.
+
   restore arm-quarantine --state-dir <abs-dir>
                  Write quarantine.json so ownrmm-server refuses to bind listeners (TM-53).
 
@@ -169,6 +184,9 @@ fn main() -> ExitCode {
         ["audit", "verify", rest @ ..] => recovery::audit_verify_args(rest),
         ["backup", "snapshot", dump_file, anchor_file] => recovery::backup_snapshot(dump_file, anchor_file),
         ["sealing", "verify"] => recovery::sealing_verify(),
+        ["sealing", "status"] => recovery::sealing_status(),
+        ["sealing", "reseal", rest @ ..] => recovery::sealing_reseal(rest),
+        ["sealing", "check-retire", rest @ ..] => recovery::sealing_check_retire(rest),
         ["restore", "arm-quarantine", rest @ ..] => recovery::restore_arm_quarantine(rest),
         ["restore", "quarantine-db"] => recovery::restore_quarantine_db(),
         ["restore", "revoke-device", tenant, device] => recovery::restore_revoke_device(tenant, device),
@@ -264,7 +282,7 @@ fn credentials(made: &Bootstrap) -> String {
 }
 
 fn bootstrap(email: &str, name: &str) -> ExitCode {
-    let variable = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let variable = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty()).map(Zeroizing::new);
     let (Some(url), Some(keys)) = (variable(WEB_URL_VARIABLE), variable(SEALING_KEYS_VARIABLE)) else {
         eprintln!("ownrmm-cli: {WEB_URL_VARIABLE} and {SEALING_KEYS_VARIABLE} must both be set");
         return ExitCode::from(2);
@@ -276,6 +294,7 @@ fn bootstrap(email: &str, name: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    drop(keys);
     match bootstrap_blocking(&url, &made.first) {
         Ok(true) => {
             // Standard output, and nowhere else: not a log, not a file.

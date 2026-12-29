@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff rotated from `BUILD.md` on 2026-12-29
+
+**2026-12-29 · Track W · Completed `P4.2 · Backup monitors` Part 2 (console backup views, settings UI, `/alerts` detail, and mocked/5-browser `@server` E2E).**
+
+- Wired all 7 `P4.2` backup API routes in `web/src/lib/console/api.ts`, added `canManageBackupSettings` in `permissions.ts` (`MT-307`, `Q-32`), and created pure helpers in `backups.ts` (green `ok` badge strictly for `healthy` alone, `"Machine (ProgramData)"`/`"A user (Local)"` without usernames per `Q-218`, fixed 11-value `BackupErrorCategory` labels per `Q-247`, explicit `"Recovery: Untested"` labels per `BK-18` item 12 / `BK-28`, and `MT-304` settings validation).
+- Added `/compliance?tab=backups` (`BackupsPanel.svelte`) beside Defender compliance, Patch compliance, and Pending reboots (keeping Defender default with zero initial backup fetches, plus admin-only settings editor vs `auditor` read-only view), device overview Backup status card (`DeviceInfo.backup`) + lazy `Backups` tab (`DeviceBackupsPanel.svelte`) beside Defender `Policy` and `Updates`, `/devices` header shortcut link, and `/alerts` `backup_status` structured detail panel (`AL-47`).
+- Added mocked `web/e2e/backups-flows.e2e.ts` (all states, moved-folder `program_present` guidance, incomplete/`jobs_omitted`/`missing_jobs`/`time_in_future`/`not_understood`, admin settings validation vs `auditor` read-only, WCAG 2.2 AA light & dark, 320px/640px reflow) and real-server `web/e2e/backups-server.e2e.ts` (`SimulatedAgent.sendBackupReport` over `backup.v2` proving failed job, succeeded-but-overdue job, no-report `detected` vs `required` mode, `"Recovery: Untested"`, and `auditor` read-only tenant isolation), and updated `accessibility.e2e.ts`'s device-tab `End`-key expectation to `Backups`.
+- Verified via the §4 Web + scoped `@server` gate on disposable `UTF8`/`C` PostgreSQL 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`): `pnpm check` (`0` errors/warnings), `pnpm lint`, `pnpm test` (`40` files / `434` passed), `pnpm build` (strict CSP `18/18` pages), `pnpm e2e --project chromium` (`212` passed / `24` `@server` skipped), `OWNRMM_E2E_STACK_REQUIRED=1 pnpm e2e:server e2e/backups-server.e2e.ts` (`5/5` browser projects), and `OWNRMM_E2E_PROJECTS=chromium OWNRMM_E2E_STACK_REQUIRED=1 pnpm e2e:server --grep @server` (`24/24` passed). Next: deploy migrations `0047`–`0049`, `ownrmm-server`, and console to `ubuntu-vm` to close `P3.3a`–`P3.3` and `P4.2`.
+
 ## Step closed on 2026-12-29 (owner acceptance of Win10/11/Server 2019 proof)
 
 - [x] **P4.1 · The RustDesk bridge** · Track A, S, W · Depends on: P4.1b (closed)

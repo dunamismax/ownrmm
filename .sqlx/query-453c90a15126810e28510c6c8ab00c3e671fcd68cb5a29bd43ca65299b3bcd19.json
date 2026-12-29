@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.operator_totp\n                     SET seed_sealed = $1, seed_key_version = $2\n                     WHERE operator_id = $3\n                       AND seed_key_version = $4\n                       AND seed_sealed = $5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Int4",
+        "Uuid",
+        "Int4",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "453c90a15126810e28510c6c8ab00c3e671fcd68cb5a29bd43ca65299b3bcd19"
+}

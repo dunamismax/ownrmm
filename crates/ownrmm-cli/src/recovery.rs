@@ -10,15 +10,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ownrmm_db::credentials::SealingKeys;
 use ownrmm_db::cross_tenant::OUTPUT_PURGE_BATCH;
 use ownrmm_db::maintenance::{
-    AnchorCheckMode, AnchorMismatch, ChainReport, HostDeviceRevoke, HostOperatorDisable, RestoreReadinessReport,
-    RestoreReleaseResult, release_restore_quarantine_blocking, restore_disable_operator_blocking,
-    restore_quarantine_db_blocking, restore_revoke_device_blocking, verify_audit_chains_against_anchor_blocking,
-    verify_audit_chains_at_snapshot_blocking, verify_audit_chains_blocking, verify_sealed_columns_blocking,
-    with_snapshot_blocking,
+    AnchorCheckMode, AnchorMismatch, ChainReport, DEFAULT_RESEAL_BATCH_SIZE, HostDeviceRevoke, HostOperatorDisable,
+    MAX_RESEAL_BATCH_SIZE, ResealOptions, RestoreReadinessReport, RestoreReleaseResult,
+    check_sealing_key_retire_blocking, release_restore_quarantine_blocking, reseal_sealed_columns_blocking,
+    restore_disable_operator_blocking, restore_quarantine_db_blocking, restore_revoke_device_blocking,
+    sealing_key_status_blocking, verify_audit_chains_against_anchor_blocking, verify_audit_chains_at_snapshot_blocking,
+    verify_audit_chains_blocking, verify_sealed_columns_blocking, with_snapshot_blocking,
 };
 use ownrmm_db::recovery::{AuditAnchor, AuditWatermark, QuarantineReason, QuarantineState, StateDir};
 use ownrmm_proto::audit::AuditChain;
 use ownrmm_proto::encoding::{Id, hex_encode};
+use zeroize::Zeroizing;
 
 use crate::{SEALING_KEYS_VARIABLE, URL_VARIABLE, render};
 
@@ -28,6 +30,23 @@ fn now_ms() -> u64 {
 
 fn env_required(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn env_secret_required(name: &str) -> Option<Zeroizing<String>> {
+    std::env::var(name).ok().filter(|value| !value.is_empty()).map(Zeroizing::new)
+}
+
+fn parse_sealing_keys_env() -> Result<SealingKeys, ExitCode> {
+    let Some(keys_raw) = env_secret_required(SEALING_KEYS_VARIABLE) else {
+        eprintln!("ownrmm-cli: {SEALING_KEYS_VARIABLE} is not set");
+        return Err(ExitCode::from(2));
+    };
+    let parsed = SealingKeys::parse(&keys_raw).map_err(|_| {
+        eprintln!("ownrmm-cli: {SEALING_KEYS_VARIABLE} is not valid version:key entries");
+        ExitCode::from(2)
+    });
+    drop(keys_raw);
+    parsed
 }
 
 fn format_chain(chain: &AuditChain) -> String {
@@ -464,19 +483,15 @@ pub(crate) fn backup_snapshot(dump_file: &str, anchor_file: &str) -> ExitCode {
 }
 
 /// `ownrmm-cli sealing verify`: verifies every non-null sealed column opens with `OWNRMM_SEALING_KEYS`
-/// without printing any plaintext secret or key material (Q-48, R-13, TM-34).
+/// without printing any plaintext secret or key material (Q-48, R-13, TM-34, MT-310, MT-312).
 pub(crate) fn sealing_verify() -> ExitCode {
     let Some(url) = env_required(URL_VARIABLE) else {
         eprintln!("ownrmm-cli: {URL_VARIABLE} is not set");
         return ExitCode::from(2);
     };
-    let Some(keys_raw) = env_required(SEALING_KEYS_VARIABLE) else {
-        eprintln!("ownrmm-cli: {SEALING_KEYS_VARIABLE} is not set");
-        return ExitCode::from(2);
-    };
-    let Ok(keys) = SealingKeys::parse(&keys_raw) else {
-        eprintln!("ownrmm-cli: {SEALING_KEYS_VARIABLE} is not valid version:key entries");
-        return ExitCode::from(2);
+    let keys = match parse_sealing_keys_env() {
+        Ok(keys) => keys,
+        Err(code) => return code,
     };
 
     match verify_sealed_columns_blocking(&url, &keys) {
@@ -496,6 +511,209 @@ pub(crate) fn sealing_verify() -> ExitCode {
         }
         Err(error) => {
             eprintln!("ownrmm-cli: sealing verification failed: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `ownrmm-cli sealing status`: reports per-column sealing key version counts across all five sealed columns
+/// without printing any secret or key material (`MT-310`, `MT-312`).
+pub(crate) fn sealing_status() -> ExitCode {
+    let Some(url) = env_required(URL_VARIABLE) else {
+        eprintln!("ownrmm-cli: {URL_VARIABLE} is not set");
+        return ExitCode::from(2);
+    };
+    let configured = match env_secret_required(SEALING_KEYS_VARIABLE) {
+        Some(raw) => match SealingKeys::parse(&raw) {
+            Ok(keys) => Some(keys),
+            Err(_) => {
+                eprintln!("ownrmm-cli: {SEALING_KEYS_VARIABLE} is not valid version:key entries");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    match sealing_key_status_blocking(&url) {
+        Ok(report) => {
+            if let Some(keys) = &configured {
+                let versions: Vec<String> = keys.versions().into_iter().map(|v| format!("v{v}")).collect();
+                println!("configured keys: [{}]  active=v{}", versions.join(", "), keys.current_version());
+            }
+            for (column, by_ver) in &report.columns {
+                let total: u64 = by_ver.values().copied().sum();
+                if by_ver.is_empty() {
+                    println!("{column}: 0 rows");
+                } else {
+                    let parts: Vec<String> = by_ver.iter().map(|(ver, count)| format!("v{ver}={count}")).collect();
+                    println!("{column}: {total} rows ({})", parts.join(", "));
+                }
+            }
+            println!("sealing status: {} sealed values across {} columns", report.total_rows(), report.columns.len());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("ownrmm-cli: sealing status failed: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `ownrmm-cli sealing reseal [--batch-size <1..=1000>] [--max-rows <N>]` (`MT-311`).
+pub(crate) fn sealing_reseal(args: &[&str]) -> ExitCode {
+    let mut batch_size: Option<u32> = None;
+    let mut max_rows: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i];
+        let Some(&value) = args.get(i + 1) else {
+            eprintln!("ownrmm-cli: {flag} requires a value");
+            return ExitCode::from(2);
+        };
+        match flag {
+            "--batch-size" if batch_size.is_none() => {
+                let Ok(parsed) = value.parse::<u32>() else {
+                    eprintln!("ownrmm-cli: --batch-size must be an integer between 1 and {MAX_RESEAL_BATCH_SIZE}");
+                    return ExitCode::from(2);
+                };
+                if !(1..=MAX_RESEAL_BATCH_SIZE).contains(&parsed) {
+                    eprintln!("ownrmm-cli: --batch-size must be between 1 and {MAX_RESEAL_BATCH_SIZE}");
+                    return ExitCode::from(2);
+                }
+                batch_size = Some(parsed);
+            }
+            "--max-rows" if max_rows.is_none() => {
+                let Ok(parsed) = value.parse::<u64>() else {
+                    eprintln!("ownrmm-cli: --max-rows must be a positive integer");
+                    return ExitCode::from(2);
+                };
+                if parsed == 0 {
+                    eprintln!("ownrmm-cli: --max-rows must be at least 1");
+                    return ExitCode::from(2);
+                }
+                max_rows = Some(parsed);
+            }
+            _ => {
+                eprintln!("ownrmm-cli: unknown or repeated sealing reseal option: {flag}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 2;
+    }
+
+    let Some(url) = env_required(URL_VARIABLE) else {
+        eprintln!("ownrmm-cli: {URL_VARIABLE} is not set");
+        return ExitCode::from(2);
+    };
+    let keys = match parse_sealing_keys_env() {
+        Ok(keys) => keys,
+        Err(code) => return code,
+    };
+    let options = ResealOptions { batch_size: batch_size.unwrap_or(DEFAULT_RESEAL_BATCH_SIZE), max_rows };
+
+    let outcome = reseal_sealed_columns_blocking(&url, &keys, options, now_ms(), || {
+        let mut nonce = [0u8; 24];
+        getrandom::fill(&mut nonce).ok().map(|()| nonce)
+    });
+
+    match outcome {
+        Ok(report) => {
+            for (column, count) in &report.columns_resealed {
+                let rem = report.remaining_by_column.get(column).copied().unwrap_or(0);
+                println!("resealed {column}: {count} values (remaining={rem})");
+            }
+            for failure in &report.failures {
+                let kind = if failure.missing_key { "missing_key_version" } else { "decrypt_failed" };
+                eprintln!(
+                    "RESEAL FAILURE  column={}  row={}  key_version={}  reason={kind}",
+                    failure.column, failure.row_id, failure.key_version
+                );
+            }
+            let total_remaining: u64 = report.remaining_by_column.values().copied().sum();
+            println!(
+                "sealing reseal: target=v{} rows_resealed={} batches={} remaining_values={} failures={}",
+                report.target_version,
+                report.rows_resealed,
+                report.batches,
+                total_remaining,
+                report.failures.len()
+            );
+            if !report.failures.is_empty() {
+                ExitCode::from(1)
+            } else if options.max_rows.is_none() && report.has_remaining() {
+                eprintln!(
+                    "ownrmm-cli: rows still remain on non-target key versions after retries \
+                     (ensure every ownrmm-server instance has been restarted with the new active key and re-run)"
+                );
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(error) => {
+            eprintln!("ownrmm-cli: sealing reseal failed: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `ownrmm-cli sealing check-retire <version>` (`MT-312`).
+pub(crate) fn sealing_check_retire(args: &[&str]) -> ExitCode {
+    let [version_raw] = args else {
+        eprintln!("usage: ownrmm-cli sealing check-retire <version>");
+        return ExitCode::from(2);
+    };
+    let Some(version) = SealingKeys::parse_version(version_raw) else {
+        eprintln!("ownrmm-cli: version must be a canonical integer between 1 and 999999999");
+        return ExitCode::from(2);
+    };
+    let Some(url) = env_required(URL_VARIABLE) else {
+        eprintln!("ownrmm-cli: {URL_VARIABLE} is not set");
+        return ExitCode::from(2);
+    };
+    let keys = match parse_sealing_keys_env() {
+        Ok(keys) => keys,
+        Err(code) => return code,
+    };
+
+    match check_sealing_key_retire_blocking(&url, &keys, version) {
+        Ok(report) => {
+            if report.is_active_key {
+                eprintln!("REFUSE RETIRE  version=v{}  reason=active_key_cannot_be_retired", report.version);
+            }
+            if report.would_leave_no_keys {
+                eprintln!("REFUSE RETIRE  version=v{}  reason=removing_key_leaves_no_keys", report.version);
+            }
+            for (column, count) in &report.blocking_rows {
+                eprintln!("REFUSE RETIRE  version=v{}  column={column}  rows={count}", report.version);
+            }
+            if let Some(verify) = &report.verification_without_key {
+                for failure in &verify.failures {
+                    let kind = if failure.missing_key { "missing_key_version" } else { "decrypt_failed" };
+                    eprintln!(
+                        "REFUSE RETIRE  verify_without_v{}  column={}  row={}  key_version={}  reason={kind}",
+                        report.version, failure.column, failure.row_id, failure.key_version
+                    );
+                }
+            }
+            if report.can_retire() {
+                let verified_rows = report.verification_without_key.as_ref().map_or(0, |v| v.total_checked());
+                println!(
+                    "sealing check-retire: v{} is safe to remove from live OWNRMM_SEALING_KEYS \
+                     (0 rows reference v{}, {} sealed values verified without v{}). \
+                     Ensure every running ownrmm-server has already restarted onto the newer active key, \
+                     and keep v{} archived offline alongside pre-rotation backups.",
+                    report.version, report.version, verified_rows, report.version, report.version
+                );
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("ownrmm-cli: refusing to retire sealing key v{}", report.version);
+                ExitCode::from(1)
+            }
+        }
+        Err(error) => {
+            eprintln!("ownrmm-cli: sealing check-retire failed: {error}");
             ExitCode::from(2)
         }
     }
@@ -539,7 +757,8 @@ pub(crate) fn restore_quarantine_db() -> ExitCode {
             println!(
                 "Restored database sanitized: sessions_voided={} ceremonies_voided={} setup_tokens_voided={} \
                  jobs_lost={} tenants_with_lost_jobs={} trust_changes_dropped={} \
-                 signed_rules_disabled={} rollouts_paused={} terminals_ended={} partitions_changed={} expired_output_rows_deleted={}",
+                 signed_rules_disabled={} rollouts_paused={} terminals_ended={} partitions_changed={} \
+                 expired_output_rows_deleted={} expired_patch_evidence_rows_deleted={} stale_auth_rows_deleted={}",
                 report.sessions_voided,
                 report.ceremonies_voided,
                 report.setup_tokens_voided,
@@ -551,6 +770,8 @@ pub(crate) fn restore_quarantine_db() -> ExitCode {
                 report.terminals_ended,
                 report.partitions_changed,
                 report.expired_output_rows_deleted,
+                report.expired_patch_evidence_rows_deleted,
+                report.stale_auth_rows_deleted,
             );
             ExitCode::SUCCESS
         }
@@ -745,13 +966,9 @@ pub(crate) fn restore_release(args: &[&str]) -> ExitCode {
         eprintln!("ownrmm-cli: {URL_VARIABLE} is not set");
         return ExitCode::from(2);
     };
-    let Some(keys_raw) = env_required(SEALING_KEYS_VARIABLE) else {
-        eprintln!("ownrmm-cli: {SEALING_KEYS_VARIABLE} is not set");
-        return ExitCode::from(2);
-    };
-    let Ok(keys) = SealingKeys::parse(&keys_raw) else {
-        eprintln!("ownrmm-cli: {SEALING_KEYS_VARIABLE} is not valid version:key entries");
-        return ExitCode::from(2);
+    let keys = match parse_sealing_keys_env() {
+        Ok(keys) => keys,
+        Err(code) => return code,
     };
     let anchor = match anchor_arg {
         Some(path) => match AuditAnchor::read_file(Path::new(path)) {

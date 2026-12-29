@@ -514,6 +514,12 @@ pub struct Bounds {
     /// Periodic rollup cadence for completed UTC hours and late-arriving samples (`MT-125`, `MT-126`:
     /// 15 minutes).
     pub metric_rollup_interval: Duration,
+    /// Periodic stale authentication data purge cadence for `app.x_purge_stale_auth_data` (`MT-313`,
+    /// `MT-314`: 15 minutes).
+    pub stale_auth_purge_interval: Duration,
+    /// Maximum primary stale authentication rows deleted per `app.x_purge_stale_auth_data` call (`MT-313`,
+    /// `MT-314`: 1,000, clamped `1..=1,000`).
+    pub stale_auth_purge_batch: u32,
     /// Completed UTC hours rolled up per `app.x_rollup_metrics` call (`MT-23`, `MT-125`, `MT-126`: 4,
     /// clamped to `1..=24`).
     pub metric_rollup_hours_per_call: u32,
@@ -892,6 +898,8 @@ impl Default for Bounds {
             rule_pass_limit: 200,
             partition_roll_interval: Duration::from_secs(24 * 60 * 60),
             metric_rollup_interval: Duration::from_secs(15 * 60),
+            stale_auth_purge_interval: Duration::from_secs(15 * 60),
+            stale_auth_purge_batch: ownrmm_db::cross_tenant::STALE_AUTH_PURGE_BATCH,
             metric_rollup_hours_per_call: 4,
             metric_rollup_max_batches_per_pass: 24,
             metric_sample_batch_max: METRIC_SAMPLE_BATCH_MAX,

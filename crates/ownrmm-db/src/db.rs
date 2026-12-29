@@ -462,6 +462,10 @@ impl Db {
                 AND has_function_privilege(
                     to_regprocedure('app.x_backup_sweep_tenants(uuid,integer)'), 'EXECUTE'
                 ) IS TRUE
+                AND to_regclass('app.operator_setup_tokens_expiry') IS NOT NULL
+                AND has_function_privilege(
+                    to_regprocedure('app.x_purge_stale_auth_data(integer)'), 'EXECUTE'
+                ) IS TRUE
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

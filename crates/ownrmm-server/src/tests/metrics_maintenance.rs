@@ -408,3 +408,68 @@ fn mt_125_mt_126_server_maintenance_rolls_up_before_drop_handles_missed_runs_and
         world.database.destroy().await;
     });
 }
+
+#[test]
+fn mt_313_mt_314_active_worker_purges_stale_auth_data_and_candidate_never_purges() {
+    run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let admin = world.operator("p63a-admin", true).await;
+        let _active_cookie = world.session(&admin).await;
+        let web_url = world.database.web_url();
+        world.server.stop().await;
+
+        // Seed 1 stale (>45d) session + 1 recent (10d) session, each with 1 sa_view_uses row;
+        // 1 stale (>40d) setup token + 1 recent (5d) setup token;
+        // 2 stale (>24h) ceremonies (one on the stale session, one standalone) + 1 recent (1h) ceremony.
+        world.database.seed_stale_auth_rows(&admin.id).await;
+        let before = world.database.count_auth_tables().await;
+        assert_eq!(
+            before,
+            (3, 2, 3, 2),
+            "3 ceremonies, 2 sa_view_uses, 3 sessions (1 active+2 seeded), 2 setup tokens"
+        );
+
+        // 1. Candidate mode (`TM-56`, `MT-314`) MUST NOT purge a single row.
+        let cand_cfg = config(&web_url, 2);
+        let (cand_log, _) = Log::captured();
+        let candidate =
+            start_candidate(&cand_cfg, Bounds { health_timeout: Duration::from_secs(5), ..quick_bounds() }, cand_log)
+                .await
+                .expect("candidate starts");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(world.database.count_auth_tables().await, before, "candidate mode must purge nothing");
+        assert!(candidate.stop().await);
+
+        // 2. Active server's periodic maintenance loop purges stale rows in bounded batches (batch=1) while
+        //    leaving active and recent rows untouched, logging only non-secret integer counts.
+        let bounds = Bounds {
+            health_timeout: Duration::from_secs(5),
+            partition_roll_interval: Duration::from_secs(3600),
+            metric_rollup_interval: Duration::from_secs(3600),
+            stale_auth_purge_interval: Duration::from_millis(60),
+            stale_auth_purge_batch: 1,
+            job_expiry_sweep_interval: Duration::from_secs(3600),
+            job_reconcile_interval: Duration::from_secs(3600),
+            ..quick_bounds()
+        };
+        let cfg = config(&web_url, 4);
+        let server = TestServer::start_configured(&cfg, bounds, Vec::new(), Vec::new()).await;
+
+        let purged =
+            wait_until(Duration::from_secs(5), || async { world.database.count_auth_tables().await == (1, 1, 2, 1) })
+                .await;
+        assert!(
+            purged,
+            "active maintenance loop must purge stale auth rows and preserve active/recent ones, got {:?}",
+            world.database.count_auth_tables().await
+        );
+
+        let logs = server.log.lines().join("\n");
+        assert!(logs.contains("\"event\":\"stale_auth_purge_pass\""), "{logs}");
+        assert!(!logs.contains("stale_auth_purge_failed"), "{logs}");
+
+        server.stop().await;
+        world.db.close().await;
+        world.database.destroy().await;
+    });
+}

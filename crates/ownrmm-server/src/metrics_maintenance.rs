@@ -288,6 +288,9 @@ pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool
     let mut next_daily = Instant::now();
     let mut next_rollup = Instant::now();
     let mut next_purge = Instant::now();
+    // Schedule the first stale-auth purge one interval after startup (`MT-314`) so rolling-upgrade cutover
+    // does not add write/lock work during initial partition roll and fake-clock tests stay deterministic.
+    let mut next_stale_auth_purge = Instant::now() + shared.bounds.stale_auth_purge_interval;
     let mut next_patch_purge = Instant::now();
     let mut pending_post_catchup_drop = false;
 
@@ -416,6 +419,50 @@ pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool
                 }
             }
             next_tick = next_tick.min(next_purge);
+
+            // MT-313 / MT-314: bounded stale auth data purge (ceremonies > 24h, sessions/sa_view_uses/setup tokens > 30d).
+            if Instant::now() >= next_stale_auth_purge {
+                let effective_batch =
+                    shared.bounds.stale_auth_purge_batch.clamp(1, cross_tenant::STALE_AUTH_PURGE_BATCH);
+                let result = tokio::select! {
+                    biased;
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                    res = cross_tenant::purge_stale_auth_data(&shared.db, effective_batch) => res,
+                };
+                match result {
+                    Ok(report) => {
+                        if report.total_deleted() > 0 {
+                            shared.log.info(
+                                "stale_auth_purge_pass",
+                                &[
+                                    ("ceremonies_deleted", Logged::Number(report.ceremonies_deleted)),
+                                    ("sa_view_uses_deleted", Logged::Number(report.sa_view_uses_deleted)),
+                                    ("sessions_deleted", Logged::Number(report.sessions_deleted)),
+                                    ("setup_tokens_deleted", Logged::Number(report.setup_tokens_deleted)),
+                                ],
+                            );
+                        }
+                        if report.primary_deleted() >= u64::from(effective_batch)
+                            || report.sa_view_uses_deleted >= u64::from(cross_tenant::STALE_AUTH_CHILD_LIMIT)
+                        {
+                            yield_for_backlog = true;
+                        } else {
+                            next_stale_auth_purge = Instant::now() + shared.bounds.stale_auth_purge_interval;
+                        }
+                    }
+                    Err(error) => {
+                        let kind = format!("{:?}", error.kind());
+                        shared.log.warn("stale_auth_purge_failed", &[("kind", Logged::Text(&kind))]);
+                        next_stale_auth_purge = Instant::now() + shared.bounds.stale_auth_purge_interval;
+                    }
+                }
+            }
+            next_tick = next_tick.min(next_stale_auth_purge);
         }
         // MT-292 / WU-108: 400-day patch evidence retention purge on its own independent timer.
         if Instant::now() >= next_patch_purge {

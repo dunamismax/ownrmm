@@ -633,3 +633,135 @@ fn mt_90_the_constraints_refuse_what_they_should() {
         database.destroy().await;
     });
 }
+
+/// MT-310: bi-directional PostgreSQL catalog parity for the authoritative sealed-column registry
+/// (`SealedPlace::ALL`). Fails if any new `*_sealed`, `*_key_version`, or unclassified `bytea` column is
+/// added to schema `app` without updating `SealedPlace::ALL` and the sealing rotation/retirement commands.
+#[test]
+fn mt_310_every_sealed_and_bytea_column_is_accounted_for() {
+    use crate::credentials::SealedPlace;
+
+    // Explicit, reviewed allowlist of non-sealed `bytea` columns in schema `app` (digests, public keys,
+    // WebAuthn protocol blobs, audit chain hashes, job stdin/output, compiled policy documents).
+    const NON_SEALED_BYTEA_COLUMNS: &[&str] = &[
+        "_sqlx_migrations.checksum",
+        "audit_chain_heads.head_hash",
+        "audit_events.entry_hash",
+        "audit_events.prev_hash",
+        "ceremonies.browser_sha256",
+        "ceremonies.candidate_credential_id",
+        "ceremonies.candidate_public_key",
+        "ceremonies.challenge",
+        "compiled_policies.document",
+        "compiled_policies.sha256",
+        "compliance.policy_sha256",
+        "device_inventory_current.section_sha256",
+        "device_inventory_history.section_sha256",
+        "device_keys.public_key",
+        "device_patch_evidence.verified_policy_sha256",
+        "device_patch_outcomes.policy_sha256",
+        "device_policy_reports.policy_sha256",
+        "device_trust.root_key",
+        "device_trust_changes.new_root_key",
+        "device_trust_changes.root_key",
+        "devices.policy_hello_sha256",
+        "devices.policy_refused_hello_sha256",
+        "devices.policy_refused_sha256",
+        "devices.reported_policy_sha256",
+        "enrollment_tokens.token_sha256",
+        "global_script_versions.body_sha256",
+        "job_output.data",
+        "jobs.agent_output_sha256",
+        "jobs.body_sha256",
+        "jobs.output_sha256",
+        "jobs.request_fingerprint",
+        "jobs.start_nonce_sha256",
+        "jobs.stdin",
+        "operator_passkeys.credential_id",
+        "operator_passkeys.public_key",
+        "operator_setup_tokens.token_sha256",
+        "platform_audit_chain_head.head_hash",
+        "platform_audit_events.entry_hash",
+        "platform_audit_events.prev_hash",
+        "sessions.token_sha256",
+        "tenant_script_versions.body_sha256",
+        "tenant_settings.signing_root_key",
+    ];
+
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let mut admin = database.connect_as_superuser(true).await;
+
+        let catalog_rows = sqlx::query(
+            "SELECT c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod)
+             FROM pg_catalog.pg_attribute a
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'app'
+               AND a.attnum > 0
+               AND NOT a.attisdropped
+               AND c.relkind IN ('r', 'p')
+               AND NOT c.relispartition
+             ORDER BY 1, 2",
+        )
+        .fetch_all(&mut admin)
+        .await
+        .expect("read pg_attribute");
+
+        let mut col_types: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        let mut db_sealed_named: BTreeSet<String> = BTreeSet::new();
+        let mut db_key_version_named: BTreeSet<String> = BTreeSet::new();
+        let mut db_bytea: BTreeSet<String> = BTreeSet::new();
+
+        for row in &catalog_rows {
+            let table: String = row.get(0);
+            let col: String = row.get(1);
+            let ty: String = row.get(2);
+            let full = format!("{table}.{col}");
+            if col.contains("sealed") {
+                assert_eq!(ty, "bytea", "{full} contains `sealed` but is not bytea");
+                db_sealed_named.insert(full.clone());
+            }
+            if col.contains("key_version") {
+                assert_eq!(ty, "integer", "{full} contains `key_version` but is not integer");
+                db_key_version_named.insert(full.clone());
+            }
+            if ty == "bytea" {
+                db_bytea.insert(full.clone());
+            }
+            col_types.insert(full, ty);
+        }
+
+        // 1. Forward + reverse parity for every SealedPlace::ALL entry.
+        let mut registered_sealed: BTreeSet<String> = BTreeSet::new();
+        let mut registered_versions: BTreeSet<String> = BTreeSet::new();
+        for place in SealedPlace::ALL {
+            let sealed_col = format!("{}.{}", place.table_name(), place.sealed_column_name());
+            let version_col = format!("{}.{}", place.table_name(), place.version_column_name());
+            let row_id_col = format!("{}.{}", place.table_name(), place.row_id_column_name());
+            assert_eq!(sealed_col, place.column_name(), "column_name mismatch for {place:?}");
+            assert_eq!(col_types.get(&sealed_col).map(String::as_str), Some("bytea"), "missing/wrong {sealed_col}");
+            assert_eq!(col_types.get(&version_col).map(String::as_str), Some("integer"), "missing/wrong {version_col}");
+            assert_eq!(col_types.get(&row_id_col).map(String::as_str), Some("uuid"), "missing/wrong {row_id_col}");
+            assert!(registered_sealed.insert(sealed_col), "duplicate SealedPlace entry: {place:?}");
+            registered_versions.insert(version_col);
+        }
+
+        assert_eq!(db_sealed_named, registered_sealed, "schema `app` sealed columns must match SealedPlace::ALL 1:1");
+        assert_eq!(
+            db_key_version_named, registered_versions,
+            "schema `app` key_version columns must match SealedPlace::ALL 1:1"
+        );
+
+        // 2. Every bytea column in schema `app` is either in SealedPlace::ALL or explicitly allowlisted.
+        let non_sealed: BTreeSet<String> = NON_SEALED_BYTEA_COLUMNS.iter().map(|s| (*s).to_owned()).collect();
+        assert!(registered_sealed.is_disjoint(&non_sealed), "sealed and non-sealed bytea lists must be disjoint");
+        let expected_bytea: BTreeSet<String> = registered_sealed.union(&non_sealed).cloned().collect();
+        assert_eq!(
+            db_bytea, expected_bytea,
+            "every bytea column in schema `app` must be classified in SealedPlace::ALL or NON_SEALED_BYTEA_COLUMNS"
+        );
+
+        database.destroy().await;
+    });
+}

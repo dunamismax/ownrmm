@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ceremonies_deleted AS \"ceremonies_deleted!\",\n                  sa_view_uses_deleted AS \"sa_view_uses_deleted!\",\n                  sessions_deleted AS \"sessions_deleted!\",\n                  setup_tokens_deleted AS \"setup_tokens_deleted!\"\n           FROM app.x_purge_stale_auth_data($1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ceremonies_deleted!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "sa_view_uses_deleted!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "sessions_deleted!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "setup_tokens_deleted!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d79217b45770b100f5c255c7ffc2fe976ec586465cbeae10ee358d60e61e8b6c"
+}

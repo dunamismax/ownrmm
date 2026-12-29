@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT secret_key_version AS \"version!\", count(*) AS \"count!\"\n           FROM app.alert_routes\n           WHERE secret_sealed IS NOT NULL\n           GROUP BY secret_key_version\n           ORDER BY secret_key_version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "secret_key_version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      null
+    ]
+  },
+  "hash": "0174cfd9299389f596212cd2df21222fb961788dfd18514316ffa605ef613b40"
+}

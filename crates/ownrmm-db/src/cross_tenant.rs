@@ -646,6 +646,40 @@ pub(crate) async fn waiting_job_tenants_on(connection: &mut PgConnection, versio
 /// Default batch size for `app.x_purge_expired_patch_evidence` (`WU-108`, `MT-292`).
 pub const PATCH_EVIDENCE_PURGE_BATCH: u32 = 10_000;
 
+/// Maximum primary rows deleted per call to [`purge_stale_auth_data`] (`MT-313`, `MT-314`).
+pub const STALE_AUTH_PURGE_BATCH: u32 = 1_000;
+
+/// Maximum dependent child rows (`ceremonies` or `sa_view_uses`) deleted per stage of
+/// `app.x_purge_stale_auth_data` (`MT-23`, `MT-313`, `MT-314`).
+pub const STALE_AUTH_CHILD_LIMIT: u32 = 10_000;
+
+/// Counts returned by one call to `app.x_purge_stale_auth_data` (`MT-313`, `MT-314`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StaleAuthPurgeReport {
+    /// Expired ceremonies deleted (standalone plus dependent rows removed before expired parents).
+    pub ceremonies_deleted: u64,
+    /// Hourly `super_admin.view` deduplication rows removed alongside long-expired sessions.
+    pub sa_view_uses_deleted: u64,
+    /// Long-expired operator sessions (> 30 days) deleted.
+    pub sessions_deleted: u64,
+    /// Long-expired setup tokens (> 30 days) deleted.
+    pub setup_tokens_deleted: u64,
+}
+
+impl StaleAuthPurgeReport {
+    /// Primary auth rows deleted (ceremonies + sessions + setup tokens).
+    #[must_use]
+    pub const fn primary_deleted(self) -> u64 {
+        self.ceremonies_deleted.saturating_add(self.sessions_deleted).saturating_add(self.setup_tokens_deleted)
+    }
+
+    /// Total rows deleted across all four tables in this pass.
+    #[must_use]
+    pub const fn total_deleted(self) -> u64 {
+        self.primary_deleted().saturating_add(self.sa_view_uses_deleted)
+    }
+}
+
 /// MT-97, MT-111: deletes up to `limit` (at most [`OUTPUT_PURGE_BATCH`]) expired `job_output` rows across all
 /// tenants — active and archived alike — honoring each tenant's `output_retention_days` (default 90 days,
 /// Q-11) on the database's clock. Preserves `jobs` (including `output_sha256`) and both audit chains.
@@ -698,6 +732,58 @@ pub(crate) async fn purge_expired_patch_evidence_on(connection: &mut PgConnectio
         .fetch_one(&mut *connection)
         .await?;
     convert::unsigned(i64::from(deleted))
+}
+
+/// `MT-313`, `MT-314`: deletes up to `limit` (clamped `0..=1,000`) primary stale authentication rows on
+/// PostgreSQL's own clock (`ceremonies` past 24 h, `sessions` past 30 d with their dependent ceremonies and
+/// `sa_view_uses` hourly deduplication rows, and `operator_setup_tokens` past 30 d with their dependent
+/// ceremonies), preserving `audit_events`, `platform_audit_events`, RBAC roles, enrollment tokens, and jobs.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn purge_stale_auth_data(db: &Db, limit: u32) -> Result<StaleAuthPurgeReport, Error> {
+    let clamped = i32::try_from(limit.min(STALE_AUTH_PURGE_BATCH)).unwrap_or(1_000);
+    let row = sqlx::query!(
+        r#"SELECT ceremonies_deleted AS "ceremonies_deleted!",
+                  sa_view_uses_deleted AS "sa_view_uses_deleted!",
+                  sessions_deleted AS "sessions_deleted!",
+                  setup_tokens_deleted AS "setup_tokens_deleted!"
+           FROM app.x_purge_stale_auth_data($1)"#,
+        clamped
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    Ok(StaleAuthPurgeReport {
+        ceremonies_deleted: convert::unsigned(i64::from(row.ceremonies_deleted))?,
+        sa_view_uses_deleted: convert::unsigned(i64::from(row.sa_view_uses_deleted))?,
+        sessions_deleted: convert::unsigned(i64::from(row.sessions_deleted))?,
+        setup_tokens_deleted: convert::unsigned(i64::from(row.setup_tokens_deleted))?,
+    })
+}
+
+/// Calls `app.x_purge_stale_auth_data($1)` on an existing connection (`MT-35`, `MT-313`, `MT-314`, `TM-53`).
+pub(crate) async fn purge_stale_auth_data_on(
+    connection: &mut PgConnection,
+    limit: u32,
+) -> Result<StaleAuthPurgeReport, Error> {
+    let clamped = i32::try_from(limit.min(STALE_AUTH_PURGE_BATCH)).unwrap_or(1_000);
+    let row = sqlx::query!(
+        r#"SELECT ceremonies_deleted AS "ceremonies_deleted!",
+                  sa_view_uses_deleted AS "sa_view_uses_deleted!",
+                  sessions_deleted AS "sessions_deleted!",
+                  setup_tokens_deleted AS "setup_tokens_deleted!"
+           FROM app.x_purge_stale_auth_data($1)"#,
+        clamped
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    Ok(StaleAuthPurgeReport {
+        ceremonies_deleted: convert::unsigned(i64::from(row.ceremonies_deleted))?,
+        sa_view_uses_deleted: convert::unsigned(i64::from(row.sa_view_uses_deleted))?,
+        sessions_deleted: convert::unsigned(i64::from(row.sessions_deleted))?,
+        setup_tokens_deleted: convert::unsigned(i64::from(row.setup_tokens_deleted))?,
+    })
 }
 
 /// `MT-173`: erases the statement of trust changes that can do no more: ended, or for a device that is gone. Gives how many,
