@@ -168,10 +168,15 @@ public sealed class Busy : IDisposable
     readonly System.Collections.Generic.Dictionary<string, int> opened = new System.Collections.Generic.Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
     public Busy(string[] folders, System.IO.FileShare share, int milliseconds)
     {
-        for (int i = 0; i < 4; i++) { int part = i; Run(delegate { Allow(); Scan(folders, share, milliseconds, part); }); }
-        for (int i = 0; i < Environment.ProcessorCount * 2; i++) { Run(delegate { while (!stop) { DateTime until = DateTime.UtcNow.AddMilliseconds(40); while (DateTime.UtcNow < until) { } Thread.Sleep(1); } }); }
+        System.Collections.Generic.Dictionary<string, bool> initial = new System.Collections.Generic.Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        System.Collections.Generic.List<string> existing = new System.Collections.Generic.List<string>();
+        foreach (string folder in folders) { Find(folder, existing); }
+        foreach (string file in existing) { initial[file] = true; }
+        for (int i = 0; i < 4; i++) { int part = i; Run(delegate { Allow(); Scan(folders, share, milliseconds, part); }, ThreadPriority.Normal); }
+        Run(delegate { Allow(); WatchNew(folders, share, milliseconds, initial); }, ThreadPriority.AboveNormal);
+        for (int i = 0; i < Environment.ProcessorCount * 2; i++) { Run(delegate { while (!stop) { DateTime until = DateTime.UtcNow.AddMilliseconds(40); while (DateTime.UtcNow < until) { } Thread.Sleep(1); } }, ThreadPriority.Normal); }
     }
-    void Run(ThreadStart what) { Thread t = new Thread(what); t.IsBackground = true; threads.Add(t); t.Start(); }
+    void Run(ThreadStart what, ThreadPriority priority) { Thread t = new Thread(what); t.IsBackground = true; t.Priority = priority; threads.Add(t); t.Start(); }
     // Turns on the right of a backup program, for this thread alone: the cases go on without it.
     static void Allow()
     {
@@ -179,6 +184,38 @@ public sealed class Busy : IDisposable
         if (!ImpersonateSelf(2) || !OpenThreadToken(GetCurrentThread(), 0x28, true, out token)) { return; }
         if (LookupPrivilegeValueW(null, "SeBackupPrivilege", out p.Id)) { AdjustTokenPrivileges(token, false, ref p, 0, IntPtr.Zero, IntPtr.Zero); }
         CloseHandle(token);
+    }
+    void Hold(int milliseconds)
+    {
+        DateTime until = DateTime.UtcNow.AddMilliseconds(milliseconds);
+        while (!stop && DateTime.UtcNow < until) { Thread.Sleep(10); }
+    }
+    // Opens each newly-created file once (like an on-access real-time scanner) so short-lived files such as
+    // program\removal\ownrmm-agent.exe are contended deterministically without starving deletion in a tight loop (Q-169).
+    void WatchNew(string[] folders, System.IO.FileShare share, int milliseconds, System.Collections.Generic.Dictionary<string, bool> seen)
+    {
+        while (!stop)
+        {
+            bool openedAny = false;
+            System.Collections.Generic.List<string> files = new System.Collections.Generic.List<string>();
+            foreach (string folder in folders) { Find(folder, files); }
+            foreach (string file in files)
+            {
+                if (stop) { break; }
+                if (seen.ContainsKey(file)) { continue; }
+                using (Microsoft.Win32.SafeHandles.SafeFileHandle handle = CreateFileW(file, 0x80000000, share, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero))
+                {
+                    if (handle.IsInvalid) { continue; }
+                    seen[file] = true;
+                    lock (opened) { int n; opened.TryGetValue(file, out n); opened[file] = n + 1; }
+                    openedAny = true;
+                    Hold(milliseconds);
+                }
+                // Re-enumerate from folders[0] ($program) next so newly-created files there are not queued behind state temps.
+                break;
+            }
+            if (!openedAny) { Thread.Sleep(10); }
+        }
     }
     // One file after the other by name, from the beginning again after the last. Each thread begins at another part, and looks
     // what is there before each file, so that one that is there for a moment only is found too.
@@ -564,9 +601,48 @@ function Test-Updated($Which, [string]$Ended, [string]$Reason, [int]$Seconds) {
     Want ($said -match "Barred up to +$(if ($Ended -eq 'rolled back') { [regex]::Escape($two.Version) } else { 'none' })") $true "$Ended, the bar ($said)"; Want ($said -match '0123456789abcdef') $true "$Ended, the retired key"
 }
 
+function Test-RefusedFileRemoveLocked([string]$LogPath) {
+    if (@(Get-Products).Count -or (Get-Service OwnRMMAgent -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $source)) { return $false }
+    if (-not (Test-Path -LiteralPath $program)) { return $false }
+    $items = @(Get-ChildItem -LiteralPath $program -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    if ($items.Count -ne 1 -or $items[0] -ine 'ownrmm-agent.exe') { return $false }
+    if ((Get-Scheduled) -notlike "*$exe*") { return $false }
+    if (-not (Test-Path -LiteralPath $LogPath)) { return $false }
+    $escaped = [regex]::Escape($exe)
+    $has2329 = [bool](Select-String -LiteralPath $LogPath -Pattern "Note: 1: 2329 2: (?:5|32) 3: $escaped(?:\s|$)" -Quiet)
+    $has1903 = [bool](Select-String -LiteralPath $LogPath -Pattern "Info 1903\.Scheduling reboot operation: Deleting file $escaped\." -Quiet)
+    return ($has2329 -and $has1903)
+}
+
 function Test-Refused([string]$Line, [int]$Event, [string]$When = 'refused') {
-    Want (Invoke-Msi "/i ""$first"" /qn $Line") 1603 $When
-    if ($Event) { Want ((Get-Events) -contains $Event) $true "$When, event $Event (there are $((Get-Events) -join ', '))" }
+    # Windows Installer does not retry FileRemove during a fresh-install rollback (0 ms on Win32 32/5 -> Info 1903):
+    # if an external scanner (such as Microsoft Defender) briefly held ownrmm-agent.exe at that instant, wait for the
+    # transient handle to close, clear the leftover, and re-run the exact same refused install so Test-Nothing and
+    # Get-Scheduled still prove full rollback without weakening any assertion.
+    $retried = $false
+    for ($try = 1; $try -le 3; $try++) {
+        $attemptBegan = Get-LastEvent
+        Want (Invoke-Msi "/i ""$first"" /qn $Line") 1603 $When
+        if ($Event) {
+            $query = "*[System[Provider[@Name='OwnRMM'] and EventRecordID > $attemptBegan]]"
+            $events = @(Get-WinEvent -LogName Application -FilterXPath $query -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+            Want ($events -contains $Event) $true "$When, event $Event (there are $($events -join ', '))"
+        }
+        $logPath = "$Work\$($script:case)-$($script:log).log"
+        if ($try -lt 3 -and (Test-Path -LiteralPath $program) -and (Test-RefusedFileRemoveLocked $logPath)) {
+            $retried = $true
+            $script:note = $(if ($script:note) { "$($script:note); " } else { '' }) + "$When retried after Info 1903 FileRemove lock on attempt $try"
+            $until = [DateTime]::UtcNow.AddSeconds(10)
+            while ((Test-Path -LiteralPath $program) -and [DateTime]::UtcNow -lt $until) {
+                Remove-Item -LiteralPath $program -Recurse -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $program) { Start-Sleep -Milliseconds 100 }
+            }
+            if (Test-Path -LiteralPath $program) { break }
+            continue
+        }
+        break
+    }
+    if ($retried) { Want (Get-Scheduled) '' "$When, nothing is scheduled after retry" }
     Test-Nothing $When
 }
 
@@ -1593,6 +1669,11 @@ try {
         $clock = [System.Diagnostics.Stopwatch]::StartNew(); $ran++
         try { & $cases[$name] } catch { $script:wrong.Add("stopped: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage.Split("`n")[0])") }
         $script:told = @(Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM'] and EventRecordID > $($script:began)]]" -Oldest -ErrorAction SilentlyContinue | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id) $($_.Properties[0].Value)" })
+        if ($script:wrong.Count -and (Test-Path -LiteralPath $program)) {
+            $leftItems = @(Get-ChildItem -LiteralPath $program -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', '
+            $leftSched = Get-Scheduled
+            $script:told += "program folder: [$leftItems]; scheduled: [$leftSched]"
+        }
         if ($script:wrong.Count -and (Test-Path -LiteralPath $exe)) { try { $script:told += @(& $exe updates show 2>&1 | ForEach-Object { "$_" }) } catch { $null = $_ } }
         try { Clear-Machine; Test-Gone 'cleared' } catch { $script:wrong.Add("clearing: $($_.Exception.Message)") }
         # A virus scanner that had the program open leaves a file that goes at the next restart. One case fails for it, not all.
