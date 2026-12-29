@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff rotated from `BUILD.md` on 2026-12-29
+
+**2026-12-29 · Track P, D, S · Implemented and verified `P6.3a · Rotate sealing keys and bound stale data` (migration `0050_stale_auth_purge.sql`).**
+
+- Authored `MT-310`–`MT-314` in `docs/spec/multi-tenancy.md`, completed the mandatory `Q-87` fresh-context independent second reading (1 critical, 5 major, and 4 minor findings incorporated before coding), and updated `docs/security.md` (§6, §15) and `docs/schema.md`.
+- Enumerated all five sealed columns in `SealedPlace::ALL` (`operator_totp.seed_sealed`, `ceremonies.pending_seed_sealed`, `jobs.secret_env_sealed`, `jobs.statement_salt_sealed`, `alert_routes.secret_sealed`) with a bi-directional PostgreSQL `pg_attribute` catalog test (`mt_310`), `Zeroizing` key/plaintext handling, and online interruptible `ownrmm-cli sealing status|reseal|check-retire|verify` (`FOR NO KEY UPDATE SKIP LOCKED`, atomic dual-column `app.jobs` re-encryption with CAS guards, per-column early-retire refusal, and real PG 18 `pg_dump`/`pg_restore` old-vs-new key backup verification).
+- Added forward-only migration `0050_stale_auth_purge.sql` (`operator_setup_tokens_expiry` index + `SECURITY DEFINER` `app.x_purge_stale_auth_data(integer)` with `MATERIALIZED` `due` CTEs, `FOR UPDATE SKIP LOCKED`, `LIMIT 10000` child caps, `NO ACTION` FKs and audit chains preserved, and zero direct `DELETE` granted to `<db>_web` on `operator_setup_tokens` or `sa_view_uses`), `TM-56` candidate readiness witnesses + `0..=49 -> 50` upgrade test, active-only server scheduling in `metrics_maintenance::run_periodic` (first run after `stale_auth_purge_interval = 15 min` so cutover startup avoids write churn), and synchronous draining in `ownrmm-cli restore quarantine-db`.
+- Verified the full §4 Rust gate on disposable `UTF8`/`C` PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`): `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (`57` suites / `3,044` passed / `0` failed), `./scripts/check-workspace.sh`, and `./scripts/sqlx-prepare.sh --check`. Next: deploy `P5.6` and `P6.3a` (migration `0050`) to `ubuntu-vm` and run live `sealing status`/`verify` before closing `P6.3a`.
+
 ## Finished step moved from `BUILD.md` on 2026-12-29 (`P5.6`)
 
 - [x] **P5.6 · Ship the license texts with the programs** · Track O · Depends on: P4.4 (closed) · **Before anybody outside the team gets a build**

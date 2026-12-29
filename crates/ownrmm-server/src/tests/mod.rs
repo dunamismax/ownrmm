@@ -35,6 +35,7 @@ mod jobs_integration;
 mod library_and_jobs;
 mod lifecycle;
 mod lifetime;
+mod load_calibration;
 mod local_admin_alerts;
 mod metrics_ingest;
 mod metrics_maintenance;

@@ -121,6 +121,7 @@ expect_jobs "the installer of the browsers, which every job with browser tests r
 expect_jobs "that installer's test, which only the ops job runs" "false false false false true" scripts/test-ci-install-browsers.sh
 expect_jobs "that check's own test, which only the ops job runs" "false false false false true" scripts/test-ci-postgres-version.sh
 expect_jobs "the independent external health probe starts rust and ops" "true false false false true" deploy/check-ownrmm-health.sh
+expect_jobs "the staging load-test wrapper starts rust and ops" "true false false false true" deploy/load-test.sh
 expect_jobs "the external health probe offline test starts ops" "false false false false true" scripts/test-check-ownrmm-health.sh
 # Files outside crates/ that Rust code embeds: a test in the crate compares
 # each with the code, so the Rust gate answers for them too.

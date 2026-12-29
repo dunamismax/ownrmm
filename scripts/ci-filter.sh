@@ -104,6 +104,8 @@ classify() {
     scripts/agent-trusts-no-dev-key.sh) echo "rust agent ops" ;;
     # Independent external health probe: tested in both the ops job and ownrmm-server's Rust integration suite.
     deploy/check-ownrmm-health.sh) echo "rust ops" ;;
+    # Isolated staging load-test wrapper: tested in both the ops job and ownrmm-server's Rust calibration suite.
+    deploy/load-test.sh) echo "rust ops" ;;
     # Installs the browsers for each job that runs browser tests.
     scripts/ci-install-browsers.sh) echo "server web site ops" ;;
     web/*) echo "server web" ;;
