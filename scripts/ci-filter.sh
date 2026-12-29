@@ -102,6 +102,8 @@ classify() {
     scripts/agent-build.ps1 | scripts/third-party-notices.rs | scripts/third-party-notices.sh | scripts/test-third-party-notices.sh) echo "rust agent ops" ;;
     # A Rust test reads it as well.
     scripts/agent-trusts-no-dev-key.sh) echo "rust agent ops" ;;
+    # Independent external health probe: tested in both the ops job and ownrmm-server's Rust integration suite.
+    deploy/check-ownrmm-health.sh) echo "rust ops" ;;
     # Installs the browsers for each job that runs browser tests.
     scripts/ci-install-browsers.sh) echo "server web site ops" ;;
     web/*) echo "server web" ;;

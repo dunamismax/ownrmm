@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::Duration;
 
 use ownrmm_db::credentials::{Decoy, PASSWORD_PARAMS, PasswordHash, PasswordParams, RelyingParty, SealingKeys};
@@ -267,6 +267,18 @@ pub struct Bounds {
     pub operator_upgrades: usize,
     /// How long `GET /healthz` waits for the database before it answers `503`.
     pub health_timeout: Duration,
+    /// Maximum concurrent TCP connections on the dedicated loopback metrics listener (`MT-315.4`: 8).
+    pub metrics_connections: usize,
+    /// Header/idle deadline on the loopback metrics listener (`MT-315.4`: 5 seconds).
+    pub metrics_header_timeout: Duration,
+    /// Header-wait room places on the loopback metrics listener (`MT-315.4`: 4, strictly `< metrics_connections`).
+    pub metrics_waiting: usize,
+    /// Total handler and response-write deadline on the loopback metrics listener (`MT-315.4`: 5 seconds).
+    pub metrics_request_timeout: Duration,
+    /// Live database probe timeout for `/metrics` (`MT-315.4`, `MT-317`: 2 seconds).
+    pub metrics_probe_timeout: Duration,
+    /// Maximum concurrent DB-probing scrapes on `/metrics` (`MT-315.4`: 2).
+    pub metrics_concurrency: usize,
     /// How long a new active server waits at startup for a stopping incumbent to release the PostgreSQL
     /// active-server session advisory lock before failing cleanly (`TM-56`, `P1.9c`: 30 seconds).
     pub active_fence_timeout: Duration,
@@ -779,6 +791,12 @@ impl Default for Bounds {
             agent_upgrades: 4_096,
             operator_upgrades: 32,
             health_timeout: Duration::from_secs(2),
+            metrics_connections: 8,
+            metrics_header_timeout: Duration::from_secs(5),
+            metrics_waiting: 4,
+            metrics_request_timeout: Duration::from_secs(5),
+            metrics_probe_timeout: Duration::from_secs(2),
+            metrics_concurrency: 2,
             active_fence_timeout: Duration::from_secs(30),
             drain_timeout: Duration::from_secs(10),
             sign_in_client: Rule::SIGN_IN_CLIENT,
@@ -1044,6 +1062,10 @@ pub(crate) struct Shared {
     pub(crate) handshake_failures_logged_ms: AtomicU64,
     /// Live and displaced authenticated agent channels, keyed by device and tenant.
     pub(crate) channels: Arc<ChannelRegistry>,
+    /// Live accepted open TCP connections on the agent listener (`MT-316.3`).
+    pub(crate) agent_open_connections: Arc<AtomicUsize>,
+    /// Concurrency gate for DB-probing `/metrics` scrapes (`MT-315.4`: 2).
+    pub(crate) metrics_slots: Arc<tokio::sync::Semaphore>,
     /// In-memory device presence table flushed to PostgreSQL in batches (MT-40, MT-104).
     pub(crate) presence: Arc<PresenceTracker>,
     /// Job dispatch scheduler, startup expiry gate, and per-tenant reconcile coordinator (PR-145, PR-146).
@@ -1365,6 +1387,8 @@ impl AppState {
                 bounds.channel_rapid_replace_entries,
                 bounds.policy_set_tracker_entries,
             ),
+            agent_open_connections: Arc::new(AtomicUsize::new(0)),
+            metrics_slots: Arc::new(tokio::sync::Semaphore::new(bounds.metrics_concurrency.max(1))),
             presence: PresenceTracker::new(bounds.presence_flush_interval, bounds.presence_batch_max),
             scheduler: JobScheduler::new(),
             builtins,
@@ -1825,6 +1849,22 @@ mod tests {
                 bounds.backup_reeval_queue_max,
             ),
             (Duration::from_secs(60), 100, 100, 100, 1_024)
+        );
+        // `docs/spec/multi-tenancy.md`, MT-315–MT-317; `docs/security.md`, section 6.
+        assert_eq!(
+            (
+                bounds.metrics_connections,
+                bounds.metrics_header_timeout,
+                bounds.metrics_waiting,
+                bounds.metrics_request_timeout,
+                bounds.metrics_probe_timeout,
+                bounds.metrics_concurrency,
+            ),
+            (8, Duration::from_secs(5), 4, Duration::from_secs(5), Duration::from_secs(2), 2)
+        );
+        assert!(
+            bounds.metrics_waiting >= 1 && bounds.metrics_waiting < bounds.metrics_connections,
+            "metrics header room must be strictly below metrics_connections"
         );
     }
 

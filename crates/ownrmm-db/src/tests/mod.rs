@@ -33,6 +33,7 @@ mod remote_access;
 mod rollouts;
 mod rules;
 mod sealing_and_purge;
+mod service_metrics;
 mod signature_withdrawals;
 mod signed_rules;
 mod signing;
@@ -178,6 +179,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_sa_fleet_devices",
     "x_sa_tenants",
     "x_sa_tenants_v2",
+    "x_service_queue_metrics",
     "x_waiting_job_tenants",
 ];
 

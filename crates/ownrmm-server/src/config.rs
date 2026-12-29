@@ -28,6 +28,9 @@ pub const DATABASE_POOL: &str = "OWNRMM_DATABASE_POOL";
 pub const AGENT_LISTEN: &str = "OWNRMM_AGENT_LISTEN";
 /// Where the operator API listens: a loopback address and a port.
 pub const OPERATOR_LISTEN: &str = "OWNRMM_OPERATOR_LISTEN";
+/// Optional loopback-only Prometheus metrics listener address (`TM-47`, `MT-315`, `P6.3b`).
+/// Bound strictly in `ServerMode::Active` (validated but never bound in `ServerMode::Candidate`).
+pub const METRICS_LISTEN_ADDR: &str = "OWNRMM_METRICS_LISTEN_ADDR";
 /// The mark the reverse proxy adds to a request for the agent listener (TM-48). A secret.
 pub const AGENT_PROXY_SECRET: &str = "OWNRMM_AGENT_PROXY_SECRET";
 /// The mark the reverse proxy adds to a request for the operator listener (TM-48). A secret.
@@ -103,6 +106,8 @@ pub struct Config {
     pub agent_listen: SocketAddr,
     /// Where the operator API listens.
     pub operator_listen: SocketAddr,
+    /// Optional loopback-only Prometheus metrics listener (`MT-315`, `TM-47`).
+    pub metrics_listen: Option<SocketAddr>,
     /// The proxy's mark for the agent listener.
     pub agent_proxy_secret: Secret,
     /// The proxy's mark for the operator listener.
@@ -150,6 +155,32 @@ fn listen(lookup: &impl Fn(&str) -> Option<String>, variable: &'static str) -> R
         });
     }
     Ok(address)
+}
+
+fn optional_listen(
+    lookup: &impl Fn(&str) -> Option<String>,
+    variable: &'static str,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    let Some(raw) = lookup(variable) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Err(ConfigError {
+            variable,
+            problem: "must be unset or a loopback IP address and port, such as 127.0.0.1:4343",
+        });
+    }
+    let address: SocketAddr = raw
+        .parse()
+        .map_err(|_| ConfigError { variable, problem: "must be an IP address and a port, such as 127.0.0.1:4343" })?;
+    if !address.ip().is_loopback() {
+        // TM-47: the metrics listener is strictly loopback-only and never exposed externally.
+        return Err(ConfigError {
+            variable,
+            problem: "must be a loopback address: the server listens on loopback only",
+        });
+    }
+    Ok(Some(address))
 }
 
 fn proxy_secret(lookup: &impl Fn(&str) -> Option<String>, variable: &'static str) -> Result<Secret, ConfigError> {
@@ -242,12 +273,30 @@ pub fn parse_migrate_lock_timeout(lookup: impl Fn(&str) -> Option<String>) -> Re
 }
 
 impl Config {
-    /// Reads the settings through `lookup`, which answers for one variable's name as `std::env::var` does.
+    /// Reads the settings through `lookup`, which answers for one variable's name as `std::env::var` does,
+    /// assuming active server mode.
     ///
     /// # Errors
     ///
     /// The first [`ConfigError`] found.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        Self::from_lookup_for_mode(lookup, crate::state::ServerMode::Active)
+    }
+
+    /// Reads the settings through `lookup` for an explicit [`crate::state::ServerMode`].
+    ///
+    /// In `ServerMode::Candidate`, `OWNRMM_METRICS_LISTEN_ADDR` is still validated for syntax and loopback
+    /// enforcement (`TM-47`) so misconfiguration is caught before stopping the incumbent, while port-collision
+    /// checks against candidate ephemeral ports are skipped because candidate mode never binds the metrics
+    /// listener (`MT-315.2`, `TM-56`).
+    ///
+    /// # Errors
+    ///
+    /// The first [`ConfigError`] found.
+    pub fn from_lookup_for_mode(
+        lookup: impl Fn(&str) -> Option<String>,
+        mode: crate::state::ServerMode,
+    ) -> Result<Self, ConfigError> {
         let database_url_raw = required(&lookup, DATABASE_URL)?;
         if ownrmm_db::validate_database_url(&database_url_raw).is_err() {
             return Err(ConfigError {
@@ -268,6 +317,17 @@ impl Config {
         let operator_listen = listen(&lookup, OPERATOR_LISTEN)?;
         if agent_listen == operator_listen && agent_listen.port() != 0 {
             return Err(ConfigError { variable: OPERATOR_LISTEN, problem: "must differ from OWNRMM_AGENT_LISTEN" });
+        }
+        let metrics_listen = optional_listen(&lookup, METRICS_LISTEN_ADDR)?;
+        if mode == crate::state::ServerMode::Active
+            && let Some(metrics) = metrics_listen
+            && metrics.port() != 0
+            && (metrics == agent_listen || metrics == operator_listen)
+        {
+            return Err(ConfigError {
+                variable: METRICS_LISTEN_ADDR,
+                problem: "must differ from OWNRMM_AGENT_LISTEN and OWNRMM_OPERATOR_LISTEN",
+            });
         }
         let agent_proxy_secret = proxy_secret(&lookup, AGENT_PROXY_SECRET)?;
         let operator_proxy_secret = proxy_secret(&lookup, OPERATOR_PROXY_SECRET)?;
@@ -312,6 +372,7 @@ impl Config {
             pool_size,
             agent_listen,
             operator_listen,
+            metrics_listen,
             agent_proxy_secret,
             operator_proxy_secret,
             operator_origin,
@@ -549,6 +610,65 @@ mod tests {
         let folder = std::env::temp_dir();
         let config = with(RELEASE_DIR, folder.to_str().expect("utf8")).expect("a folder");
         assert_eq!((config.release_dir, config.state_dir), (Some(folder), None));
+    }
+
+    #[test]
+    fn tm_47_mt_315_metrics_listener_is_optional_strictly_loopback_and_distinct() {
+        // Default unset -> None.
+        assert_eq!(read(&complete()).expect("default").metrics_listen, None);
+
+        // Non-loopback and malformed values refused, naming the variable and never the value.
+        for bad in [
+            "",
+            "0.0.0.0:9999",
+            "192.168.1.10:9999",
+            "[::]:9999",
+            "203.0.113.5:9999",
+            "localhost:9999",
+            "127.0.0.2",
+            "9999",
+        ] {
+            let err = with(METRICS_LISTEN_ADDR, bad).expect_err("refused");
+            assert_eq!(err.variable, METRICS_LISTEN_ADDR, "{bad:?}");
+            if !bad.is_empty() {
+                assert!(!err.to_string().contains(bad), "{err}");
+            }
+        }
+
+        // Valid IPv4, IPv6 loopback, and port 0 accepted.
+        assert_eq!(
+            with(METRICS_LISTEN_ADDR, "127.0.0.1:4343").expect("v4").metrics_listen,
+            Some("127.0.0.1:4343".parse().expect("addr"))
+        );
+        assert_eq!(
+            with(METRICS_LISTEN_ADDR, "[::1]:4343").expect("v6").metrics_listen,
+            Some("[::1]:4343".parse().expect("addr"))
+        );
+        assert!(with(METRICS_LISTEN_ADDR, "127.0.0.1:0").is_ok());
+
+        // Collision with agent or operator listener refused in Active mode, allowed in Candidate mode.
+        assert_eq!(
+            with(METRICS_LISTEN_ADDR, "127.0.0.1:4331").expect_err("collides agent").variable,
+            METRICS_LISTEN_ADDR
+        );
+        assert_eq!(
+            with(METRICS_LISTEN_ADDR, "127.0.0.1:4332").expect_err("collides operator").variable,
+            METRICS_LISTEN_ADDR
+        );
+        let mut colliding = complete();
+        colliding.insert(METRICS_LISTEN_ADDR, "127.0.0.1:4331".to_owned());
+        assert!(
+            Config::from_lookup_for_mode(|k| colliding.get(k).cloned(), crate::state::ServerMode::Candidate).is_ok()
+        );
+        // Candidate mode STILL rejects non-loopback metrics addresses!
+        let mut bad_candidate = complete();
+        bad_candidate.insert(METRICS_LISTEN_ADDR, "0.0.0.0:4343".to_owned());
+        assert_eq!(
+            Config::from_lookup_for_mode(|k| bad_candidate.get(k).cloned(), crate::state::ServerMode::Candidate)
+                .expect_err("non-loopback refused in candidate")
+                .variable,
+            METRICS_LISTEN_ADDR
+        );
     }
 
     #[test]

@@ -28,6 +28,7 @@ use ownrmm_proto::metrics::METRIC_ROLLUP_HOURS_MAX;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::entropy::{Clock, Wall};
 use crate::log::Value as Logged;
 use crate::state::{AppState, Shared};
 
@@ -50,11 +51,21 @@ pub struct MaintenancePassReport {
     pub stopped: bool,
 }
 
-/// Process-wide coordinator for metric partition rolling and hourly rollups (`MT-126`).
+/// Process-wide coordinator for metric partition rolling and hourly rollups (`MT-126`, `MT-316`).
 pub struct MetricsMaintenance {
     initial_roll_done: AtomicBool,
     daily_passes_completed: AtomicU64,
     rollup_passes_completed: AtomicU64,
+    /// Monotonic ms of the most recent successful `app.x_roll_partitions()` call (`0` = process start).
+    last_partition_roll_mono_ms: AtomicU64,
+    /// Wall Unix epoch seconds of the most recent successful `app.x_roll_partitions()` call (`0` = never).
+    last_partition_roll_wall_s: AtomicU64,
+    /// Cumulative failed partition-roll / daily maintenance attempts since process start.
+    partition_roll_failures: AtomicU64,
+    /// Wall Unix epoch seconds of the most recent successful `app.x_purge_stale_auth_data` call (`0` = never).
+    last_stale_auth_purge_wall_s: AtomicU64,
+    /// Cumulative failed `app.x_purge_stale_auth_data` attempts since process start.
+    stale_auth_purge_failures: AtomicU64,
 }
 
 impl fmt::Debug for MetricsMaintenance {
@@ -63,6 +74,10 @@ impl fmt::Debug for MetricsMaintenance {
             .field("initial_roll_done", &self.initial_roll_done.load(Ordering::Acquire))
             .field("daily_passes_completed", &self.daily_passes_completed.load(Ordering::Acquire))
             .field("rollup_passes_completed", &self.rollup_passes_completed.load(Ordering::Acquire))
+            .field("last_partition_roll_wall_s", &self.last_partition_roll_wall_s.load(Ordering::Acquire))
+            .field("partition_roll_failures", &self.partition_roll_failures.load(Ordering::Acquire))
+            .field("last_stale_auth_purge_wall_s", &self.last_stale_auth_purge_wall_s.load(Ordering::Acquire))
+            .field("stale_auth_purge_failures", &self.stale_auth_purge_failures.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
@@ -75,6 +90,11 @@ impl MetricsMaintenance {
             initial_roll_done: AtomicBool::new(false),
             daily_passes_completed: AtomicU64::new(0),
             rollup_passes_completed: AtomicU64::new(0),
+            last_partition_roll_mono_ms: AtomicU64::new(0),
+            last_partition_roll_wall_s: AtomicU64::new(0),
+            partition_roll_failures: AtomicU64::new(0),
+            last_stale_auth_purge_wall_s: AtomicU64::new(0),
+            stale_auth_purge_failures: AtomicU64::new(0),
         })
     }
 
@@ -84,9 +104,61 @@ impl MetricsMaintenance {
         self.initial_roll_done.load(Ordering::Acquire)
     }
 
-    /// Marks the initial startup partition roll complete.
-    pub(crate) fn mark_initial_roll_done(&self) {
+    /// Marks a successful `app.x_roll_partitions()` pass on both monotonic and wall clocks (`MT-316`).
+    pub(crate) fn record_partition_roll_success(&self, clock: &Clock, wall: &Wall) {
+        self.last_partition_roll_mono_ms.store(clock.monotonic_ms(), Ordering::Release);
+        self.last_partition_roll_wall_s.store(wall.now_ms() / 1_000, Ordering::Release);
         self.initial_roll_done.store(true, Ordering::Release);
+    }
+
+    /// Increments the failed partition-roll attempt counter (`MT-316`).
+    pub(crate) fn record_partition_roll_failure(&self) {
+        self.partition_roll_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks a successful `app.x_purge_stale_auth_data` pass (`MT-316`).
+    pub(crate) fn record_stale_auth_purge_success(&self, wall: &Wall) {
+        self.last_stale_auth_purge_wall_s.store(wall.now_ms() / 1_000, Ordering::Release);
+    }
+
+    /// Increments the failed `app.x_purge_stale_auth_data` attempt counter (`MT-316`).
+    pub(crate) fn record_stale_auth_purge_failure(&self) {
+        self.stale_auth_purge_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Unix epoch seconds of the last successful `app.x_roll_partitions()` call (`0` if none yet).
+    #[must_use]
+    pub fn partition_roll_last_success_timestamp_seconds(&self) -> u64 {
+        self.last_partition_roll_wall_s.load(Ordering::Acquire)
+    }
+
+    /// Monotonic age in seconds since the last successful partition roll (or since server start when none
+    /// has succeeded yet; `MT-316`).
+    #[must_use]
+    pub fn partition_roll_age_seconds(&self, clock: &Clock) -> f64 {
+        let last_mono = self.last_partition_roll_mono_ms.load(Ordering::Acquire);
+        let elapsed_ms = clock.monotonic_ms().saturating_sub(last_mono);
+        #[expect(clippy::cast_precision_loss, reason = "monotonic uptime ms fits well within f64 mantissa")]
+        let seconds = elapsed_ms as f64 / 1_000.0;
+        seconds
+    }
+
+    /// Cumulative failed partition-roll attempts since process start (`MT-316`).
+    #[must_use]
+    pub fn partition_roll_failures_total(&self) -> u64 {
+        self.partition_roll_failures.load(Ordering::Relaxed)
+    }
+
+    /// Unix epoch seconds of the last successful `app.x_purge_stale_auth_data` call (`0` if none yet).
+    #[must_use]
+    pub fn stale_auth_purge_last_success_timestamp_seconds(&self) -> u64 {
+        self.last_stale_auth_purge_wall_s.load(Ordering::Acquire)
+    }
+
+    /// Cumulative failed `app.x_purge_stale_auth_data` attempts since process start (`MT-316`).
+    #[must_use]
+    pub fn stale_auth_purge_failures_total(&self) -> u64 {
+        self.stale_auth_purge_failures.load(Ordering::Relaxed)
     }
 
     /// Number of completed full (startup/daily) maintenance passes since process start.
@@ -102,14 +174,14 @@ impl MetricsMaintenance {
     }
 }
 
-/// Runs the pre-listener active-startup `app.x_roll_partitions()` call (`MT-126.2`).
+/// Runs the pre-listener active-startup `app.x_roll_partitions()` call (`MT-126.2`, `MT-316`).
 ///
 /// # Errors
 ///
 /// A database error from `app.x_roll_partitions()`.
 pub(crate) async fn run_startup_roll(state: &Shared) -> Result<u32, ownrmm_db::Error> {
     let changed = cross_tenant::roll_partitions(&state.db).await?;
-    state.metrics_maintenance.mark_initial_roll_done();
+    state.metrics_maintenance.record_partition_roll_success(&state.clock, &state.wall);
     Ok(changed)
 }
 
@@ -193,7 +265,7 @@ pub(crate) async fn run_full_maintenance_pass(
     }
 
     let partitions_changed = cross_tenant::roll_partitions(&state.db).await?;
-    state.metrics_maintenance.mark_initial_roll_done();
+    state.metrics_maintenance.record_partition_roll_success(&state.clock, &state.wall);
 
     let (hours_rolled, rows_upserted, skipped_missing_partition, truncated, stopped) =
         drain_rollup_batches(state, stop).await?;
@@ -201,6 +273,7 @@ pub(crate) async fn run_full_maintenance_pass(
     let mut deferred_drop_changed = 0u32;
     if !stopped && (hours_rolled > 0 || skipped_missing_partition > 0) {
         deferred_drop_changed = cross_tenant::roll_partitions(&state.db).await?;
+        state.metrics_maintenance.record_partition_roll_success(&state.clock, &state.wall);
     }
 
     if !stopped {
@@ -355,20 +428,29 @@ pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool
                             }
                             res = cross_tenant::roll_partitions(&shared.db) => res,
                         };
-                        if let Err(error) = drop_res {
-                            shared.log.warn(
-                                "metrics_maintenance_failed",
-                                &[
-                                    ("kind", Logged::Text(&format!("{:?}", error.kind()))),
-                                    ("daily", Logged::Text("true")),
-                                ],
-                            );
-                            next_daily = Instant::now() + backoff;
-                            backoff = backoff.saturating_mul(2).min(max_backoff);
+                        match drop_res {
+                            Ok(_) => {
+                                shared.metrics_maintenance.record_partition_roll_success(&shared.clock, &shared.wall);
+                            }
+                            Err(error) => {
+                                shared.metrics_maintenance.record_partition_roll_failure();
+                                shared.log.warn(
+                                    "metrics_maintenance_failed",
+                                    &[
+                                        ("kind", Logged::Text(&format!("{:?}", error.kind()))),
+                                        ("daily", Logged::Text("true")),
+                                    ],
+                                );
+                                next_daily = Instant::now() + backoff;
+                                backoff = backoff.saturating_mul(2).min(max_backoff);
+                            }
                         }
                     }
                 }
                 Err(error) => {
+                    if due_daily {
+                        shared.metrics_maintenance.record_partition_roll_failure();
+                    }
                     shared.log.warn(
                         "metrics_maintenance_failed",
                         &[
@@ -436,6 +518,7 @@ pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool
                 };
                 match result {
                     Ok(report) => {
+                        shared.metrics_maintenance.record_stale_auth_purge_success(&shared.wall);
                         if report.total_deleted() > 0 {
                             shared.log.info(
                                 "stale_auth_purge_pass",
@@ -456,6 +539,7 @@ pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool
                         }
                     }
                     Err(error) => {
+                        shared.metrics_maintenance.record_stale_auth_purge_failure();
                         let kind = format!("{:?}", error.kind());
                         shared.log.warn("stale_auth_purge_failed", &[("kind", Logged::Text(&kind))]);
                         next_stale_auth_purge = Instant::now() + shared.bounds.stale_auth_purge_interval;

@@ -62,13 +62,15 @@ struct Inside {
 /// One stage on one listener, with a fixed number of places.
 pub struct Room {
     stage: Stage,
-    listener: Listener,
+    listener: &'static str,
     places: usize,
     inside: Mutex<Inside>,
     log: Log,
     clock: Clock,
     /// How many gave way since the last log line about it.
     gave_way: AtomicU64,
+    /// Cumulative monotonic count of displacements since process start (never reset; `MT-316`, `P6.3b`).
+    total_gave_way: AtomicU64,
     /// When that line was written, on the monotonic clock. Zero is never.
     logged_ms: AtomicU64,
 }
@@ -87,6 +89,12 @@ impl Room {
     /// A room with `places` places, and never fewer than one.
     #[must_use]
     pub fn new(stage: Stage, listener: Listener, places: usize, log: Log, clock: Clock) -> Arc<Self> {
+        Self::new_named(stage, listener.name(), places, log, clock)
+    }
+
+    /// A room with an explicit static listener label (`MT-315` loopback metrics listener).
+    #[must_use]
+    pub fn new_named(stage: Stage, listener: &'static str, places: usize, log: Log, clock: Clock) -> Arc<Self> {
         Arc::new(Self {
             stage,
             listener,
@@ -95,6 +103,7 @@ impl Room {
             log,
             clock,
             gave_way: AtomicU64::new(0),
+            total_gave_way: AtomicU64::new(0),
             logged_ms: AtomicU64::new(0),
         })
     }
@@ -129,10 +138,17 @@ impl Room {
         self.inside.lock().unwrap_or_else(PoisonError::into_inner).seated.len()
     }
 
+    /// Cumulative number of connections/requests displaced from this room since process start (`MT-316`).
+    #[must_use]
+    pub fn total_gave_way(&self) -> u64 {
+        self.total_gave_way.load(Ordering::Relaxed)
+    }
+
     /// Counts one that gave way, and says so in the log at most once in [`LOG_EVERY_MS`]: whoever fills a
     /// room must not be able to fill the log with it.
     fn note(&self) {
         self.gave_way.fetch_add(1, Ordering::Relaxed);
+        self.total_gave_way.fetch_add(1, Ordering::Relaxed);
         // Zero means "never", so the first is logged at once.
         let now = self.clock.monotonic_ms().max(1);
         let last = self.logged_ms.load(Ordering::Relaxed);
@@ -141,7 +157,7 @@ impl Room {
             self.log.warn(
                 "stage_full",
                 &[
-                    ("listener", Value::Text(self.listener.name())),
+                    ("listener", Value::Text(self.listener)),
                     ("stage", Value::Text(self.stage.name())),
                     ("places", Value::Number(u64::try_from(self.places).unwrap_or(u64::MAX))),
                     ("gave_way", Value::Number(self.gave_way.swap(0, Ordering::Relaxed))),
@@ -285,6 +301,7 @@ mod tests {
         }
         assert_eq!(room.occupied(), 2);
         assert_eq!(held.iter().filter(|place| told(place)).count(), 498);
+        assert_eq!(room.total_gave_way(), 498);
         let lines = captured.lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
         let line: serde_json::Value = serde_json::from_str(&lines[0]).expect("one JSON object");

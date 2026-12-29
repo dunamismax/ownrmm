@@ -62,6 +62,7 @@ mod rule_routes;
 mod rules;
 mod secure_boot_alerts;
 mod service_alerts;
+mod service_metrics;
 mod signature_withdrawals;
 mod signed_by_default;
 mod signed_jobs;
@@ -123,6 +124,7 @@ pub(crate) fn config_at(origin: &str, database_url: &str, pool_size: u32) -> Con
         pool_size,
         agent_listen: any_port(),
         operator_listen: any_port(),
+        metrics_listen: None,
         agent_proxy_secret: Secret::new(AGENT_MARK.to_owned()),
         operator_proxy_secret: Secret::new(OPERATOR_MARK.to_owned()),
         operator_origin: origin.to_owned(),
@@ -138,6 +140,7 @@ pub(crate) fn config_at(origin: &str, database_url: &str, pool_size: u32) -> Con
 pub(crate) fn quick_bounds() -> Bounds {
     Bounds {
         health_timeout: Duration::from_millis(300),
+        metrics_probe_timeout: Duration::from_millis(300),
         drain_timeout: Duration::from_secs(5),
         channel_close_timeout: Duration::from_secs(1),
         // Production's parameters take 64 MiB and, unoptimised, seconds: a test of the server is not a test of

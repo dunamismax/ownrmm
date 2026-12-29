@@ -29,6 +29,7 @@ use std::fmt;
 use std::future::{Future, pending, poll_fn};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -50,7 +51,6 @@ use tokio::time::Instant;
 use crate::log::{Log, Value};
 use crate::respond::Refusal;
 use crate::room::{Place, Room};
-use crate::state::Listener;
 
 /// The most bytes hyper buffers for one request's head: its request line and headers.
 pub const HEADER_BUFFER_BYTES: usize = 16 * 1024;
@@ -67,8 +67,8 @@ pub async fn bind(address: SocketAddr) -> std::io::Result<TcpListener> {
 /// What [`serve`] needs besides the socket and the application.
 #[derive(Debug, Clone)]
 pub struct Serving {
-    /// Which listener this is, for the log.
-    pub listener: Listener,
+    /// Static listener label for structured logs (`"agent"`, `"operator"`, or `"metrics"`).
+    pub listener_name: &'static str,
     /// The most connections open at once.
     pub max_connections: usize,
     /// How long a connection may take to send a request's headers.
@@ -79,10 +79,28 @@ pub struct Serving {
     pub upgrade_timeout: Duration,
     /// The upgraded connections that are short of that: as many at once as this room has places.
     pub upgrades: Arc<Room>,
+    /// Optional counter of currently accepted open TCP connections (`MT-316`, incremented strictly after
+    /// `socket.accept()` returns `Ok` and decremented on task exit via RAII drop guard).
+    pub open_connections: Option<Arc<AtomicUsize>>,
     /// Becomes `true` when the server is stopping.
     pub closing: watch::Receiver<bool>,
     /// Where to say what happened.
     pub log: Log,
+}
+
+struct OpenConnectionGuard(Arc<AtomicUsize>);
+
+impl OpenConnectionGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for OpenConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 async fn closed(mut closing: watch::Receiver<bool>) {
@@ -418,8 +436,17 @@ async fn upgraded(asked: Asked, shared: &Shared) {
 
 /// Accepts connections until the server is closing, then returns once every connection has finished.
 pub async fn serve(socket: TcpListener, app: Router, serving: Serving) {
-    let Serving { listener, max_connections, header_timeout, waiting, upgrade_timeout, upgrades, closing, log } =
-        serving;
+    let Serving {
+        listener_name,
+        max_connections,
+        header_timeout,
+        waiting,
+        upgrade_timeout,
+        upgrades,
+        open_connections,
+        closing,
+        log,
+    } = serving;
     let permits = Arc::new(Semaphore::new(max_connections.max(1)));
     let mut builder = http1::Builder::new();
     builder.timer(TokioTimer::new()).header_read_timeout(header_timeout).max_buf_size(HEADER_BUFFER_BYTES);
@@ -443,7 +470,7 @@ pub async fn serve(socket: TcpListener, app: Router, serving: Serving) {
                 Ok((stream, _)) => stream,
                 Err(_) => {
                     // Out of file descriptors, most likely. Say so, and do not spin.
-                    log.error("accept_failed", &[("listener", Value::Text(listener.name()))]);
+                    log.error("accept_failed", &[("listener", Value::Text(listener_name))]);
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
@@ -451,10 +478,12 @@ pub async fn serve(socket: TcpListener, app: Router, serving: Serving) {
             () = closed(closing.clone()) => break,
         };
         let _ = stream.set_nodelay(true);
+        let open_guard = open_connections.clone().map(OpenConnectionGuard::enter);
         let link = Link::accepted(waiting.clone());
         let shared = shared.clone();
         connections.spawn(async move {
             connection(stream, link, shared).await;
+            drop(open_guard);
             drop(permit);
         });
     }
@@ -468,6 +497,7 @@ mod tests {
     use super::*;
     use crate::entropy::Clock;
     use crate::room::Stage;
+    use crate::state::Listener;
 
     #[test]
     fn pr_211_what_is_left_of_a_long_answer_keeps_a_deadline_until_the_next_request() {

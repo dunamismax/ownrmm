@@ -355,7 +355,8 @@ cmd_prepare() {
   cp "$candidate/src/deploy/ownrmm-server.caddy.template" "$release/deploy/ownrmm-server.caddy.template"
   cp "$candidate/src/deploy/run-server.sh" "$release/deploy/run-server.sh"
   cp "$candidate/src/deploy/update.sh" "$release/deploy/update.sh"
-  chmod 0755 "$release/deploy/run-server.sh" "$release/deploy/update.sh"
+  cp "$candidate/src/deploy/check-ownrmm-health.sh" "$release/deploy/check-ownrmm-health.sh"
+  chmod 0755 "$release/deploy/run-server.sh" "$release/deploy/update.sh" "$release/deploy/check-ownrmm-health.sh"
 
   [[ -z "$(find "$release" -type l -print)" ]] || die 'the release must hold no symbolic link'
   sha256_file_list "$release" > "$candidate/release.sha256"
@@ -441,7 +442,8 @@ cmd_cutover() {
       chown -R root:root "$release.staging"
       chmod -R u=rwX,go=rX "$release.staging"
       chmod 0755 "$release.staging/ownrmm-server" "$release.staging/ownrmm-cli" \
-        "$release.staging/deploy/run-server.sh" "$release.staging/deploy/update.sh"
+        "$release.staging/deploy/run-server.sh" "$release.staging/deploy/update.sh" \
+        "$release.staging/deploy/check-ownrmm-health.sh"
     fi
     sha256_check "$release.staging" "$candidate/release.sha256" || die 'staged release checksum mismatch'
     mv "$release.staging" "$release"

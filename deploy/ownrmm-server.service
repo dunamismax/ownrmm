@@ -10,9 +10,11 @@ User=ownrmm-web
 Group=ownrmm-web
 WorkingDirectory=/srv/www/ownrmm-server/current
 
-# Both loopback listen addresses live on this Environment= line so candidate
-# verification rewrites them into the host contract's 4400-4499 range (P1.9a).
-Environment="OWNRMM_AGENT_LISTEN=127.0.0.1:4341" "OWNRMM_OPERATOR_LISTEN=127.0.0.1:4342" "OWNRMM_STATE_DIR=/var/lib/ownrmm-server" "OWNRMM_RELEASE_DIR=/srv/www/ownrmm-server/shared/agent-releases"
+# Agent and operator loopback listen addresses live on this Environment= line so
+# candidate verification rewrites them into the host contract's 4400-4499 range (P1.9a).
+# OWNRMM_METRICS_LISTEN_ADDR binds strictly on loopback in active mode only (MT-315, TM-47);
+# candidate mode validates it without binding, and Caddy never forwards external traffic to it.
+Environment="OWNRMM_AGENT_LISTEN=127.0.0.1:4341" "OWNRMM_OPERATOR_LISTEN=127.0.0.1:4342" "OWNRMM_METRICS_LISTEN_ADDR=127.0.0.1:4343" "OWNRMM_STATE_DIR=/var/lib/ownrmm-server" "OWNRMM_RELEASE_DIR=/srv/www/ownrmm-server/shared/agent-releases"
 
 # Host database credentials (DATABASE_URL, written by bin/provision-app-database),
 # server settings (proxy marks, origins, pool), and Q-48 separate sealing keys

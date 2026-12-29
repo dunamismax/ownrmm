@@ -70,6 +70,7 @@ pub mod jobs;
 pub mod library;
 pub mod listener;
 pub mod log;
+pub mod metrics_export;
 pub mod metrics_ingest;
 pub mod metrics_maintenance;
 pub mod monitor_worker;

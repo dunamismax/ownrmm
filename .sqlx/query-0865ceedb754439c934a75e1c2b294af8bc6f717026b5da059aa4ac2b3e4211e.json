@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_queue_depth AS \"job_queue_depth!\",\n                      job_queue_oldest_age_seconds AS \"job_queue_oldest_age_seconds!\",\n                      alert_delivery_queue_depth AS \"alert_delivery_queue_depth!\",\n                      alert_delivery_oldest_age_seconds AS \"alert_delivery_oldest_age_seconds!\"\n               FROM app.x_service_queue_metrics()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_queue_depth!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "job_queue_oldest_age_seconds!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "alert_delivery_queue_depth!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "alert_delivery_oldest_age_seconds!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "0865ceedb754439c934a75e1c2b294af8bc6f717026b5da059aa4ac2b3e4211e"
+}

@@ -45,6 +45,19 @@ impl RolledBack {
     }
 }
 
+/// Instantaneous connection counts for [`Db`]'s pool (`MT-316`, `P6.3b`).
+///
+/// Read directly from the in-process pool without acquiring a database connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolStats {
+    /// Connections currently checked out (`size.saturating_sub(idle)`).
+    pub active: usize,
+    /// Open connections currently idle in the pool.
+    pub idle: usize,
+    /// Configured maximum connections for this pool.
+    pub max: usize,
+}
+
 /// A pool of connections to the database, as the web role (MT-22).
 ///
 /// It has no method that reads or writes a table: that goes through a [`crate::TenantScope`], a
@@ -113,6 +126,16 @@ impl Db {
             return Err(Error::new(ErrorKind::Invalid, "the pool size is out of range"));
         }
         Ok(PgPoolOptions::new().max_connections(max_connections).acquire_timeout(Duration::from_secs(10)))
+    }
+
+    /// Instantaneous pool connection counts without acquiring a connection (`MT-316`, `P6.3b`).
+    #[must_use]
+    pub fn pool_stats(&self) -> PoolStats {
+        let size = usize::try_from(self.pool.size()).unwrap_or(0);
+        let idle = self.pool.num_idle();
+        let active = size.saturating_sub(idle);
+        let max = usize::try_from(self.pool.options().get_max_connections()).unwrap_or(0);
+        PoolStats { active, idle, max }
     }
 
     /// Asks the database one real question, `SELECT 1`, on a connection from the pool: what `GET /healthz`
@@ -465,6 +488,10 @@ impl Db {
                 AND to_regclass('app.operator_setup_tokens_expiry') IS NOT NULL
                 AND has_function_privilege(
                     to_regprocedure('app.x_purge_stale_auth_data(integer)'), 'EXECUTE'
+                ) IS TRUE
+                AND to_regclass('app.jobs_queued_created') IS NOT NULL
+                AND has_function_privilege(
+                    to_regprocedure('app.x_service_queue_metrics()'), 'EXECUTE'
                 ) IS TRUE
             ) AS "ready!""#
         )

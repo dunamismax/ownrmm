@@ -28,6 +28,7 @@ The host's web platform contract wins where this page differs: `docs/web-platfor
 | --- | --- |
 | Agent API (`OWNRMM_AGENT_LISTEN`) | `127.0.0.1:4341` |
 | Operator API (`OWNRMM_OPERATOR_LISTEN`) | `127.0.0.1:4342` |
+| Loopback Prometheus metrics (`OWNRMM_METRICS_LISTEN_ADDR`, active mode only; `MT-315`) | `127.0.0.1:4343` (never proxied by Caddy; verified free on `ubuntu-vm` on 2026-12-29; register in `ubuntu-vm-backup/docs/web-platform.md` under owner gate `Q-7` before deploying the updated unit) |
 
 Chosen on 2026-12-13 as the next two free ports, re-verified free across `ss -ltn`, `/etc/caddy/sites`, and `/etc/systemd/system` on 2026-12-16, and added to `ubuntu-vm-backup/docs/web-platform.md` (`9d4f460`). `ownrmm-server.service` binds both strictly on `127.0.0.1`.
 
@@ -222,6 +223,29 @@ The contract is written for Node sites. These are the places where the server ca
 | `GET /healthz` on the site's port answers `{"status":"ok","revision":"<commit>","database":"ok"}`, or `503` | The same body and the same `503`, on the operator listener only and only with the proxy's two headers (`docs/security.md`, sections 1 and 2) |
 | `bin/web-conformance` holds a unit to the sandbox and to `/etc/web-apps/` | The tool checks only a unit that starts a Node tool. The server's unit carries the thirteen lines anyway, and OwnRMM's own smoke check and `systemd-analyze security` hold it (TM-47) |
 | `bin/web-live` lists every running Node service | It lists the server only when asked by unit name, and reads the release from the process's working directory: the unit sets `WorkingDirectory=/srv/www/<site>/current` |
+
+## External service failure detection (`P6.3b`, `MT-315`–`MT-319`)
+
+`ownrmm-server` exposes an optional, strictly loopback-only Prometheus `/metrics` endpoint (`OWNRMM_METRICS_LISTEN_ADDR=127.0.0.1:4343`, active mode only, never bound in `--candidate` mode, never proxied by Caddy, and emitting only closed-set static enum labels with zero device/tenant/operator IDs or secrets; [multi-tenancy.md](../docs/spec/multi-tenancy.md#external-service-failure-detection-and-loopback-observability--2026-12-29-p63b)).
+
+`deploy/check-ownrmm-health.sh` (packaged into every release under `/srv/www/ownrmm-server/current/deploy/check-ownrmm-health.sh`) evaluates service health completely outside OwnRMM's own alert pipeline (`alert_routes` / `delivery`) and requires zero database credentials:
+
+| Check | Flag | Default threshold |
+| --- | --- | --- |
+| Operator `/healthz` (optional) | `--healthz-url` + `--proxy-secret-file` | HTTP `200`, `"status":"ok"`, `"database":"ok"` within `5` s |
+| Loopback `/metrics` & `ownrmm_up` | `--metrics-url` (`http://127.0.0.1:4343/metrics`) | HTTP `200`, `ownrmm_up == 1` within `5` s |
+| Live PostgreSQL liveness | `ownrmm_database_up` | `== 1` (fails fast within `metrics_probe_timeout = 2 s` on DB stall/outage) |
+| Partition maintenance freshness | `--max-partition-age` (`ownrmm_partition_roll_age_seconds`) | `<= 93600` s (`26` h = `24` h cadence + `2` h grace) |
+| Job queue depth & overdue/stalled lag | `--max-job-queue-depth`, `--max-job-queue-age` | `<= 500`, `<= 900` s (`15` min; counts un-swept expired or connected-device queued jobs, avoiding false alarms on offline laptops) |
+| Alert delivery queue depth & overdue lag | `--max-alert-queue-depth`, `--max-alert-queue-age` | `<= 500`, `<= 300` s (`5` min; counts due `next_attempt_at <= now()` lag, avoiding false alarms during normal retry backoff) |
+| Agent connection budget | `--max-conn-ratio` (`ownrmm_agent_connection_budget_ratio`) | `<= 0.85` |
+| Filesystem usage | `--disk-path /`, `--max-disk-pct` | `<= 85%` |
+| TLS certificate expiry | `--cert-file <pem>` (repeatable) / `--tls-connect <host:port>` (`--tls-servername`) | Valid now (`notBefore <= now`) and `>= 14` days remaining (`--min-cert-days`) |
+| Last backup age | `--backup-stamp-file <path>` / `--backup-dir <path>` | `<= 129600` s (`36` h = daily backup + `12` h grace; `--max-backup-age`) |
+
+- **Integration with `ubuntu-vm`'s `host-alert` (`P1.9e`, `Q-7` owner gate):** `host-alert` already monitors every systemd unit (sending an ntfy alert when any unit enters `failed` state and pinging Healthchecks.io `/fail`), operator `/healthz`, the agent origin, and disk. Wiring `deploy/check-ownrmm-health.sh` into `host-alert` (or adding a host systemd timer/oneshot unit monitored by `host-alert`) feeds all loopback checks into that single external path without a second notification channel. Modifying `host-alert`, shared host units, or `ubuntu-vm-backup/docs/web-platform.md` requires explicit owner approval (`Q-7`).
+- **Standalone / non-`ubuntu-vm` external alerting:** pass `--state-file <0600-path>` + `--notify-url-file <0600-path>` (ntfy-compatible HTTP POST URL loaded from file via `curl --config -`, never on argv) + `--confirm-failures <N>` to emit deduplicated `DOWN` and `RECOVERED` alerts.
+- **Automated end-to-end verification:** `./scripts/test-check-ownrmm-health.sh` exercises every failure and recovery scenario (stopped server, stalled DB, delayed partition task, filled/aged queues, connection budget, disk, short-lived `openssl` test cert, stale/missing/corrupt backup, label hygiene, and external ntfy-compatible `DOWN` -> `RECOVERED` delivery).
 
 ## Settled host points (`P1.9a`–`P1.9d`)
 

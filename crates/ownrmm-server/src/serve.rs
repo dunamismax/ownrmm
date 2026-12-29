@@ -34,6 +34,7 @@ use crate::guard;
 use crate::health;
 use crate::listener::{self, Serving};
 use crate::log::{Log, Value};
+use crate::metrics_export;
 use crate::metrics_ingest;
 use crate::metrics_maintenance;
 use crate::monitor_worker;
@@ -42,7 +43,7 @@ use crate::recompiler;
 use crate::releases;
 use crate::remote_access;
 use crate::rollout_worker;
-use crate::room::Stage;
+use crate::room::{Room, Stage};
 use crate::routes::{self, Verb};
 use crate::rule_worker;
 use crate::scheduler;
@@ -62,6 +63,11 @@ pub enum StartError {
     Bind {
         /// Which listener.
         listener: Listener,
+        /// What the operating system said.
+        kind: std::io::ErrorKind,
+    },
+    /// The optional loopback metrics listener could not be bound (`MT-315`).
+    MetricsBind {
         /// What the operating system said.
         kind: std::io::ErrorKind,
     },
@@ -96,6 +102,9 @@ impl fmt::Display for StartError {
             Self::Bind { listener, kind } => {
                 write!(f, "the {} listener's address could not be bound: {kind}", listener.name())
             }
+            Self::MetricsBind { kind } => {
+                write!(f, "the metrics listener's address could not be bound: {kind}")
+            }
             Self::Signals => f.write_str("the signal handlers could not be installed"),
             Self::Password => f.write_str("the password parameters cannot make a hash"),
             Self::StateDir(problem) => write!(f, "state directory error: {problem}"),
@@ -123,6 +132,8 @@ pub struct Running {
     pub agent: SocketAddr,
     /// Where the operator API is listening.
     pub operator: SocketAddr,
+    /// Where the optional loopback Prometheus metrics listener is listening (active mode only; `MT-315`).
+    pub metrics: Option<SocketAddr>,
     mode: ServerMode,
     closing: watch::Sender<bool>,
     listeners: Vec<JoinHandle<()>>,
@@ -668,12 +679,13 @@ pub(crate) async fn start_candidate_with_builtins(
             Listener::Operator => bounds.upgrade_timeout,
         };
         let serving = Serving {
-            listener,
+            listener_name: listener.name(),
             max_connections,
             header_timeout: bounds.header_timeout,
             waiting: state.room(Stage::Headers, listener).clone(),
             upgrade_timeout,
             upgrades: state.room(Stage::Upgrade, listener).clone(),
+            open_connections: None,
             closing: closing_seen.clone(),
             log: log.clone(),
         };
@@ -700,6 +712,7 @@ pub(crate) async fn start_candidate_with_builtins(
     Ok(Running {
         agent,
         operator,
+        metrics: None,
         mode: ServerMode::Candidate,
         closing,
         listeners,
@@ -865,9 +878,11 @@ async fn start_with_routes_and_builtins(
                     log.info("partitions_rolled", &[("changed", Value::Number(u64::from(changed)))]);
                 }
                 Ok(Err(error)) => {
+                    state.0.metrics_maintenance.record_partition_roll_failure();
                     log.warn("partitions_roll_deferred", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
                 }
                 Err(_) => {
+                    state.0.metrics_maintenance.record_partition_roll_failure();
                     log.warn("partitions_roll_deferred", &[("kind", Value::Text("Timeout"))]);
                 }
             }
@@ -877,7 +892,7 @@ async fn start_with_routes_and_builtins(
         Err(_) => (false, Some("Timeout".to_owned())),
     };
 
-    // Both addresses are bound before either is served, so a port that is taken stops the start whole.
+    // All addresses are bound before any is served, so a port that is taken stops the start whole.
     let (agent_socket, agent) = match bound(Listener::Agent, config.agent_listen).await {
         Ok(pair) => pair,
         Err(error) => {
@@ -899,6 +914,30 @@ async fn start_with_routes_and_builtins(
             return Err(error);
         }
     };
+    let metrics_bound = match config.metrics_listen {
+        Some(address) => {
+            let bind_res = async {
+                let socket = listener::bind(address).await?;
+                let local = socket.local_addr()?;
+                Ok::<_, std::io::Error>((socket, local))
+            }
+            .await;
+            match bind_res {
+                Ok(pair) => Some(pair),
+                Err(error) => {
+                    drop(operator_socket);
+                    drop(agent_socket);
+                    if let Some(listener) = initial_listener {
+                        listener.close().await;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+                    return Err(StartError::MetricsBind { kind: error.kind() });
+                }
+            }
+        }
+        None => None,
+    };
+    let metrics = metrics_bound.as_ref().map(|(_, local)| *local);
 
     let (scheduler_stop, scheduler_stop_seen) = watch::channel(false);
     let mut scheduler_tasks = Vec::with_capacity(8);
@@ -916,7 +955,7 @@ async fn start_with_routes_and_builtins(
     }
 
     let (closing, closing_seen) = watch::channel(false);
-    let mut listeners = Vec::with_capacity(2);
+    let mut listeners = Vec::with_capacity(if metrics_bound.is_some() { 3 } else { 2 });
     for (listener, socket, local, routes, max_connections) in [
         (Listener::Agent, agent_socket, agent, agent_routes, bounds.agent_connections),
         (Listener::Operator, operator_socket, operator, operator_routes, bounds.operator_connections),
@@ -927,12 +966,13 @@ async fn start_with_routes_and_builtins(
             Listener::Operator => bounds.upgrade_timeout,
         };
         let serving = Serving {
-            listener,
+            listener_name: listener.name(),
             max_connections,
             header_timeout: bounds.header_timeout,
             waiting: state.room(Stage::Headers, listener).clone(),
             upgrade_timeout,
             upgrades: state.room(Stage::Upgrade, listener).clone(),
+            open_connections: (listener == Listener::Agent).then(|| state.0.agent_open_connections.clone()),
             closing: closing_seen.clone(),
             log: log.clone(),
         };
@@ -943,6 +983,32 @@ async fn start_with_routes_and_builtins(
                 ("listener", Value::Text(listener.name())),
                 ("address", Value::Text(&local.to_string())),
                 ("max_connections", Value::Number(u64::try_from(max_connections).unwrap_or(u64::MAX))),
+            ],
+        );
+    }
+    if let Some((metrics_socket, local)) = metrics_bound {
+        let app = metrics_export::router(state.clone());
+        let waiting =
+            Room::new_named(Stage::Headers, "metrics", bounds.metrics_waiting, log.clone(), state.0.clock.clone());
+        let upgrades = Room::new_named(Stage::Upgrade, "metrics", 1, log.clone(), state.0.clock.clone());
+        let serving = Serving {
+            listener_name: "metrics",
+            max_connections: bounds.metrics_connections,
+            header_timeout: bounds.metrics_header_timeout,
+            waiting,
+            upgrade_timeout: Duration::from_secs(1),
+            upgrades,
+            open_connections: None,
+            closing: closing_seen.clone(),
+            log: log.clone(),
+        };
+        listeners.push(tokio::spawn(listener::serve(metrics_socket, app, serving)));
+        log.info(
+            "listening",
+            &[
+                ("listener", Value::Text("metrics")),
+                ("address", Value::Text(&local.to_string())),
+                ("max_connections", Value::Number(u64::try_from(bounds.metrics_connections).unwrap_or(u64::MAX))),
             ],
         );
     }
@@ -994,6 +1060,7 @@ async fn start_with_routes_and_builtins(
     Ok(Running {
         agent,
         operator,
+        metrics,
         mode: ServerMode::Active,
         closing,
         listeners,

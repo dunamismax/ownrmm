@@ -127,6 +127,9 @@ jobs:
       - name: Test the installer of the browsers offline
         run: ./scripts/test-ci-install-browsers.sh
 
+      - name: Test the external service health probe offline
+        run: ./scripts/test-check-ownrmm-health.sh
+
   rust-linux:
     name: Rust gate (Linux)
     needs: filter

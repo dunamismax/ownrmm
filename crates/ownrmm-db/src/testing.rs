@@ -1779,6 +1779,120 @@ impl TestDatabase {
         let _ = admin.close().await;
         counts
     }
+
+    /// Seeds a connected current-epoch device, an aged queued job, and an aged due alert delivery with
+    /// recognizable fixture strings for `P6.3b` (`MT-316`–`MT-318`) queue-metric and label-hygiene tests.
+    ///
+    /// Returns the seeded `(operator_id, tenant_id, site_id, device_id, alert_id, route_id)` UUID strings.
+    ///
+    /// # Panics
+    ///
+    /// If any fixture insert fails.
+    pub async fn seed_aged_service_queues(
+        &self,
+        prefix: u8,
+        job_age_secs: i32,
+        delivery_age_secs: i32,
+    ) -> (String, String, String, String, String, String) {
+        let mut admin = self.connect_as_superuser(true).await;
+        let epoch: i64 = match sqlx::query_scalar("SELECT presence_epoch FROM app.platform_state WHERE singleton")
+            .fetch_one(&mut admin)
+            .await
+        {
+            Ok(epoch) => epoch,
+            Err(error) => panic!("reading presence_epoch failed: {}", crate::Error::from(error)),
+        };
+        let id = |n: u8| format!("00000000-0000-4000-8000-00000000{prefix:02x}{n:02x}");
+        let op_id = id(1);
+        let tenant_id = id(2);
+        let site_id = id(3);
+        let dev_id = id(4);
+        let job_id = id(5);
+        let alert_id = id(6);
+        let event_id = id(7);
+        let route_id = id(8);
+        let delivery_id = id(9);
+
+        let statements = vec![
+            format!(
+                "INSERT INTO app.operators (id, email, display_name, is_super_admin, created_at)
+                 VALUES ('{op_id}'::uuid, 'topsecret-admin@clinic.example', 'Secret Admin', true, now())"
+            ),
+            format!(
+                "INSERT INTO app.tenants (id, name, created_at)
+                 VALUES ('{tenant_id}'::uuid, 'SecretClinicTenantXYZ', now())"
+            ),
+            format!(
+                "INSERT INTO app.sites (id, tenant_id, name, created_at)
+                 VALUES ('{site_id}'::uuid, '{tenant_id}'::uuid, 'SecretHQ', now())"
+            ),
+            format!(
+                "INSERT INTO app.devices
+                     (id, tenant_id, site_id, enrolled_at, hostname, os_family, connected, presence_epoch)
+                 VALUES ('{dev_id}'::uuid, '{tenant_id}'::uuid, '{site_id}'::uuid, now(),
+                         'CLINIC-WORKSTATION-SECRET-99', 'windows', true, {epoch})"
+            ),
+            format!(
+                "INSERT INTO app.jobs (
+                     id, tenant_id, device_id, author_operator_id, state, interpreter, body, body_sha256,
+                     timeout_s, output_cap_bytes, created_at, expires_at
+                 ) VALUES (
+                     '{job_id}'::uuid, '{tenant_id}'::uuid, '{dev_id}'::uuid, '{op_id}'::uuid, 'queued',
+                     'powershell', 'Write-Output topsecret', decode(repeat('44', 32), 'hex'), 60, 4096,
+                     now() - make_interval(secs => {job_age_secs}), now() + interval '1 hour'
+                 )"
+            ),
+            format!(
+                "INSERT INTO app.alerts
+                     (id, tenant_id, device_id, kind, severity, dedup_key, title, opened_at, last_seen_at)
+                 VALUES ('{alert_id}'::uuid, '{tenant_id}'::uuid, '{dev_id}'::uuid, 'disk_space', 'high',
+                         'secret-dedup-key', 'Secret Alert', now(), now())"
+            ),
+            format!(
+                "INSERT INTO app.alert_events
+                     (id, tenant_id, alert_id, seq, event_kind, state_after, severity, actor_kind, occurred_at)
+                 VALUES ('{event_id}'::uuid, '{tenant_id}'::uuid, '{alert_id}'::uuid, 1, 'opened', 'open',
+                         'high', 'system', now())"
+            ),
+            format!(
+                "INSERT INTO app.alert_routes (id, tenant_id, name, channel, updated_at)
+                 VALUES ('{route_id}'::uuid, '{tenant_id}'::uuid, 'SecretNtfyRoute', 'ntfy', now())"
+            ),
+            format!(
+                "INSERT INTO app.alert_deliveries
+                     (id, tenant_id, alert_id, alert_event_id, alert_route_id, status, attempt_count,
+                      next_attempt_at, created_at, updated_at)
+                 VALUES ('{delivery_id}'::uuid, '{tenant_id}'::uuid, '{alert_id}'::uuid, '{event_id}'::uuid,
+                         '{route_id}'::uuid, 'pending', 0,
+                         now() - make_interval(secs => {delivery_age_secs}),
+                         now() - make_interval(secs => {delivery_age_secs}), now())"
+            ),
+        ];
+        execute_each(&mut admin, statements).await;
+        let _ = admin.close().await;
+        (op_id, tenant_id, site_id, dev_id, alert_id, route_id)
+    }
+
+    /// Cancels all queued jobs and completes all pending/retrying alert deliveries for `P6.3b` recovery tests.
+    ///
+    /// # Panics
+    ///
+    /// If either update fails.
+    pub async fn drain_service_queues(&self) {
+        let mut admin = self.connect_as_superuser(true).await;
+        let statements = vec![
+            "UPDATE app.jobs
+             SET state = 'cancelled', cancelled_at = now(), cancelled_by = author_operator_id
+             WHERE state = 'queued'"
+                .to_owned(),
+            "UPDATE app.alert_deliveries
+             SET status = 'delivered', next_attempt_at = NULL, completed_at = now(), updated_at = now()
+             WHERE status IN ('pending', 'retrying')"
+                .to_owned(),
+        ];
+        execute_each(&mut admin, statements).await;
+        let _ = admin.close().await;
+    }
 }
 
 /// Fixture identifiers for [`TestDatabase::seed_pre_0037_rollout_handover`] (`P4.5`).

@@ -16,6 +16,7 @@ pub const USAGE: &str = "usage: ownrmm-server <serve|migrate>
             OWNRMM_DATABASE_URL, OWNRMM_AGENT_LISTEN, OWNRMM_OPERATOR_LISTEN,
             OWNRMM_AGENT_PROXY_SECRET, OWNRMM_OPERATOR_PROXY_SECRET, OWNRMM_OPERATOR_ORIGIN,
             OWNRMM_AGENT_ORIGIN, OWNRMM_SEALING_KEYS, and optionally OWNRMM_DATABASE_POOL,
+            OWNRMM_METRICS_LISTEN_ADDR (loopback-only Prometheus /metrics in active mode),
             OWNRMM_STATE_DIR and OWNRMM_RELEASE_DIR.
             With --candidate, runs in isolated upgrade-verification mode: clamps the DB pool to 1,
             verifies schema and sealing readiness, serves only GET /healthz on the operator port
@@ -46,7 +47,7 @@ fn runtime(log: &Log) -> Option<tokio::runtime::Runtime> {
 }
 
 fn serve(mode: ServerMode, lookup: impl Fn(&str) -> Option<String>, log: &Log) -> ExitCode {
-    let config = match Config::from_lookup(lookup) {
+    let config = match Config::from_lookup_for_mode(lookup, mode) {
         Ok(config) => config,
         Err(error) => {
             // The error names the variable and never its value.

@@ -87,7 +87,8 @@ pub use compliance::{
     DeviceComplianceDetailRow, EXPORT_DEFENDER_DIFFS_MAX, StoredReportRollupMetrics, TenantDefenderExportLoad,
     TenantDefenderExportSnapshot,
 };
-pub use db::{Db, RolledBack, validate_database_url};
+pub use cross_tenant::ServiceQueueMetrics;
+pub use db::{Db, PoolStats, RolledBack, validate_database_url};
 pub use deliveries::{
     ALERT_DELIVERIES_PAGE, ALERT_DELIVERIES_PAGE_MAX, ALERT_ROUTES_PAGE, ALERT_ROUTES_PER_TENANT, AlertDeliveriesPage,
     AlertDeliveryRecord, AlertDeliverySnapshot, AlertDeliveryTransition, AlertDeliveryWithRoute, AlertFanoutOutcome,

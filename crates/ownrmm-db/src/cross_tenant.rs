@@ -12,6 +12,8 @@ use ownrmm_proto::api::{
     ComplianceUnknownReason,
 };
 use ownrmm_proto::audit::AuditActor;
+use std::time::{Duration, Instant};
+
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::Value;
@@ -784,6 +786,69 @@ pub(crate) async fn purge_stale_auth_data_on(
         sessions_deleted: convert::unsigned(i64::from(row.sessions_deleted))?,
         setup_tokens_deleted: convert::unsigned(i64::from(row.setup_tokens_deleted))?,
     })
+}
+
+/// Aggregate cross-tenant job and alert-delivery queue metrics (`MT-316`, `MT-317`, `P6.3b`).
+///
+/// Contains strictly non-secret aggregate counts and non-negative lag durations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ServiceQueueMetrics {
+    /// Total rows in `app.jobs` with `state = 'queued'` across all tenants.
+    pub job_queue_depth: u64,
+    /// Overdue/stalled lag in seconds across queued jobs (`GREATEST` of un-swept expired lag and oldest
+    /// queued job targeting a connected non-revoked device of an active tenant at the current `presence_epoch`).
+    pub job_queue_oldest_age_seconds: f64,
+    /// Total rows in `app.alert_deliveries` with `status IN ('pending', 'retrying')` across all tenants.
+    pub alert_delivery_queue_depth: u64,
+    /// Overdue lag in seconds for due `pending`/`retrying` alert deliveries (`next_attempt_at <= now()`).
+    pub alert_delivery_oldest_age_seconds: f64,
+}
+
+/// `MT-317`: reads aggregate cross-tenant job and alert-delivery queue metrics via `app.x_service_queue_metrics()`
+/// inside a bounded `READ ONLY` transaction (`SET TRANSACTION READ ONLY` strictly before transaction-local
+/// `statement_timeout`, computed from the remaining budget after pool acquisition so stalled databases cancel
+/// cleanly without stranding pooled backends).
+///
+/// # Errors
+///
+/// [`ErrorKind::Unavailable`] on pool/query timeout or database unavailability, or any other database error.
+pub async fn service_queue_metrics(db: &Db, timeout: Duration) -> Result<ServiceQueueMetrics, Error> {
+    let deadline = Instant::now() + timeout;
+    let query = async {
+        let mut tx = db.pool.begin().await?;
+        // PostgreSQL 18 requires `SET TRANSACTION READ ONLY` before any query in the transaction (SQLSTATE 25001).
+        sqlx::query!("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
+        let remaining_ms = u64::try_from(deadline.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(0);
+        if remaining_ms == 0 {
+            let _ = tx.rollback().await;
+            return Err(Error::new(ErrorKind::Unavailable, "metrics database probe timed out"));
+        }
+        let stmt_timeout_ms = remaining_ms.clamp(50, 10_000);
+        let timeout_text = format!("{stmt_timeout_ms}ms");
+        let _ = sqlx::query_scalar!(r#"SELECT pg_catalog.set_config('statement_timeout', $1, true)"#, timeout_text)
+            .fetch_one(&mut *tx)
+            .await?;
+        let row = sqlx::query!(
+            r#"SELECT job_queue_depth AS "job_queue_depth!",
+                      job_queue_oldest_age_seconds AS "job_queue_oldest_age_seconds!",
+                      alert_delivery_queue_depth AS "alert_delivery_queue_depth!",
+                      alert_delivery_oldest_age_seconds AS "alert_delivery_oldest_age_seconds!"
+               FROM app.x_service_queue_metrics()"#
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let clamp_non_neg = |v: f64| if !v.is_finite() || v <= 0.0 { 0.0 } else { v };
+        Ok(ServiceQueueMetrics {
+            job_queue_depth: convert::unsigned(row.job_queue_depth)?,
+            job_queue_oldest_age_seconds: clamp_non_neg(row.job_queue_oldest_age_seconds),
+            alert_delivery_queue_depth: convert::unsigned(row.alert_delivery_queue_depth)?,
+            alert_delivery_oldest_age_seconds: clamp_non_neg(row.alert_delivery_oldest_age_seconds),
+        })
+    };
+    tokio::time::timeout(timeout, query)
+        .await
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "metrics database probe timed out"))?
 }
 
 /// `MT-173`: erases the statement of trust changes that can do no more: ended, or for a device that is gone. Gives how many,
