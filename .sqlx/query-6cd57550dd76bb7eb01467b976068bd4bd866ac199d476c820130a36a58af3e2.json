@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT dt.tag_id, t.priority\n             FROM app.device_tags AS dt\n             JOIN app.tags AS t ON t.tenant_id = dt.tenant_id AND t.id = dt.tag_id\n             WHERE dt.tenant_id = $1 AND dt.device_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tag_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_tags",
+            "name": "tag_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "priority",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tags",
+            "name": "priority"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "6cd57550dd76bb7eb01467b976068bd4bd866ac199d476c820130a36a58af3e2"
+}

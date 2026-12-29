@@ -1,0 +1,184 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id AS tenant_id, t.name AS tenant_name, t.policy_revision,\n                      ps.global_policy_version, ps.presence_epoch,\n                      s.name AS site_name,\n                      d.id AS device_id, d.site_id, d.hostname, d.os_family, d.ring,\n                      (d.connected AND d.presence_epoch = ps.presence_epoch) AS \"live_connected!\",\n                      round(extract(epoch FROM d.enrolled_at) * 1000)::bigint AS \"enrolled_ms!\",\n                      round(extract(epoch FROM d.last_seen_at) * 1000)::bigint AS last_seen_ms,\n                      round(extract(epoch FROM d.revoked_at) * 1000)::bigint AS revoked_ms,\n                      round(extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS agent_removed_ms\n               FROM app.devices AS d\n               JOIN app.tenants AS t ON t.id = d.tenant_id\n               JOIN app.sites AS s ON s.tenant_id = d.tenant_id AND s.id = d.site_id\n               CROSS JOIN app.platform_state AS ps\n               WHERE d.tenant_id = $1 AND d.id = $2 AND ps.singleton",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tenants",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tenants",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "policy_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tenants",
+            "name": "policy_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "global_policy_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "global_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "presence_epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "presence_epoch"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "site_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sites",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "site_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "site_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "os_family",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "os_family"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "ring",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "ring"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "live_connected!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "enrolled_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "last_seen_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "revoked_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "agent_removed_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "0942c60ceebdf40644ce3cef09f1ab1e53cb6a97a448d056d79edda46570b3c8"
+}

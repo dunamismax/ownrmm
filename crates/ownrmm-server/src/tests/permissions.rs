@@ -681,9 +681,10 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         assert_eq!(ask("GET", "/api/v1/tenants/not-a-uuid".to_owned(), Some(cookie)).await.0, 404);
 
         // Nothing the walk did changed anything: beside the fixtures' two tenants, the platform's chain holds
-        // sign-ins, the ten sign-outs that ended each walk, and the eight `super_admin.view` entries from
-        // `GET /api/v1/tenants`, `GET /api/v1/fleet/devices`, `GET /api/v1/fleet/compliance/defender`, and
-        // `GET /api/v1/fleet/alerts` (once each per `super_admin` session), and tenant A's holds its first entry alone.
+        // sign-ins, the ten sign-outs that ended each walk, and the ten `super_admin.view` entries from
+        // `GET /api/v1/tenants`, `GET /api/v1/fleet/devices`, `GET /api/v1/fleet/compliance/defender`,
+        // `GET /api/v1/fleet/alerts`, and `GET /api/v1/patch-compliance/*` (once each per `super_admin` session),
+        // and tenant A's holds its first entry alone.
         let platform = world.platform_audit().await;
         let platform = actions(&platform);
         let other: Vec<_> = platform
@@ -691,7 +692,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             .filter(|action| !action.starts_with("operator.sign_") && **action != "super_admin.view")
             .collect();
         assert_eq!(other, [&"tenant.create", &"tenant.create"]);
-        assert_eq!(platform.iter().filter(|action| **action == "super_admin.view").count(), 8);
+        assert_eq!(platform.iter().filter(|action| **action == "super_admin.view").count(), 10);
         assert_eq!(platform.iter().filter(|action| **action == "operator.sign_out").count(), 10);
         assert_eq!(actions(&world.tenant_audit(&cast.tenant_a, &cast.admin).await), ["tenant.create"]);
         owned.stop().await;
@@ -2086,7 +2087,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 175] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 182] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2215,6 +2216,13 @@ mod integration {
                 (Verb::Get, "/api/v1/fleet/compliance/defender"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/compliance/defender"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/compliance"),
+                (Verb::Get, "/api/v1/patch-compliance/summary"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/patch-compliance/summary"),
+                (Verb::Get, "/api/v1/patch-compliance/devices"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/patch-compliance/devices"),
+                (Verb::Get, "/api/v1/patch-compliance/pending-reboots"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/patch-compliance/pending-reboots"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/patch-history"),
                 (Verb::Get, "/api/v1/fleet/alerts"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/alerts"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/alerts/{alert_id}"),
@@ -4473,6 +4481,271 @@ mod integration {
                                     let detail: ownrmm_proto::api::DeviceDefenderComplianceDetail =
                                         serde_json::from_slice(&r.body).expect("DeviceDefenderComplianceDetail");
                                     assert_eq!(detail.device_id, fallback_device);
+                                }
+                                GateExpect::NotFound => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"));
+                                }
+                                GateExpect::PermissionDenied => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (403, "permission_denied"));
+                                }
+                                GateExpect::StepUpRequired => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (403, "step_up_required"));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // --- Routes: Patch compliance, pending reboots & device patch history (MT-293..MT-297) ---
+                {
+                    // Fleet summary
+                    let (verb, tmpl) = (Verb::Get, "/api/v1/patch-compliance/summary");
+                    let _ = access_of(verb, tmpl);
+                    walked_seen.insert((verb, tmpl));
+                    assert_unauth(&world.call("GET", tmpl, None, None).await, verb, tmpl);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+
+                    for m in &mut members {
+                        for proof in basic_proofs {
+                            let (s, _) =
+                                session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                            let r = world.call("GET", tmpl, Some(&s), None).await;
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(t.is_empty(), "fleet patch compliance summary never audits in tenant chain");
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let summary: ownrmm_proto::api::PatchComplianceSummaryResponse =
+                                serde_json::from_slice(&r.body).expect("PatchComplianceSummaryResponse");
+                            if m.is_super_admin {
+                                assert!(summary.totals.total_devices >= 1);
+                                if !p.is_empty() {
+                                    assert_eq!(actions(&p), ["super_admin.view"]);
+                                    assert_eq!(detail_str(&p[0], "view"), Some("patch_compliance"));
+                                }
+                            } else {
+                                assert!(p.is_empty(), "non-super_admin patch compliance summary writes 0 platform audits");
+                                if m.role_in_a.is_some() {
+                                    assert!(summary.totals.total_devices >= 1);
+                                } else {
+                                    assert_eq!(summary.totals.total_devices, 0);
+                                }
+                            }
+                        }
+                    }
+
+                    // Tenant summary
+                    let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/patch-compliance/summary");
+                    let access = access_of(verb, tmpl);
+                    walked_seen.insert((verb, tmpl));
+                    let path = format!("/api/v1/tenants/{}/patch-compliance/summary", cast.tenant_a);
+                    assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+
+                    for m in &mut members {
+                        for proof in basic_proofs {
+                            let (s, _) =
+                                session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                            let r = world.call("GET", &path, Some(&s), None).await;
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(p.is_empty() && t.is_empty());
+                            match gate_expect(access, m, proof) {
+                                GateExpect::Allow => {
+                                    assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                    let summary: ownrmm_proto::api::PatchComplianceSummaryResponse =
+                                        serde_json::from_slice(&r.body).expect("PatchComplianceSummaryResponse");
+                                    assert!(summary.totals.total_devices >= 1);
+                                }
+                                GateExpect::NotFound => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"));
+                                }
+                                GateExpect::PermissionDenied => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (403, "permission_denied"));
+                                }
+                                GateExpect::StepUpRequired => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (403, "step_up_required"));
+                                }
+                            }
+                        }
+                    }
+
+                    // Fleet devices
+                    let (verb, tmpl) = (Verb::Get, "/api/v1/patch-compliance/devices");
+                    let _ = access_of(verb, tmpl);
+                    walked_seen.insert((verb, tmpl));
+                    assert_unauth(&world.call("GET", tmpl, None, None).await, verb, tmpl);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+
+                    for m in &mut members {
+                        for proof in basic_proofs {
+                            let (s, _) =
+                                session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                            let r = world.call("GET", tmpl, Some(&s), None).await;
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(t.is_empty(), "fleet patch compliance devices never audits in tenant chain");
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let page: ownrmm_proto::api::PatchComplianceDevicesResponse =
+                                serde_json::from_slice(&r.body).expect("PatchComplianceDevicesResponse");
+                            if m.is_super_admin {
+                                assert!(page.devices.iter().any(|d| d.device_id == fallback_device));
+                                if !p.is_empty() {
+                                    assert_eq!(actions(&p), ["super_admin.view"]);
+                                    assert_eq!(detail_str(&p[0], "view"), Some("patch_compliance"));
+                                }
+                            } else {
+                                assert!(p.is_empty(), "non-super_admin patch compliance devices writes 0 platform audits");
+                                if m.role_in_a.is_some() {
+                                    assert!(page.devices.iter().any(|d| d.device_id == fallback_device));
+                                } else {
+                                    assert!(page.devices.is_empty());
+                                }
+                            }
+                        }
+                    }
+
+                    // Tenant devices
+                    let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/patch-compliance/devices");
+                    let access = access_of(verb, tmpl);
+                    walked_seen.insert((verb, tmpl));
+                    let path = format!("/api/v1/tenants/{}/patch-compliance/devices", cast.tenant_a);
+                    assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+
+                    for m in &mut members {
+                        for proof in basic_proofs {
+                            let (s, _) =
+                                session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                            let r = world.call("GET", &path, Some(&s), None).await;
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(p.is_empty() && t.is_empty());
+                            match gate_expect(access, m, proof) {
+                                GateExpect::Allow => {
+                                    assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                    let page: ownrmm_proto::api::PatchComplianceDevicesResponse =
+                                        serde_json::from_slice(&r.body).expect("PatchComplianceDevicesResponse");
+                                    assert!(page.devices.iter().any(|d| d.device_id == fallback_device));
+                                }
+                                GateExpect::NotFound => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"));
+                                }
+                                GateExpect::PermissionDenied => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (403, "permission_denied"));
+                                }
+                                GateExpect::StepUpRequired => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (403, "step_up_required"));
+                                }
+                            }
+                        }
+                    }
+
+                    // Fleet pending reboots
+                    let (verb, tmpl) = (Verb::Get, "/api/v1/patch-compliance/pending-reboots");
+                    let _ = access_of(verb, tmpl);
+                    walked_seen.insert((verb, tmpl));
+                    assert_unauth(&world.call("GET", tmpl, None, None).await, verb, tmpl);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+
+                    for m in &mut members {
+                        for proof in basic_proofs {
+                            let (s, _) =
+                                session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                            let r = world.call("GET", tmpl, Some(&s), None).await;
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(t.is_empty(), "fleet pending reboots never audits in tenant chain");
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let page: ownrmm_proto::api::PendingRebootsResponse =
+                                serde_json::from_slice(&r.body).expect("PendingRebootsResponse");
+                            if m.is_super_admin {
+                                if !p.is_empty() {
+                                    assert_eq!(actions(&p), ["super_admin.view"]);
+                                    assert_eq!(detail_str(&p[0], "view"), Some("patch_compliance"));
+                                }
+                            } else {
+                                assert!(p.is_empty(), "non-super_admin pending reboots writes 0 platform audits");
+                                if m.role_in_a.is_none() {
+                                    assert_eq!(page.total_matching, 0);
+                                    assert!(page.devices.is_empty());
+                                }
+                            }
+                        }
+                    }
+
+                    // Tenant pending reboots
+                    let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/patch-compliance/pending-reboots");
+                    let access = access_of(verb, tmpl);
+                    walked_seen.insert((verb, tmpl));
+                    let path = format!("/api/v1/tenants/{}/patch-compliance/pending-reboots", cast.tenant_a);
+                    assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+
+                    for m in &mut members {
+                        for proof in basic_proofs {
+                            let (s, _) =
+                                session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                            let r = world.call("GET", &path, Some(&s), None).await;
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(p.is_empty() && t.is_empty());
+                            match gate_expect(access, m, proof) {
+                                GateExpect::Allow => {
+                                    assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                    let _page: ownrmm_proto::api::PendingRebootsResponse =
+                                        serde_json::from_slice(&r.body).expect("PendingRebootsResponse");
+                                }
+                                GateExpect::NotFound => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"));
+                                }
+                                GateExpect::PermissionDenied => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (403, "permission_denied"));
+                                }
+                                GateExpect::StepUpRequired => {
+                                    assert_eq!((r.status, error_code(&r).as_str()), (403, "step_up_required"));
+                                }
+                            }
+                        }
+                    }
+
+                    // Device rolling-year patch history
+                    let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/patch-history");
+                    let access = access_of(verb, tmpl);
+                    walked_seen.insert((verb, tmpl));
+                    let path = format!("/api/v1/tenants/{}/devices/{}/patch-history", cast.tenant_a, fallback_device);
+                    assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+
+                    let admin_fresh = world.session(&admin_account).await;
+                    audit.sync(world, &cast.tenant_a, &admin_account).await;
+                    for bad_id in ["not-a-uuid", "00000000-0000-4000-8000-000000000000"] {
+                        let r = world
+                            .call(
+                                "GET",
+                                &format!("/api/v1/tenants/{}/devices/{bad_id}/patch-history", cast.tenant_a),
+                                Some(&admin_fresh),
+                                None,
+                            )
+                            .await;
+                        assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"), "{bad_id}");
+                    }
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+
+                    for m in &mut members {
+                        for proof in basic_proofs {
+                            let (s, _) =
+                                session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                            let r = world.call("GET", &path, Some(&s), None).await;
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(p.is_empty() && t.is_empty());
+                            match gate_expect(access, m, proof) {
+                                GateExpect::Allow => {
+                                    assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                    let history: ownrmm_proto::api::DevicePatchHistoryResponse =
+                                        serde_json::from_slice(&r.body).expect("DevicePatchHistoryResponse");
+                                    assert_eq!(history.device.device_id, fallback_device);
                                 }
                                 GateExpect::NotFound => {
                                     assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"));

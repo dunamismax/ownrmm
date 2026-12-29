@@ -2,18 +2,20 @@
 //! (`docs/spec/multi-tenancy.md`, `MT-289` to `MT-292`, `MT-158`; `docs/spec/patching.md`, `WU-48`, `WU-50`,
 //! `WU-100`, `WU-103`, `WU-105`, `WU-106`, `WU-108`, `WU-112`).
 
+use ownrmm_proto::api::PatchRestartPolicy;
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::patch::*;
 use ownrmm_proto::policy::UpdateKey;
 
-use super::{ADMIN, T0, count, fixture_id, id, must, new_id, two_tenants};
-use crate::cross_tenant::{Claimed, PATCH_EVIDENCE_PURGE_BATCH, purge_expired_patch_evidence};
+use super::{ADMIN, T0, count, fixture_id, id, must, new_id, two_tenants, web};
+use crate::cross_tenant::{Claimed, PATCH_EVIDENCE_PURGE_BATCH, SaPatchComplianceScope, purge_expired_patch_evidence};
+use crate::platform::{NewOperator, NewSession, PlatformTx};
 use crate::testing::run;
 use crate::{
     CommitPatchReportInput, CommitPatchReportOutcome, Db, Hold, PATCH_EVIDENCE_PER_DEVICE, PATCH_OUTCOMES_PER_DEVICE,
     RecordClosingException, SetPatchLatencyTargets, StoredEvidenceReleaseKind, StoredPatchEvidenceState,
-    StoredPatchLatencyTargets, TenantScope, UpdateException,
+    StoredPatchLatencyTargets, SuperAdminView, TenantScope, UpdateException,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -870,5 +872,289 @@ fn mt_290_mt_291_mt_292_targets_closing_exceptions_and_400_day_purge() {
         assert_eq!(remaining_closed, 0, "closed evidence > 400 days must be purged");
 
         db.close().await;
+    });
+}
+
+#[test]
+fn mt_297_sa_active_tenant_scope_authorizes_validates_and_caps() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = Db::connect(&database.web_url(), 2).await.expect("connect");
+        let t1 = id(&fixture_id(1, 1));
+        let t2 = id(&fixture_id(2, 1));
+        let s2 = id(&fixture_id(2, 2));
+        let admin_id = id(ADMIN);
+        let non_sa = new_id(9501);
+        let disabled_sa = new_id(9502);
+
+        // Create a non-super_admin and a disabled super_admin.
+        let mut ptx = PlatformTx::begin(&db).await.expect("begin");
+        ptx.create_operator(&NewOperator {
+            id: non_sa.clone(),
+            email: "regular@example.test".to_owned(),
+            display_name: "Regular Op".to_owned(),
+            is_super_admin: false,
+            created_ms: T0,
+        })
+        .await
+        .expect("create non_sa");
+        ptx.create_operator(&NewOperator {
+            id: disabled_sa.clone(),
+            email: "disabled-sa@example.test".to_owned(),
+            display_name: "Disabled SA".to_owned(),
+            is_super_admin: true,
+            created_ms: T0,
+        })
+        .await
+        .expect("create disabled_sa");
+        ptx.commit().await.expect("commit operators");
+        must(&mut admin, &format!("UPDATE app.operators SET disabled_at = now() WHERE id = '{disabled_sa}'")).await;
+
+        // Direct SQL checks on app.x_sa_active_tenant_scope as the web role.
+        let mut web_conn = web(&database).await;
+        for bad_op in [&non_sa, &disabled_sa] {
+            let err = sqlx::query_scalar::<_, sqlx::types::Uuid>(
+                "SELECT tenant_id FROM app.x_sa_active_tenant_scope($1::uuid, NULL, NULL, 10)",
+            )
+            .bind(bad_op.as_str())
+            .fetch_all(&mut web_conn)
+            .await
+            .expect_err("must reject non-super_admin / disabled super_admin");
+            assert_eq!(crate::Error::from(err).sqlstate(), Some("42501"), "op={bad_op}");
+        }
+
+        // Invalid limit -> 22023.
+        for bad_limit in [Some(-1_i32), None] {
+            let err = sqlx::query_scalar::<_, sqlx::types::Uuid>(
+                "SELECT tenant_id FROM app.x_sa_active_tenant_scope($1::uuid, NULL, NULL, $2)",
+            )
+            .bind(admin_id.as_str())
+            .bind(bad_limit)
+            .fetch_all(&mut web_conn)
+            .await
+            .expect_err("must reject negative/null limit");
+            assert_eq!(crate::Error::from(err).sqlstate(), Some("22023"));
+        }
+
+        // Unknown tenant / mismatched site -> P0002.
+        let unknown = new_id(9599);
+        for (tid, sid) in
+            [(Some(unknown.as_str()), None), (None, Some(unknown.as_str())), (Some(t1.as_str()), Some(s2.as_str()))]
+        {
+            let err = sqlx::query_scalar::<_, sqlx::types::Uuid>(
+                "SELECT tenant_id FROM app.x_sa_active_tenant_scope($1::uuid, $2::uuid, $3::uuid, 10)",
+            )
+            .bind(admin_id.as_str())
+            .bind(tid)
+            .bind(sid)
+            .fetch_all(&mut web_conn)
+            .await
+            .expect_err("must raise P0002");
+            assert_eq!(crate::Error::from(err).sqlstate(), Some("P0002"));
+        }
+
+        // O(1) site_id resolution without tenant_id returns owning active tenant.
+        let by_site = sqlx::query_scalar::<_, sqlx::types::Uuid>(
+            "SELECT tenant_id FROM app.x_sa_active_tenant_scope($1::uuid, NULL, $2::uuid, 1)",
+        )
+        .bind(admin_id.as_str())
+        .bind(s2.as_str())
+        .fetch_all(&mut web_conn)
+        .await
+        .expect("site_id resolution");
+        assert_eq!(by_site.len(), 1);
+        assert_eq!(by_site[0].to_string(), t2.as_str());
+        drop(web_conn);
+
+        // Create a live session for ADMIN and test PlatformTx::sa_patch_compliance_scope audit gating (MT-94).
+        let session_id = new_id(9510);
+        let mut ptx = PlatformTx::begin(&db).await.expect("begin session");
+        ptx.create_session(&NewSession {
+            id: session_id.clone(),
+            operator: admin_id.clone(),
+            token_sha256: [0x42; 32],
+            created_ms: T0,
+            expires_ms: T0 + 3_600_000,
+            step_up_ms: Some(T0),
+        })
+        .await
+        .expect("create session");
+        ptx.commit().await.expect("commit session");
+
+        // 1. NotFound writes 0 super_admin.view entries (caller rolls back aborted P0002 tx).
+        let mut ptx = PlatformTx::begin(&db).await.expect("begin");
+        let sess = ptx.lock_actor(&admin_id, &session_id).await.expect("lock").expect("session");
+        let view = SuperAdminView::from_locked_session(&sess).expect("view");
+        assert_eq!(
+            ptx.sa_patch_compliance_scope(&view, Some(&unknown), None, 500, T0).await.expect("scope"),
+            SaPatchComplianceScope::NotFound
+        );
+        ptx.rollback().await;
+        assert_eq!(
+            count(&mut admin, "SELECT count(*) FROM app.platform_audit_events WHERE action = 'super_admin.view'").await,
+            0
+        );
+
+        // 2. TooManyTenants (cap=1 with 2 active tenants) writes 0 super_admin.view entries.
+        let mut ptx = PlatformTx::begin(&db).await.expect("begin");
+        let sess = ptx.lock_actor(&admin_id, &session_id).await.expect("lock").expect("session");
+        let view = SuperAdminView::from_locked_session(&sess).expect("view");
+        assert_eq!(
+            ptx.sa_patch_compliance_scope(&view, None, None, 1, T0).await.expect("scope"),
+            SaPatchComplianceScope::TooManyTenants
+        );
+        ptx.commit().await.expect("commit");
+        assert_eq!(
+            count(&mut admin, "SELECT count(*) FROM app.platform_audit_events WHERE action = 'super_admin.view'").await,
+            0
+        );
+
+        // 3. Ready writes 1 super_admin.view entry on first call, 0 on second call in the same hour (MT-94).
+        let mut ptx = PlatformTx::begin(&db).await.expect("begin");
+        let sess = ptx.lock_actor(&admin_id, &session_id).await.expect("lock").expect("session");
+        let view = SuperAdminView::from_locked_session(&sess).expect("view");
+        let SaPatchComplianceScope::Ready(tenants) =
+            ptx.sa_patch_compliance_scope(&view, None, None, 500, T0).await.expect("scope")
+        else {
+            panic!("expected Ready");
+        };
+        assert_eq!(tenants.len(), 2);
+        ptx.commit().await.expect("commit");
+        assert_eq!(
+            count(&mut admin, "SELECT count(*) FROM app.platform_audit_events WHERE action = 'super_admin.view'").await,
+            1
+        );
+
+        let mut ptx = PlatformTx::begin(&db).await.expect("begin");
+        let sess = ptx.lock_actor(&admin_id, &session_id).await.expect("lock").expect("session");
+        let view = SuperAdminView::from_locked_session(&sess).expect("view");
+        assert!(matches!(
+            ptx.sa_patch_compliance_scope(&view, Some(&t1), None, 500, T0 + 60_000).await.expect("scope"),
+            SaPatchComplianceScope::Ready(v) if v == vec![t1.clone()]
+        ));
+        ptx.commit().await.expect("commit");
+        assert_eq!(
+            count(&mut admin, "SELECT count(*) FROM app.platform_audit_events WHERE action = 'super_admin.view'").await,
+            1,
+            "hourly MT-94 deduplication suppresses second entry"
+        );
+
+        // 4. Archived tenant/site raises P0002 -> NotFound with 0 new audit.
+        must(&mut admin, &format!("UPDATE app.tenants SET archived_at = now() WHERE id = '{t2}'")).await;
+        let mut ptx = PlatformTx::begin(&db).await.expect("begin");
+        let sess = ptx.lock_actor(&admin_id, &session_id).await.expect("lock").expect("session");
+        let view = SuperAdminView::from_locked_session(&sess).expect("view");
+        assert_eq!(
+            ptx.sa_patch_compliance_scope(&view, Some(&t2), None, 500, T0 + 3_700_000).await.expect("scope"),
+            SaPatchComplianceScope::NotFound
+        );
+        ptx.rollback().await;
+
+        let mut ptx = PlatformTx::begin(&db).await.expect("begin");
+        let sess = ptx.lock_actor(&admin_id, &session_id).await.expect("lock").expect("session");
+        let view = SuperAdminView::from_locked_session(&sess).expect("view");
+        assert_eq!(
+            ptx.sa_patch_compliance_scope(&view, None, Some(&s2), 500, T0 + 3_700_000).await.expect("scope"),
+            SaPatchComplianceScope::NotFound
+        );
+        ptx.rollback().await;
+        assert_eq!(
+            count(&mut admin, "SELECT count(*) FROM app.platform_audit_events WHERE action = 'super_admin.view'").await,
+            1,
+            "archived scope refusal writes 0 audit"
+        );
+
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_293_mt_296_patch_compliance_snapshots_project_scalars_and_disabled_actors() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = Db::connect(&database.web_url(), 2).await.expect("connect");
+        let t1 = id(&fixture_id(1, 1));
+        let d1 = id(&fixture_id(1, 6));
+        let scope = TenantScope::for_operator(&db, &id(ADMIN), &t1).await.expect("lookup").expect("scope");
+
+        // Create a disabled actor who recorded an update exception on Tenant 1 (MT-87).
+        let former = new_id(9601);
+        let mut ptx = PlatformTx::begin(&db).await.expect("begin");
+        ptx.create_operator(&NewOperator {
+            id: former.clone(),
+            email: "former-secret@example.test".to_owned(),
+            display_name: "Former Admin".to_owned(),
+            is_super_admin: false,
+            created_ms: T0,
+        })
+        .await
+        .expect("create former");
+        ptx.commit().await.expect("commit");
+        must(&mut admin, &format!("UPDATE app.operators SET disabled_at = now() WHERE id = '{former}'")).await;
+
+        // Point Tenant 1's fixture exception to `former`, set scalar compiled_policies JSON, and seed a debouncing
+        // pending_reboot monitor_states row.
+        must(
+            &mut admin,
+            &format!("UPDATE app.update_exceptions SET recorded_by = '{former}' WHERE tenant_id = '{t1}'"),
+        )
+        .await;
+        must(
+            &mut admin,
+            &format!(
+                "UPDATE app.compiled_policies
+                 SET document = convert_to(
+                     '{{\"families\":{{\"windows_update\":{{\"settings\":{{\"scan_interval_hours\":{{\"value\":12}},\"restart_policy\":{{\"value\":\"notify\"}}}}}}}}}}',
+                     'UTF8'
+                 )
+                 WHERE tenant_id = '{t1}' AND device_id = '{d1}'"
+            ),
+        )
+        .await;
+        let ms_id = new_id(9602);
+        must(
+            &mut admin,
+            &format!(
+                "INSERT INTO app.monitor_states
+                    (id, tenant_id, dedup_key, kind, device_id, phase, incident_epoch, last_sample_failing,
+                     first_fail_at, consecutive_fail, consecutive_ok, last_observed_at, updated_at)
+                 VALUES
+                    ('{ms_id}', '{t1}', 'pending_reboot:{d1}', 'pending_reboot', '{d1}', 'debouncing', 1, true,
+                     to_timestamp({secs}), 1, 0, to_timestamp({secs}), to_timestamp({secs}))",
+                secs = (T0 / 1000) as i64
+            ),
+        )
+        .await;
+
+        let mut tx = scope.begin_read(&db).await.expect("begin_read");
+        let snap =
+            tx.load_patch_compliance_snapshot(None, false).await.expect("load compliance snapshot").expect("tenant");
+        let pr_snap = tx
+            .load_pending_reboots_snapshot(None, false)
+            .await
+            .expect("load pending reboots snapshot")
+            .expect("tenant");
+        let hist = tx.load_device_patch_history_snapshot(&d1, 200).await.expect("load history").expect("device exists");
+        drop(tx);
+
+        // Verify scalar compiled policy projection without transferring blobs (MT-23).
+        let proj = snap.policies.get(&d1).expect("projected policy for d1");
+        assert_eq!(proj.scan_interval_hours, 12);
+        assert_eq!(proj.restart_policy, Some(PatchRestartPolicy::Notify));
+        assert_eq!(pr_snap.policies.get(&d1).and_then(|p| p.restart_policy), Some(PatchRestartPolicy::Notify));
+
+        // Verify monitor_states pending_reboot projection.
+        let hb = pr_snap.heartbeat_pending_reboots.get(&d1).expect("heartbeat pending reboot row");
+        assert_eq!(hb.since_ms, Some(T0));
+
+        // Verify disabled operator display_name resolved cleanly (MT-87) and unrelated operators omitted.
+        assert_eq!(hist.operator_names.get(&former).map(String::as_str), Some("Former Admin"));
+        assert!(hist.compiled_policy.is_some());
+
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
     });
 }

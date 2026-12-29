@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT device_id,\n                      CASE\n                          WHEN pg_input_is_valid(convert_from(document, 'UTF8'), 'jsonb')\n                          THEN convert_from(document, 'UTF8')::jsonb #>> '{families,windows_update,settings,scan_interval_hours,value}'\n                          ELSE NULL\n                      END AS scan_interval_hours_text,\n                      CASE\n                          WHEN pg_input_is_valid(convert_from(document, 'UTF8'), 'jsonb')\n                          THEN convert_from(document, 'UTF8')::jsonb #>> '{families,windows_update,settings,restart_policy,value}'\n                          ELSE NULL\n                      END AS restart_policy_text\n               FROM app.compiled_policies\n               WHERE tenant_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "scan_interval_hours_text",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "restart_policy_text",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "41406ef2df3c9b5465efab9c8d235648e262f9b662eb3631c2b70f259fb5656a"
+}

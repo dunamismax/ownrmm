@@ -1457,4 +1457,72 @@ impl PlatformTx {
             })
             .collect()
     }
+
+    /// MT-44, MT-94, MT-95, MT-294, MT-295, MT-297: resolves active (non-archived) tenant scope for a
+    /// `super_admin` fleet patch-compliance or pending-reboots view via `app.x_sa_active_tenant_scope`
+    /// and records `sa_view_uses` (`view = "patch_compliance"`) + `super_admin.view` in the same
+    /// transaction strictly after active `super_admin`, scope (`P0002`), and tenant-cap checks pass.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Denied`] when not an active `super_admin`, or another DB error.
+    pub async fn sa_patch_compliance_scope(
+        &mut self,
+        view: &SuperAdminView,
+        tenant_id: Option<&Id>,
+        site_id: Option<&Id>,
+        max_tenants: usize,
+        now_ms: u64,
+    ) -> Result<SaPatchComplianceScope, Error> {
+        let operator_uuid = convert::uuid(&view.operator)?;
+        let session_uuid = convert::uuid(&view.session)?;
+        self.held.require_exclusive(Place::Operator, operator_uuid)?;
+        self.held.require_exclusive(Place::Session, session_uuid)?;
+
+        let tenant_uuid = tenant_id.map(convert::uuid).transpose()?;
+        let site_uuid = site_id.map(convert::uuid).transpose()?;
+        let probe_limit = i32::try_from(max_tenants.saturating_add(1).min(501)).unwrap_or(501);
+
+        let rows = match sqlx::query_scalar!(
+            r#"SELECT tenant_id AS "tenant_id!"
+               FROM app.x_sa_active_tenant_scope($1, $2, $3, $4)"#,
+            operator_uuid,
+            tenant_uuid,
+            site_uuid,
+            probe_limit,
+        )
+        .fetch_all(&mut *self.tx)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                let mapped = Error::from(err);
+                if mapped.sqlstate() == Some("P0002") {
+                    return Ok(SaPatchComplianceScope::NotFound);
+                }
+                return Err(mapped);
+            }
+        };
+
+        if rows.len() > max_tenants {
+            return Ok(SaPatchComplianceScope::TooManyTenants);
+        }
+
+        // Record `sa_view_uses` strictly after active `super_admin`, scope, and cap checks pass (`MT-94`).
+        self.held.take(Place::SaViewUse, session_uuid, Hold::Exclusive)?;
+        self.note_view_use(view, "patch_compliance", now_ms).await?;
+
+        Ok(SaPatchComplianceScope::Ready(rows.into_iter().map(convert::id).collect()))
+    }
+}
+
+/// Outcome of [`PlatformTx::sa_patch_compliance_scope`] (`MT-294`, `MT-295`, `MT-297`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaPatchComplianceScope {
+    /// Scope validated and `sa_view_uses` (`view = "patch_compliance"`) recorded in this transaction.
+    Ready(Vec<Id>),
+    /// Explicit `tenant_id` or `site_id` did not match an active tenant/site (`404`, `0` audit).
+    NotFound,
+    /// Unscoped fleet query exceeded `max_tenants` (`409`, `0` audit).
+    TooManyTenants,
 }

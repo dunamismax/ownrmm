@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT section, payload::text AS \"payload!\"\n               FROM app.device_inventory_current\n               WHERE tenant_id = $1 AND device_id = $2 AND section IN ('os', 'readiness')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "section",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "section"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "payload!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "5d187d19f1cfd9ed9d211e0ee0201de90b993c9ac16ea65134c2463f5f28448e"
+}

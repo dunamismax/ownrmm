@@ -18,6 +18,7 @@ pub mod floor;
 pub mod fold;
 pub mod monitor;
 pub mod patch_compliance;
+pub mod patch_rollup;
 pub mod remote_access;
 pub mod request;
 pub mod servicing;
@@ -83,6 +84,13 @@ pub use patch_compliance::{
     MissingUpdateFact, OutsideReason, PATCH_DAY_MS, PATCH_LATENCY_WINDOW_DAYS, PatchEvidenceState, PatchLatencyTargets,
     StoredReleaseEvidence, StoredReleaseEvidenceKind, UpdateLatencyInput, classify_patch_device_state,
     classify_update_latency, effective_release_ms, latency_days_rounded_up, select_best_release_evidence,
+};
+pub use patch_rollup::{
+    ActiveDecisionInput, DevicePatchEvalInput, EvaluatedDevicePatch, EvidenceRowInput, ExplicitExceptionInput,
+    HeartbeatPendingRebootInput, HistoricalHoldInput, OpenOutcomeInput, PatchSummaryAccumulator,
+    PendingRebootEvalInput, SummarySiteMeta, evaluate_device_patch_compliance, evaluate_device_pending_reboot,
+    normalize_moment_ms, pending_reboot_priority, pending_reboot_sort_key, synthesize_cold_start_evidence,
+    to_api_device_state, to_api_evidence_kind, to_api_evidence_state, to_api_outside_reason, to_api_restart_policy,
 };
 pub use remote_access::{
     REMOTE_ACCESS_CATALOG, REMOTE_ACCESS_CATALOG_VERSION, RUSTDESK_PRODUCT_ID, RemoteAccessEvidenceHit,

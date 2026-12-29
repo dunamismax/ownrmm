@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT round(extract(epoch FROM coalesce(m.first_fail_at, a.last_reopened_at, a.opened_at, m.last_observed_at)) * 1000)::bigint AS since_ms,\n                      m.last_detail::text AS \"detail!\"\n               FROM app.monitor_states AS m\n               LEFT JOIN app.alerts AS a\n                 ON a.tenant_id = m.tenant_id AND a.id = m.alert_id\n               WHERE m.tenant_id = $1\n                 AND m.device_id = $2\n                 AND m.kind = 'pending_reboot'\n                 AND m.last_sample_failing IS TRUE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "since_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "detail!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "3d098fb68ca0c4b724256037ac4b656de92649d32a47adfbe29fbd2c87fb7966"
+}

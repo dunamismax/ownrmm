@@ -17,6 +17,15 @@ the move together with the change to `BUILD.md`.
 
 ## Handoff rotated from `BUILD.md` on 2026-12-29
 
+**2026-12-29 · Track O · Closed terminal handles (`P4.3b`, Q-205) and immediate MSI rollback (`P4.4b3`, Q-246) on Windows CI and lab VMs.**
+
+- Verified CI run `52433710090` (`e4a6e39`) 100% green across all jobs (`Rust gate (Windows)` 19m52s, `Agent build` x64 `92/92` + `104/104` Microsoft rules + `prove.ps1` `5/5`, `Agent build` ARM64 `92/92`) and confirmed byte-for-byte `UP-43` parity (`ownrmm-agent.exe` `05c8befb...`, `ownrmm-agent-x64.msi` `a9e7b172...`, `newer.exe` `52ddfc24...`) with the Windows 11 Enterprise build VM (`pe-machine`, `pe-imports --no-c-runtime`, `agent-trusts-no-dev-key.sh`).
+- Closed `Before 1.0 · Terminal handles (P4.3b, Q-205)` natively on clean Windows 10 Pro `22H2`, Windows 10 IoT Enterprise LTSC 2021 `21H2`, Windows 11 Pro `26H2`, and Windows Server 2019 Standard VMs (Defender RTP ON, `NT AUTHORITY\SYSTEM` in Session 0, real `ownrmm-agent.exe` beside `deps\`): `17/17` passed on all 4 OSes (`0` leaked handles across all 7 section-12 end cases and 12 concurrent terminals despite `kept_by_windows = 1`/console on Win10/Server 2019, `0` surviving shell/`conhost.exe`/helper processes).
+- Closed `Before 1.0 · Immediate MSI rollback (P4.4b3, Q-246)` natively on clean Windows 10 Pro `22H2`, Windows 11 Pro `26H2`, and Windows Server 2019 Standard VMs (Defender RTP ON): `5/5` rollback/intervening-update `lifecycle.ps1` cases passed on all 3 OSes, plus a standalone > 20 s held upgrade rollback + real OS reboot (`shutdown /r`) proved immediate running state from `ownrmm-agent.rollback.exe` (`05c8befb...`, Event `104`, ACL/custody/restart rules, `3` PFRO entries) before reboot and automatic post-reboot PFRO apply, canonical SCM retargeting, and rollback-copy cleanup after reboot.
+- Recorded dated proofs in `windows-lab-matrix.md` §40, ticked the `P4.4b3`/`Q-246` row of the 1.0 release checklist, moved both finished `Before 1.0` entries and the rotated handoff entry to `build-history.md`, restored all four disposable VMs to `Settled 2026-12-27` (`wait-quiet` + `check-clean` passed), and cleaned temporary build files.
+
+## Handoff rotated from `BUILD.md` on 2026-12-29
+
 **2026-12-29 · Track O · Deployed `ownrmm-server`, console, `ownrmm-cli`, migrations `0044`–`0046`, and `ownrmm.com` at `e4a6e39` to `ubuntu-vm`.**
 
 - Completed pre-deploy safety checks on `ubuntu-vm` after reading `ubuntu-vm-backup/docs/web-platform.md`: `0` total / `0` running agent rollouts, `0` `alert_routes` using port `8443` (`Q-111`), `269 GB` free disk, deploy lock free, and unchanged unit and Caddy fragments.

@@ -1,0 +1,55 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT sha256, document,\n                      CASE\n                          WHEN pg_input_is_valid(convert_from(document, 'UTF8'), 'jsonb')\n                          THEN convert_from(document, 'UTF8')::jsonb #>> '{families,windows_update,settings,scan_interval_hours,value}'\n                          ELSE NULL\n                      END AS scan_interval_hours_text,\n                      CASE\n                          WHEN pg_input_is_valid(convert_from(document, 'UTF8'), 'jsonb')\n                          THEN convert_from(document, 'UTF8')::jsonb #>> '{families,windows_update,settings,restart_policy,value}'\n                          ELSE NULL\n                      END AS restart_policy_text\n               FROM app.compiled_policies\n               WHERE tenant_id = $1 AND device_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "document",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "document"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "scan_interval_hours_text",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "restart_policy_text",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "d22dfa523140d4e8ebe864dcd0dd809b24f2d3a7ce6e97d6503ae47294be508b"
+}

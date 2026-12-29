@@ -35,6 +35,7 @@ pub mod maintenance;
 mod metrics;
 mod migrate;
 mod patch;
+mod patch_compliance;
 pub mod platform;
 mod policy;
 mod policy_authoring;
@@ -131,6 +132,13 @@ pub use patch::{
     CommitPatchReportInput, CommitPatchReportOutcome, PATCH_EVIDENCE_PER_DEVICE, PATCH_OUTCOMES_PER_DEVICE,
     SetPatchLatencyTargets, StoredEvidenceReleaseKind, StoredPatchEvidence, StoredPatchEvidenceState,
     StoredPatchLatencyTargets, StoredPatchOutcome, StoredPatchReport,
+};
+pub use patch_compliance::{
+    DeviceCompiledPolicyDoc, DevicePatchHistorySnapshot, PATCH_COMPLIANCE_MAX_TENANTS, PATCH_COMPLIANCE_PAGE,
+    PATCH_COMPLIANCE_PAGE_MAX, PATCH_COMPLIANCE_SUMMARY_SITES_MAX, PATCH_HISTORY_OUTCOMES_MAX, ProjectedPatchPolicy,
+    SnapshotActiveDecision, SnapshotDevice, SnapshotException, SnapshotHeartbeatPendingReboot, SnapshotHistoricalHold,
+    SnapshotOpenOutcome, SnapshotPatchReport, SnapshotSite, TenantPatchComplianceSnapshot,
+    TenantPendingRebootsSnapshot,
 };
 pub use platform::PlatformTx;
 pub use policy::{

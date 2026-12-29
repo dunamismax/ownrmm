@@ -780,6 +780,53 @@ impl TestDatabase {
         self.change_one_row(format!("{broken} = '{device}'")).await;
     }
 
+    /// Removes stored `device_patch_evidence` rows for one device to test `MT-293` cold-start fallback synthesis.
+    ///
+    /// # Panics
+    ///
+    /// If the update fails.
+    pub async fn clear_patch_evidence(&self, device: &ownrmm_proto::encoding::Id) {
+        let mut connection = self.connect_as_superuser(true).await;
+        if let Err(error) =
+            sqlx::raw_sql(AssertSqlSafe(format!("DELETE FROM app.device_patch_evidence WHERE device_id = '{device}'")))
+                .execute(&mut connection)
+                .await
+        {
+            panic!("clearing patch evidence failed: {}", crate::Error::from(error));
+        }
+        let _ = connection.close().await;
+    }
+
+    /// Seeds a debouncing heartbeat `pending_reboot` monitor row (`AL-15`, `MT-295`) for one device.
+    ///
+    /// # Panics
+    ///
+    /// If the insert fails.
+    pub async fn seed_pending_reboot_monitor(
+        &self,
+        id: &ownrmm_proto::encoding::Id,
+        tenant: &ownrmm_proto::encoding::Id,
+        device: &ownrmm_proto::encoding::Id,
+        since_ms: u64,
+    ) {
+        let mut connection = self.connect_as_superuser(true).await;
+        let secs = (since_ms / 1000) as i64;
+        if let Err(error) = sqlx::raw_sql(AssertSqlSafe(format!(
+            "INSERT INTO app.monitor_states
+                (id, tenant_id, dedup_key, kind, device_id, phase, incident_epoch, last_sample_failing,
+                 first_fail_at, consecutive_fail, consecutive_ok, last_observed_at, updated_at)
+             VALUES
+                ('{id}', '{tenant}', 'pending_reboot:{device}', 'pending_reboot', '{device}', 'debouncing', 1, true,
+                 to_timestamp({secs}), 1, 0, to_timestamp({secs}), to_timestamp({secs}))"
+        )))
+        .execute(&mut connection)
+        .await
+        {
+            panic!("seeding pending_reboot monitor failed: {}", crate::Error::from(error));
+        }
+        let _ = connection.close().await;
+    }
+
     async fn change_one_row(&self, statement: String) {
         let mut connection = self.connect_as_superuser(true).await;
         match sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut connection).await {

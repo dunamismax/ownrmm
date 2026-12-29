@@ -10,7 +10,10 @@
 //!
 //! This file starts with what every route shares. Routes add their types as they are built (`P1.1` onward).
 
+pub mod patch_compliance;
 pub mod rollouts;
+
+pub use patch_compliance::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -7024,7 +7027,9 @@ pub fn typescript() -> String {
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\
          // cargo run -p ownrmm-proto --locked --features typescript --example generate-typescript > web/src/lib/api/types.ts\n",
     );
-    for declaration in declarations.into_iter().chain(rollouts::declarations(&config)) {
+    for declaration in
+        declarations.into_iter().chain(rollouts::declarations(&config)).chain(patch_compliance::declarations(&config))
+    {
         out.push_str("\nexport ");
         out.push_str(&declaration);
         out.push('\n');

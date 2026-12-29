@@ -416,6 +416,12 @@ impl Db {
                 AND has_function_privilege(
                     to_regprocedure('app.x_purge_expired_patch_evidence(integer)'), 'EXECUTE'
                 ) IS TRUE
+                AND has_function_privilege(
+                    to_regprocedure('app.x_sa_active_tenant_scope(uuid,uuid,uuid,integer)'), 'EXECUTE'
+                ) IS TRUE
+                AND to_regclass('app.device_patch_outcomes_tenant_open') IS NOT NULL
+                AND to_regclass('app.monitor_states_tenant_pending_reboot') IS NOT NULL
+                AND to_regclass('app.device_inventory_current_tenant_patch_sections') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

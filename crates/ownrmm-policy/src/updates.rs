@@ -186,6 +186,16 @@ pub(crate) fn fold_windows_update(
     Ok((Box::new(settings), sources.collect()))
 }
 
+/// Folds covering decisions for compliance exception evaluation (`WU-61`, `WU-107`, `WU-123`, `MT-293` item 8)
+/// without enforcing compiled-policy set caps.
+pub(crate) fn fold_decisions_unbounded(
+    device_id: &Id,
+    ring: &str,
+    decisions: &[DecisionLayer],
+) -> Result<BTreeMap<String, MergedDecision>, CompileError> {
+    fold_decisions(device_id, ring, &[], decisions, FoldMode::EnforceLocks, Sets::Unbounded)
+}
+
 /// Folds the decisions key by key (`WU-61`). There is no built-in one, so the widest level that has one begins.
 fn fold_decisions(
     device_id: &Id,

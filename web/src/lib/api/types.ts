@@ -7813,3 +7813,966 @@ barred_version: string | null,
  * Its place in the last rollout that has it.
  */
 rollout: DeviceRolloutInfo | null, };
+
+export type UpdateManager = "none" | "source_only" | "elsewhere" | "unknown";
+
+export type PatchControlState = "observe" | "enforce" | "held";
+
+export type HeldReason = "managed_elsewhere" | "manager_unknown" | "wua_stuck" | "wua_unavailable";
+
+export type RestartState = "none" | "unknown" | "pending" | "noticing" | "snoozed" | "restarting";
+
+export type RestartCause = "ownrmm" | "operator" | "other";
+
+export type RestartProblem = "session_away" | "notice_failed" | "restart_not_observed" | "restart_refused" | "still_required";
+
+export type PatchDeviceState = "out_of_servicing" | "never_scanned" | "stale" | "unverified" | "behind" | "restart_pending" | "waiting" | "current";
+
+export type PatchServicingStatus = "serviced" | "esu_covered" | "out_of_servicing" | "unknown_servicing";
+
+export type PatchUnknownServicingReason = "non_windows" | "unknown_edition" | "unknown_build" | "contradictory_metadata" | "unmatched_release";
+
+export type PatchStoredEvidenceKind = "microsoft_dated" | "published" | "server_deployed";
+
+export type PatchEvidenceLifecycleState = "missing" | "verified" | "superseded" | "no_longer_offered" | "closed_by_operator" | "out_of_scope";
+
+export type PatchLatencyBucket = "met" | "missed" | "not_due" | "outside";
+
+export type PatchLatencyOutsideReason = "out_of_scope" | "no_release_date" | "outside_rolling_window" | "no_target" | "released_before_enrollment" | "closed_before_target" | "superseded_without_verified_time";
+
+export type PatchRestartPolicy = "suppress" | "notify" | "window_only";
+
+export type PendingRebootCause = "ownrmm" | "operator" | "other" | "unknown";
+
+export type PatchExceptionSource = "exception" | "hold" | "decline";
+
+export type PatchStateCounts = { 
+/**
+ * Total scoped devices (always equals the sum of all 8 states).
+ */
+total_devices: number, 
+/**
+ * Line 1: `out_of_servicing`.
+ */
+out_of_servicing: number, 
+/**
+ * Line 2: `never_scanned`.
+ */
+never_scanned: number, 
+/**
+ * Line 3: `stale`.
+ */
+stale: number, 
+/**
+ * Line 4: `unverified`.
+ */
+unverified: number, 
+/**
+ * Line 5: `behind`.
+ */
+behind: number, 
+/**
+ * Line 6: `restart_pending`.
+ */
+restart_pending: number, 
+/**
+ * Line 7: `waiting`.
+ */
+waiting: number, 
+/**
+ * Line 8: `current`.
+ */
+current: number, };
+
+export type PatchServicingCounts = { 
+/**
+ * Devices within standard/mainstream/extended lifecycle.
+ */
+serviced: number, 
+/**
+ * Windows 10 `22H2` devices with verified commercial ESU coverage for the current year.
+ */
+esu_covered: number, 
+/**
+ * Devices past the end of applicable Microsoft servicing.
+ */
+out_of_servicing: number, 
+/**
+ * Devices whose OS/edition/build could not be matched to a verified lifecycle row.
+ */
+unknown_servicing: number, };
+
+export type PatchLatencyCounts = { 
+/**
+ * Updates verified at or before target deadline.
+ */
+met: number, 
+/**
+ * Updates verified late, still missing past target, or closed past target.
+ */
+missed: number, 
+/**
+ * Updates still missing and inside target.
+ */
+not_due: number, 
+/**
+ * Updates kept outside verified targets (no date, no target, pre-enrollment, closed before target, etc.).
+ */
+outside: number, 
+/**
+ * Subset of `missed` updates covered by at least one exception or hold/decline (`WU-107`).
+ */
+missed_with_exception: number, 
+/**
+ * Exact compliance share in basis points (`0..=10_000` where `10_000 = 100.00%`), or `null` ("no data",
+ * never 100%) when `met + missed == 0` (`WU-106`).
+ */
+share_basis_points: number | null, };
+
+export type PatchLatencyBySeverity = { 
+/**
+ * Exact sum of the five severity buckets below.
+ */
+overall: PatchLatencyCounts, 
+/**
+ * Updates with `severity == critical`.
+ */
+critical: PatchLatencyCounts, 
+/**
+ * Updates with `severity == important`.
+ */
+important: PatchLatencyCounts, 
+/**
+ * Updates with `severity == moderate`.
+ */
+moderate: PatchLatencyCounts, 
+/**
+ * Updates with `severity == low`.
+ */
+low: PatchLatencyCounts, 
+/**
+ * Updates with `severity == None` (including unrated `security_updates`/`critical_updates` judged against
+ * `critical_days` per `Q-125`).
+ */
+not_rated: PatchLatencyCounts, };
+
+export type PatchTenantRollup = { 
+/**
+ * Tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Tenant display name.
+ */
+tenant_name: string, 
+/**
+ * Tenant's `policy_revision` on the evaluated snapshot (`WU-109`).
+ */
+policy_revision: number, 
+/**
+ * Eight-state `WU-104` device counts.
+ */
+counts: PatchStateCounts, 
+/**
+ * Four-bucket servicing/ESU device counts.
+ */
+servicing: PatchServicingCounts, 
+/**
+ * Rolling 12-month overall latency summary.
+ */
+latency: PatchLatencyCounts, };
+
+export type PatchSiteRollup = { 
+/**
+ * Owning tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Owning tenant display name.
+ */
+tenant_name: string, 
+/**
+ * Site identifier.
+ */
+site_id: string, 
+/**
+ * Site display name.
+ */
+site_name: string, 
+/**
+ * Eight-state `WU-104` device counts.
+ */
+counts: PatchStateCounts, 
+/**
+ * Four-bucket servicing/ESU device counts.
+ */
+servicing: PatchServicingCounts, 
+/**
+ * Rolling 12-month overall latency summary.
+ */
+latency: PatchLatencyCounts, };
+
+export type PatchRingRollup = { 
+/**
+ * Update ring (`canary`, `standard`, or `critical`).
+ */
+ring: DeviceRing, 
+/**
+ * Eight-state `WU-104` device counts.
+ */
+counts: PatchStateCounts, 
+/**
+ * Four-bucket servicing/ESU device counts.
+ */
+servicing: PatchServicingCounts, 
+/**
+ * Rolling 12-month overall latency summary.
+ */
+latency: PatchLatencyCounts, };
+
+export type PatchComplianceSummaryResponse = { 
+/**
+ * Server evaluation timestamp in Unix milliseconds.
+ */
+evaluated_at_ms: number, 
+/**
+ * Embedded Microsoft lifecycle table version (`WU-101`).
+ */
+lifecycle_table_version: string, 
+/**
+ * Platform global policy version on the evaluated snapshot (`WU-109`).
+ */
+global_policy_version: number, 
+/**
+ * Tenant's `policy_revision` on tenant-scoped summary (`null` on fleet summary where each tenant row carries it).
+ */
+policy_revision: number | null, 
+/**
+ * Exact 8-state `WU-104` totals across all scoped devices.
+ */
+totals: PatchStateCounts, 
+/**
+ * Exact 4-bucket servicing/ESU totals across all scoped devices.
+ */
+servicing: PatchServicingCounts, 
+/**
+ * Exact 12-month rolling latency summary by severity across all scoped devices.
+ */
+latency: PatchLatencyBySeverity, 
+/**
+ * Per-tenant rollups ordered by `(tenant_name, tenant_id)`.
+ */
+tenants: Array<PatchTenantRollup>, 
+/**
+ * Per-site rollups ordered by `(tenant_name, tenant_id, site_name, site_id)` (capped at 2,000).
+ */
+sites: Array<PatchSiteRollup>, 
+/**
+ * `true` when more than 2,000 sites matched (`totals`, `servicing`, `latency`, and `rings` remain exact).
+ */
+sites_truncated: boolean, 
+/**
+ * Per-ring rollups in fixed order: `canary`, `standard`, `critical`.
+ */
+rings: Array<PatchRingRollup>, };
+
+export type PatchServicingInfo = { 
+/**
+ * Four-bucket servicing status.
+ */
+status: PatchServicingStatus, 
+/**
+ * Matched Windows product family (`windows_10`, `windows_11`, `windows_server`), if matched.
+ */
+product: string | null, 
+/**
+ * Matched edition group (`home`, `pro`, `enterprise`, `education`, `ltsc`, `iot_ltsc`, `server`), if matched.
+ */
+edition_group: string | null, 
+/**
+ * Matched Windows release version label (e.g. `22H2`, `2021`, `24H2`), if matched.
+ */
+version: string | null, 
+/**
+ * Reported OS build string, if available.
+ */
+build: string | null, 
+/**
+ * Inclusive last calendar day of standard Microsoft updates in Pacific Time (`YYYY-MM-DD`), if matched.
+ */
+servicing_end_date: string | null, 
+/**
+ * Exclusive Unix-ms timestamp when current coverage (standard or ESU) ends, if matched.
+ */
+coverage_ends_exclusive_ms: number | null, 
+/**
+ * Active commercial ESU year (`1..=3`) when `status == esu_covered`.
+ */
+esu_year: number | null, 
+/**
+ * Current commercial ESU program year (`1..=3`) when Win10 `22H2` is eligible and out of servicing.
+ */
+esu_current_program_year: number | null, 
+/**
+ * ESU licence status observed in `readiness.esu` (`IN-11`), if inventory exists.
+ */
+esu_observed_status: EsuStatus | null, 
+/**
+ * ESU licence year observed in `readiness.esu` (`IN-11`), if present.
+ */
+esu_observed_year: number | null, 
+/**
+ * `true` during the Win10 `22H2` ESU window (`2025-10-15`..=`2028-10-10` PT) when a Win10 `22H2` device
+ * is `out_of_servicing`: reminds operators that `IN-11` detects commercial ESU licences only (`WU-102`).
+ */
+consumer_esu_caveat: boolean, 
+/**
+ * Reason why servicing is unknown when `status == unknown_servicing`.
+ */
+unknown_reason: PatchUnknownServicingReason | null, };
+
+export type PatchComplianceDeviceRow = { 
+/**
+ * Owning tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Owning tenant display name.
+ */
+tenant_name: string, 
+/**
+ * Current site identifier.
+ */
+site_id: string, 
+/**
+ * Current site display name.
+ */
+site_name: string, 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Untrusted endpoint hostname, if known.
+ */
+hostname: string | null, 
+/**
+ * Effective update ring.
+ */
+ring: DeviceRing, 
+/**
+ * Whether the device channel is connected right now.
+ */
+connected: boolean, 
+/**
+ * Last seen timestamp in Unix ms.
+ */
+last_seen_ms: number | null, 
+/**
+ * Device enrollment timestamp in Unix ms.
+ */
+enrolled_ms: number, 
+/**
+ * Device revocation timestamp in Unix ms, if revoked.
+ */
+revoked_ms: number | null, 
+/**
+ * Confirmed agent removal timestamp in Unix ms, if removed.
+ */
+agent_removed_ms: number | null, 
+/**
+ * Exact single `WU-104` compliance state.
+ */
+state: PatchDeviceState, 
+/**
+ * Microsoft servicing and commercial ESU status (`WU-101`, `WU-102`).
+ */
+servicing: PatchServicingInfo, 
+/**
+ * `true` when the device's stored `device_patch_reports` row failed to parse (`MT-293` item 4).
+ */
+unreadable_report: boolean, 
+/**
+ * Observation timestamp of the last complete scan (`snapshot.last_complete`, `WU-22`, `WU-111`).
+ */
+last_complete_scan_observed_ms: number | null, 
+/**
+ * Clock source of `last_complete_scan_observed_ms`.
+ */
+last_complete_scan_time_source: InventoryTimeSource | null, 
+/**
+ * Server receipt time of the latest snapshot when it is complete (`snapshot.incomplete.is_empty()`).
+ */
+last_complete_scan_received_ms: number | null, 
+/**
+ * Observation time of the latest snapshot (complete or incomplete).
+ */
+last_snapshot_observed_ms: number | null, 
+/**
+ * First server receipt time of the latest snapshot (`WU-25`).
+ */
+last_snapshot_received_ms: number | null, 
+/**
+ * Whether the latest snapshot is current under `WU-25`.
+ */
+snapshot_current: boolean, 
+/**
+ * Reasons why the latest snapshot is incomplete (empty when complete).
+ */
+snapshot_incomplete: Array<IncompleteReason>, 
+/**
+ * Latest scan attempt and its outcome/error (`WU-21`).
+ */
+latest_attempt: DeviceScanAttempt | null, 
+/**
+ * Update scan source (`snapshot.source.kind`, or `report.source.kind` if no snapshot).
+ */
+source: SourceKind | null, 
+/**
+ * Update manager detected on the machine (`WU-14`).
+ */
+manager: UpdateManager | null, 
+/**
+ * Patch control state (`observe`, `enforce`, `held`).
+ */
+control: PatchControlState | null, 
+/**
+ * Why control is held when `control == held`.
+ */
+control_held_reason: HeldReason | null, 
+/**
+ * Effective restart policy from compiled `windows_update` policy, if compiled.
+ */
+restart_policy: PatchRestartPolicy | null, 
+/**
+ * Next eligible maintenance window (`WU-70`).
+ */
+next_window: DeviceUpdateWindow | null, 
+/**
+ * Latest missed maintenance window while an update was eligible (`WU-70`).
+ */
+missed_window: DeviceUpdateWindow | null, 
+/**
+ * Last restart initiated by OwnRMM (`WU-180`).
+ */
+last_restart: LastRestartInfo | null, 
+/**
+ * Count of distinct in-scope `UpdateID`s currently missing (`WU-112`).
+ */
+missing_count: number, 
+/**
+ * Count of missing in-scope `UpdateID`s with release evidence past their target (`WU-104` line 5).
+ */
+missing_past_target_count: number, 
+/**
+ * Whether the device has a pending reboot (by patch report, open `restart_pending` outcome, or heartbeat).
+ */
+restart_pending: boolean, 
+/**
+ * Latest `WU-75` restart state from `patch.report`.
+ */
+restart_state: RestartState | null, 
+/**
+ * Latest restart problem from `patch.report`, if any.
+ */
+restart_problem: RestartProblem | null, 
+/**
+ * Rolling 12-month patch latency summary for this device (`WU-106`, `WU-107`).
+ */
+latency: PatchLatencyCounts, };
+
+export type PatchComplianceDevicesResponse = { 
+/**
+ * Server evaluation timestamp in Unix ms.
+ */
+evaluated_at_ms: number, 
+/**
+ * Embedded Microsoft lifecycle table version (`WU-101`).
+ */
+lifecycle_table_version: string, 
+/**
+ * Exact total number of matching devices across all pages (before `after`/`limit` pagination).
+ */
+total_matching: number, 
+/**
+ * Matching devices on this page, ordered by `device_id ASC`.
+ */
+devices: Array<PatchComplianceDeviceRow>, 
+/**
+ * Keyset cursor (`device_id`) for the next page, or `null` on the final page.
+ */
+next_cursor: string | null, };
+
+export type PendingRebootDeviceRow = { 
+/**
+ * Owning tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Owning tenant display name.
+ */
+tenant_name: string, 
+/**
+ * Current site identifier.
+ */
+site_id: string, 
+/**
+ * Current site display name.
+ */
+site_name: string, 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Untrusted endpoint hostname, if known.
+ */
+hostname: string | null, 
+/**
+ * Effective update ring.
+ */
+ring: DeviceRing, 
+/**
+ * Whether the device channel is connected right now.
+ */
+connected: boolean, 
+/**
+ * Last seen timestamp in Unix ms.
+ */
+last_seen_ms: number | null, 
+/**
+ * Whether heartbeat (`AL-15` `pending_reboot` monitor) currently indicates a pending reboot.
+ */
+reported_by_heartbeat: boolean, 
+/**
+ * Whether the patch report or an open `restart_pending` outcome indicates a pending reboot.
+ */
+reported_by_patch_report: boolean, 
+/**
+ * Clock-normalized earliest timestamp since the reboot has been pending (Unix ms), if known.
+ */
+since_ms: number | null, 
+/**
+ * Whether OwnRMM, an operator request, or something else caused the pending reboot.
+ */
+cause: PendingRebootCause, 
+/**
+ * Sorted deduplicated pending-reboot reasons from OS inventory / monitor detail, when available.
+ */
+reasons: Array<PendingRebootReason>, 
+/**
+ * Effective restart policy from compiled `windows_update` policy, if compiled.
+ */
+restart_policy: PatchRestartPolicy | null, 
+/**
+ * `WU-75` restart state (`pending` when reported by heartbeat or outcome alone).
+ */
+wu75_state: RestartState, 
+/**
+ * Active restart problem (`restart_not_observed` sorts first per `WU-110` / `WU-157`).
+ */
+problem: RestartProblem | null, 
+/**
+ * Notice or snooze deadline in Unix ms, when `noticing` or `snoozed`.
+ */
+until_ms: number | null, 
+/**
+ * Number of snoozes used against the current restart need (`WU-80`).
+ */
+snoozes_used: number, 
+/**
+ * Signed-in session count when reported (`PR-303`).
+ */
+signed_in: number | null, 
+/**
+ * Locked/disconnected session count when reported (`PR-303`).
+ */
+away: number | null, };
+
+export type PendingRebootsResponse = { 
+/**
+ * Server evaluation timestamp in Unix ms.
+ */
+evaluated_at_ms: number, 
+/**
+ * Exact total number of matching pending-reboot devices before `after`/`limit` pagination.
+ */
+total_matching: number, 
+/**
+ * Exact count of matching devices with `problem == restart_not_observed` (`WU-157`).
+ */
+restart_not_observed_count: number, 
+/**
+ * Matching devices on this page, ordered `restart_not_observed` first, other problems next, oldest `since_ms` first.
+ */
+devices: Array<PendingRebootDeviceRow>, 
+/**
+ * Composite keyset cursor (`<priority>.<since_ms_or_none>.<device_id>`) for the next page, or `null`.
+ */
+next_cursor: string | null, };
+
+export type PatchExceptionRef = { 
+/**
+ * Identifier of the exception or decision row.
+ */
+id: string, 
+/**
+ * Whether this came from `update_exceptions`, a `hold`, or a `decline`.
+ */
+source: PatchExceptionSource, 
+/**
+ * Canonical `kb:<number>` or `update:<UpdateID>` key.
+ */
+key: string, 
+/**
+ * Cascade level (`global`, `tenant`, `site`, `ring`, `tag`, `device`).
+ */
+level: PolicyLevel, 
+/**
+ * Target identifier or ring name (`null` for `global` or `tenant`).
+ */
+target_id: string | null, 
+/**
+ * Operator's recorded reason.
+ */
+reason: string, 
+/**
+ * Actor operator identifier.
+ */
+actor_id: string, 
+/**
+ * Actor display name (never email or status, `MT-87`), if available.
+ */
+actor_display_name: string | null, 
+/**
+ * Timestamp when the exception or decision was recorded (Unix ms).
+ */
+recorded_ms: number, 
+/**
+ * `true` for explicit exceptions and active decisions; `false` for withdrawn/replaced historical holds/declines.
+ */
+active: boolean, 
+/**
+ * When a historical hold/decline ended (Unix ms), or `null`.
+ */
+ended_ms: number | null, 
+/**
+ * `true` when this exception closed no-longer-offered missing update rows (`WU-112` item 3).
+ */
+closes_missing: boolean, };
+
+export type PatchEvidenceRevisionInfo = { 
+/**
+ * WUA revision number (`>= 0`).
+ */
+revision: number, 
+/**
+ * Lifecycle state of this revision.
+ */
+state: PatchEvidenceLifecycleState, 
+/**
+ * Whether this revision is offered in the latest snapshot.
+ */
+currently_offered: boolean, 
+/**
+ * Best release evidence kind stored on this revision.
+ */
+release_evidence_kind: PatchStoredEvidenceKind | null, 
+/**
+ * Best release evidence timestamp stored on this revision (Unix ms).
+ */
+release_evidence_ms: number | null, 
+/**
+ * First server receipt time when this revision was offered.
+ */
+first_offered_at_ms: number | null, 
+/**
+ * Latest server receipt time when this revision was offered.
+ */
+last_offered_at_ms: number | null, 
+/**
+ * Observation time of the scan that verified this revision (or its superseding successor).
+ */
+verified_at_ms: number | null, 
+/**
+ * Clock source of `verified_at_ms`.
+ */
+verified_time_source: InventoryTimeSource | null, 
+/**
+ * Server receipt time of the verifying report.
+ */
+verified_received_at_ms: number | null, 
+/**
+ * Operation that verified it (`install` or `observed`).
+ */
+verified_by_operation: OutcomeOperation | null, 
+/**
+ * Policy SHA-256 that authorized an `install` verification (`PR-213`).
+ */
+verified_policy_sha256: string | null, 
+/**
+ * Server timestamp when this revision closed.
+ */
+closed_at_ms: number | null, 
+/**
+ * Superseding update ID when closed via `WU-112` item 1.
+ */
+closed_by_update_id: string | null, 
+/**
+ * Superseding update revision when closed via `WU-112` item 1.
+ */
+closed_by_revision: number | null, 
+/**
+ * Closing exception ID when closed via `WU-112` item 3.
+ */
+closed_exception_id: string | null, 
+/**
+ * Last server timestamp when a previously closed revision reopened.
+ */
+reopened_at_ms: number | null, };
+
+export type DevicePatchHistoryEntry = { 
+/**
+ * Update identifier (`UpdateID`).
+ */
+update_id: string, 
+/**
+ * All stored revisions of this `UpdateID` on this device, ordered `revision ASC`.
+ */
+revisions: Array<PatchEvidenceRevisionInfo>, 
+/**
+ * Sorted deduplicated KB numbers across all revisions.
+ */
+kb_numbers: Array<number>, 
+/**
+ * Whether any revision had truncated KB numbers (`> 16`).
+ */
+kb_truncated: boolean, 
+/**
+ * Untrusted endpoint update title (plain text only).
+ */
+title: string, 
+/**
+ * Update classification (`WU-8`).
+ */
+classification: Classification, 
+/**
+ * Optional MSRC severity rating (unrated security/critical updates stay `null` here per `WU-9` / `Q-125`).
+ */
+severity: PatchSeverity | null, 
+/**
+ * Whether optional.
+ */
+optional: boolean, 
+/**
+ * Whether beta.
+ */
+beta: boolean, 
+/**
+ * Whether in scope for compliance (`WU-103`).
+ */
+in_scope: boolean, 
+/**
+ * Effective collapsed lifecycle state (`WU-112`, `MT-293` item 5).
+ */
+state: PatchEvidenceLifecycleState, 
+/**
+ * Whether any revision is currently offered in the latest snapshot.
+ */
+currently_offered: boolean, 
+/**
+ * Best release evidence kind across all revisions (`WU-105`).
+ */
+release_evidence_kind: PatchStoredEvidenceKind | null, 
+/**
+ * Best release evidence timestamp across all revisions (Unix ms).
+ */
+release_evidence_ms: number | null, 
+/**
+ * Earliest server receipt time offered across revisions.
+ */
+first_offered_at_ms: number | null, 
+/**
+ * Latest server receipt time offered across revisions.
+ */
+last_offered_at_ms: number | null, 
+/**
+ * Effective verified timestamp used for latency (`verified_at`, or `verified_received_at` if `device_wall_clock`).
+ */
+verified_at_ms: number | null, 
+/**
+ * Clock source of the underlying verification timestamp.
+ */
+verified_time_source: InventoryTimeSource | null, 
+/**
+ * Server receipt time of the verifying report.
+ */
+verified_received_at_ms: number | null, 
+/**
+ * Operation that verified it (`install` or `observed`).
+ */
+verified_by_operation: OutcomeOperation | null, 
+/**
+ * Policy SHA-256 that authorized an `install` verification (`PR-213`).
+ */
+verified_policy_sha256: string | null, 
+/**
+ * Server timestamp when this update closed.
+ */
+closed_at_ms: number | null, 
+/**
+ * Superseding update ID when closed via `WU-112` item 1.
+ */
+closed_by_update_id: string | null, 
+/**
+ * Superseding update revision when closed via `WU-112` item 1.
+ */
+closed_by_revision: number | null, 
+/**
+ * Closing exception ID when closed via `WU-112` item 3.
+ */
+closed_exception_id: string | null, 
+/**
+ * Rolling 12-month latency classification (`WU-105`, `WU-106`).
+ */
+latency_bucket: PatchLatencyBucket, 
+/**
+ * Why `latency_bucket == outside`, if applicable.
+ */
+outside_reason: PatchLatencyOutsideReason | null, 
+/**
+ * Effective tenant target in days for this update (`Q-125`), if configured.
+ */
+target_days: number | null, 
+/**
+ * Target deadline in Unix ms (`release_ms + target_days * 86_400_000`), if applicable.
+ */
+due_ms: number | null, 
+/**
+ * Elapsed days from release to verified install rounded up (`WU-105`), when verified.
+ */
+latency_days: number | null, 
+/**
+ * Latest agent decision reported for this update (`WU-63`).
+ */
+last_decision: PatchDecision | null, 
+/**
+ * Policy/decision provenance (`WU-64`, populated for `currently_offered` updates when compiled policy matches).
+ */
+decision_cause: UpdateCause | null, 
+/**
+ * Optional attention reason (`WU-42`).
+ */
+attention: AttentionReason | null, 
+/**
+ * All matching exceptions and active/historical holds/declines (`WU-107`).
+ */
+exceptions: Array<PatchExceptionRef>, };
+
+export type DevicePatchOutcomeInfo = { 
+/**
+ * Outcome identifier.
+ */
+outcome_id: string, 
+/**
+ * Operation (`download`, `install`, or `observed`).
+ */
+operation: OutcomeOperation, 
+/**
+ * Update identifier.
+ */
+update_id: string, 
+/**
+ * Revision number.
+ */
+revision: number, 
+/**
+ * Outcome state.
+ */
+state: OutcomeState, 
+/**
+ * When the operation started (endpoint moment).
+ */
+started_ms: number, 
+/**
+ * Clock source of `started_ms`.
+ */
+started_time_source: InventoryTimeSource, 
+/**
+ * When the outcome last changed (endpoint moment).
+ */
+changed_ms: number, 
+/**
+ * Clock source of `changed_ms`.
+ */
+changed_time_source: InventoryTimeSource, 
+/**
+ * Whether licence terms were accepted.
+ */
+licence_accepted: boolean, 
+/**
+ * Windows HRESULT error code, if any.
+ */
+hresult: number | null, 
+/**
+ * Policy SHA-256 that authorized this outcome (`PR-213`), if any.
+ */
+policy_sha256: string | null, 
+/**
+ * First time the server received this outcome.
+ */
+first_received_at_ms: number, 
+/**
+ * Last time the server received this outcome.
+ */
+last_received_at_ms: number, };
+
+export type DevicePatchHistoryResponse = { 
+/**
+ * Server evaluation timestamp in Unix ms.
+ */
+evaluated_at_ms: number, 
+/**
+ * Embedded Microsoft lifecycle table version (`WU-101`).
+ */
+lifecycle_table_version: string, 
+/**
+ * Tenant's `policy_revision` on the evaluated snapshot (`WU-109`).
+ */
+policy_revision: number, 
+/**
+ * Platform global policy version on the evaluated snapshot (`WU-109`).
+ */
+global_policy_version: number, 
+/**
+ * Full `WU-111` device compliance/servicing/ESU summary (reconciling identically with `/devices`).
+ */
+device: PatchComplianceDeviceRow, 
+/**
+ * Tenant latency targets in force (`WU-106`, `Q-125`).
+ */
+targets: PatchLatencyTargetsResponse, 
+/**
+ * Rolling 12-month latency summary by severity for this device.
+ */
+latency_by_severity: PatchLatencyBySeverity, 
+/**
+ * All stored rolling-year grouped `UpdateID` entries (missing first, then newest descending).
+ */
+updates: Array<DevicePatchHistoryEntry>, 
+/**
+ * All applicable tenant/site/device exceptions and active/relevant historical holds/declines for this device.
+ */
+exceptions: Array<PatchExceptionRef>, 
+/**
+ * Most recent patch outcomes (`<= 200`, newest `first_received_at` first).
+ */
+recent_outcomes: Array<DevicePatchOutcomeInfo>, 
+/**
+ * Total stored outcome count for this device.
+ */
+outcomes_total: number, 
+/**
+ * `true` when `outcomes_total > recent_outcomes.len()`.
+ */
+outcomes_truncated: boolean, };

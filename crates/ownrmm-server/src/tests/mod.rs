@@ -40,6 +40,7 @@ mod operators;
 mod outbound_delivery;
 mod output_stream;
 mod passkeys;
+mod patch_compliance;
 mod patch_maintenance_silence;
 mod patch_reports;
 mod pending_reboot_alerts;

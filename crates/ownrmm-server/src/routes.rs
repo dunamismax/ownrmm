@@ -20,9 +20,9 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    installs, inventory, jobs, library, operators, policy_api, protection, releases, remote_access, restarts, rollouts,
-    rules, setup, signature_withdrawals, signed_mode, signin, signing, signing_rules, sites, stream, tenants,
-    terminal_policy, terminal_route, trust_changes, update_decisions, update_views,
+    installs, inventory, jobs, library, operators, patch_compliance, policy_api, protection, releases, remote_access,
+    restarts, rollouts, rules, setup, signature_withdrawals, signed_mode, signin, signing, signing_rules, sites,
+    stream, tenants, terminal_policy, terminal_route, trust_changes, update_decisions, update_views,
 };
 
 /// The methods a route may take.
@@ -802,6 +802,34 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::SeeDevices),
             compliance::device_defender,
         ),
+        // Patch compliance rollups, device drilldown, pending reboots, and per-device history (MT-293 to MT-297).
+        route(Verb::Get, "/api/v1/patch-compliance/summary", Session, patch_compliance::fleet_summary),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/patch-compliance/summary",
+            action(Action::SeeDevices),
+            patch_compliance::tenant_summary,
+        ),
+        route(Verb::Get, "/api/v1/patch-compliance/devices", Session, patch_compliance::fleet_devices),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/patch-compliance/devices",
+            action(Action::SeeDevices),
+            patch_compliance::tenant_devices,
+        ),
+        route(Verb::Get, "/api/v1/patch-compliance/pending-reboots", Session, patch_compliance::fleet_pending_reboots),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/patch-compliance/pending-reboots",
+            action(Action::SeeDevices),
+            patch_compliance::tenant_pending_reboots,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/patch-history",
+            action(Action::SeeDevices),
+            patch_compliance::device_history,
+        ),
         // Incident tracking & operator alert routes (AL-9, AL-19, AL-20, MT-131, MT-133, MT-134).
         route(Verb::Get, "/api/v1/fleet/alerts", Session, alerts::fleet_list),
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/alerts", action(Action::SeeDevices), alerts::tenant_list),
@@ -973,6 +1001,13 @@ mod tests {
                         || route.path == "/api/v1/fleet/devices"
                         || (route.verb == Verb::Get && route.path == "/api/v1/fleet/compliance/defender")
                         || (route.verb == Verb::Get && route.path == "/api/v1/fleet/alerts")
+                        || (route.verb == Verb::Get
+                            && matches!(
+                                route.path,
+                                "/api/v1/patch-compliance/summary"
+                                    | "/api/v1/patch-compliance/devices"
+                                    | "/api/v1/patch-compliance/pending-reboots"
+                            ))
                         || (route.verb == Verb::Get
                             && (route.path == "/api/v1/scripts" || route.path.starts_with("/api/v1/scripts/"))),
                     "{route:?}"

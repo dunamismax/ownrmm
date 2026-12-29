@@ -1,0 +1,109 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT o.device_id, o.update_id, o.revision, o.operation, o.state,\n                      round(extract(epoch FROM o.changed_at) * 1000)::bigint AS \"changed_ms!\",\n                      o.changed_source,\n                      round(extract(epoch FROM o.first_received_at) * 1000)::bigint AS \"first_received_ms!\",\n                      round(extract(epoch FROM o.last_received_at) * 1000)::bigint AS \"last_received_ms!\"\n               FROM app.device_patch_outcomes AS o\n               LEFT JOIN app.device_patch_evidence AS e\n                 ON e.tenant_id = o.tenant_id\n                AND e.device_id = o.device_id\n                AND e.update_id = o.update_id\n                AND e.revision = o.revision\n               WHERE o.tenant_id = $1\n                 AND o.state = 'restart_pending'\n                 AND (\n                     e.id IS NULL\n                     OR (\n                         e.in_scope\n                         AND NOT (\n                             e.state IN ('verified', 'superseded', 'no_longer_offered', 'closed_by_operator')\n                             AND coalesce(e.verified_received_at, e.closed_at) >= o.last_received_at\n                         )\n                     )\n                 )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "update_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "update_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "revision",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "operation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "operation"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "changed_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "changed_source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "changed_source"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "first_received_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "last_received_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "4d51659ea2f282f3569e7175264984157f060741a5deddfdd07b488c65ee21e6"
+}

@@ -162,6 +162,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_purge_expired_patch_evidence",
     "x_roll_partitions",
     "x_rollup_metrics",
+    "x_sa_active_tenant_scope",
     "x_sa_agent_rollout_connection_stop",
     "x_sa_agent_rollout_tally",
     "x_sa_agent_rollout_targets",

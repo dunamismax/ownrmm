@@ -75,6 +75,7 @@ pub mod ntfy;
 pub mod operators;
 pub mod outbound;
 pub mod password;
+pub mod patch_compliance;
 pub mod patch_silence;
 pub mod policy;
 pub mod policy_api;

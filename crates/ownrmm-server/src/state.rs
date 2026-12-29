@@ -12,10 +12,11 @@ use ownrmm_db::{
     ALERT_DELIVERIES_PAGE, ALERT_DELIVERIES_PAGE_MAX, ALERT_ROUTES_PAGE, ALERT_ROUTES_PER_TENANT, ALERTS_PAGE_MAX,
     COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE, DEVICES_PER_TENANT, Db,
     ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE, INVENTORY_HISTORY_PER_SECTION,
-    JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, RULE_RUNS_PAGE,
-    RULE_RUNS_PAGE_MAX, RULES_PAGE, RolloutTimes, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX,
-    SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE, TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE,
-    UNINSTALL_HISTORY_PAGE_MAX,
+    JOB_OUTPUT_PAGE, JOBS_PAGE, PATCH_COMPLIANCE_MAX_TENANTS, PATCH_COMPLIANCE_PAGE, PATCH_COMPLIANCE_PAGE_MAX,
+    PATCH_COMPLIANCE_SUMMARY_SITES_MAX, PATCH_HISTORY_OUTCOMES_MAX, POLICIES_PAGE, POLICIES_PER_TENANT,
+    POLICY_ASSIGNMENTS_PAGE, RULE_RUNS_PAGE, RULE_RUNS_PAGE_MAX, RULES_PAGE, RolloutTimes, SCRIPT_VERSIONS_PAGE,
+    SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE,
+    TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE, UNINSTALL_HISTORY_PAGE_MAX,
 };
 use ownrmm_policy::DefenderBuiltins;
 use ownrmm_proto::api::{
@@ -527,6 +528,16 @@ pub struct Bounds {
     pub compliance_page_max: u32,
     /// Maximum site rollup rows returned in one Defender compliance matrix response (`MT-128`: 2,000).
     pub compliance_summary_sites_max: usize,
+    /// Default patch compliance device / pending-reboot page size (`MT-294`, `MT-295`, `MT-297`: 100).
+    pub patch_compliance_page: u32,
+    /// Maximum patch compliance device / pending-reboot page size (`MT-297`: 200).
+    pub patch_compliance_page_max: u32,
+    /// Maximum site rollup rows returned in one patch compliance summary (`MT-294`, `MT-297`: 2,000).
+    pub patch_compliance_summary_sites_max: usize,
+    /// Maximum active tenants evaluated by an unscoped `super_admin` fleet patch-compliance query (`MT-294`, `MT-297`: 500).
+    pub patch_compliance_max_tenants: usize,
+    /// Maximum recent outcomes returned by `GET .../devices/{device_id}/patch-history` (`MT-296`, `MT-297`: 200).
+    pub patch_history_outcomes_max: u32,
     /// Default alert listing page size (`AL-20`, `MT-134`: 100).
     pub alerts_page: u32,
     /// Maximum alert listing page size (`AL-20`, `MT-134`: 200).
@@ -850,6 +861,11 @@ impl Default for Bounds {
             compliance_page: COMPLIANCE_PAGE,
             compliance_page_max: COMPLIANCE_PAGE_MAX,
             compliance_summary_sites_max: COMPLIANCE_SUMMARY_SITES_MAX,
+            patch_compliance_page: PATCH_COMPLIANCE_PAGE,
+            patch_compliance_page_max: PATCH_COMPLIANCE_PAGE_MAX,
+            patch_compliance_summary_sites_max: PATCH_COMPLIANCE_SUMMARY_SITES_MAX,
+            patch_compliance_max_tenants: PATCH_COMPLIANCE_MAX_TENANTS,
+            patch_history_outcomes_max: PATCH_HISTORY_OUTCOMES_MAX,
             alerts_page: ALERTS_PAGE_DEFAULT,
             alerts_page_max: ALERTS_PAGE_MAX,
             site_offline_members_page_max: SITE_OFFLINE_MEMBERS_PAGE_MAX,
@@ -1639,6 +1655,17 @@ mod tests {
         assert_eq!(
             (bounds.compliance_page, bounds.compliance_page_max, bounds.compliance_summary_sites_max),
             (100, 200, 2_000)
+        );
+        // `docs/spec/multi-tenancy.md`, MT-297; `docs/security.md`, section 6.
+        assert_eq!(
+            (
+                bounds.patch_compliance_page,
+                bounds.patch_compliance_page_max,
+                bounds.patch_compliance_summary_sites_max,
+                bounds.patch_compliance_max_tenants,
+                bounds.patch_history_outcomes_max,
+            ),
+            (100, 200, 2_000, 500, 200)
         );
         assert_eq!((bounds.alerts_page, bounds.alerts_page_max, bounds.site_offline_members_page_max), (100, 200, 200));
         assert_eq!(
