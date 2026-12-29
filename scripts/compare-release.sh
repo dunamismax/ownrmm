@@ -28,7 +28,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 REPO="${OWNRMM_RELEASE_REPO:-dunamismax/ownrmm}"
-FILES=(ownrmm-agent.exe ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1 make-transform.ps1 Msi.cs ownrmm-cli.exe)
+FILES=(ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1 make-transform.ps1 Msi.cs ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt)
 
 fail() {
   echo "ERROR: $*" >&2

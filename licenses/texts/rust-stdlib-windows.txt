@@ -1,0 +1,28 @@
+The Rust Standard Library (rustc 1.99.1, Windows MSVC targets)
+License: (Apache-2.0 OR MIT) AND Unicode-3.0
+
+This executable links The Rust Standard Library (core, alloc, std, panic_unwind,
+panic_abort, std_detect, unwind, compiler_builtins, windows_link) from the Rust
+1.99.1 toolchain.
+
+Copyrights in the Rust Standard Library are retained by their contributors
+(https://thanks.rust-lang.org). Except as otherwise noted below, the Rust
+Standard Library is dual-licensed under the Apache License, Version 2.0 or the
+MIT License, at your option; OwnRMM takes the MIT License (reproduced below).
+
+In-tree attributions (from share/doc/rust/COPYRIGHT-library.html in Rust 1.99.1):
+- The Rust Project Developers (Apache-2.0 OR MIT)
+- library/core/src/unicode: Copyright 1991-2024 Unicode, Inc. (Unicode-3.0,
+  reproduced below)
+- library/backtrace: Copyright 2014 Alex Crichton; The Rust Project Developers
+  (Apache-2.0 OR MIT)
+- library/std/src/sync/mpmc: Copyright 2019 The Crossbeam Project Developers;
+  The Rust Project Developers (Apache-2.0 OR MIT)
+
+Out-of-tree crates linked into std for Windows MSVC targets (verified from
+lib/rustlib/x86_64-pc-windows-msvc/lib/*.rlib and library/std/Cargo.toml in
+Rust 1.99.1):
+- cfg-if 1.0.4 (MIT OR Apache-2.0) — Alex Crichton
+- hashbrown 0.17.1 (MIT OR Apache-2.0) — Amanieu d'Antras and contributors
+- rustc-demangle 0.1.28 (MIT/Apache-2.0) — Alex Crichton
+- rustc-literal-escaper 0.0.8 (Apache-2.0 OR MIT) — The Rust Project Developers

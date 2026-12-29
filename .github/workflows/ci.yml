@@ -302,6 +302,9 @@ jobs:
       - name: Prove that check fails when it should
         run: ./scripts/test-check-workspace.sh
 
+      - name: Test third-party license notices collector and workspace ledger
+        run: ./scripts/test-third-party-notices.sh
+
   rust-desktop:
     name: Rust gate (Windows)
     needs: filter
@@ -369,7 +372,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ownrmm-cli-x86_64-pc-windows-msvc
-          path: target/x86_64-pc-windows-msvc/release/ownrmm-cli.exe
+          path: |
+            target/x86_64-pc-windows-msvc/release/ownrmm-cli.exe
+            target/x86_64-pc-windows-msvc/release/ownrmm-cli.THIRD-PARTY-NOTICES.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -430,7 +435,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ownrmm-agent-${{ matrix.target }}-${{ matrix.os }}
-          path: target/${{ matrix.target }}/release/ownrmm-agent.exe
+          path: |
+            target/${{ matrix.target }}/release/ownrmm-agent.exe
+            target/${{ matrix.target }}/release/ownrmm-agent.THIRD-PARTY-NOTICES.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -455,13 +462,14 @@ jobs:
         shell: powershell
         run: |
           $exe = "target\$env:TARGET\release\ownrmm-agent.exe"
+          $notices = "target\$env:TARGET\release\ownrmm-agent.THIRD-PARTY-NOTICES.txt"
           $version = [regex]::Match((& $exe --help)[0], '\d+\.\d+\.\d+').Value
           New-Item -ItemType Directory -Path packages, packages\again | Out-Null
           foreach ($to in 'packages', 'packages\again') {
-            .\installer\windows\msi\build.ps1 -Exe $exe -Architecture $env:PACKAGE -Version $version -Out "$to\ownrmm-agent-$env:PACKAGE.msi"
+            .\installer\windows\msi\build.ps1 -Exe $exe -Notices $notices -Architecture $env:PACKAGE -Version $version -Out "$to\ownrmm-agent-$env:PACKAGE.msi"
           }
           if ((Get-FileHash "packages\ownrmm-agent-$env:PACKAGE.msi").Hash -ne (Get-FileHash "packages\again\ownrmm-agent-$env:PACKAGE.msi").Hash) { throw 'Two builds of the package differ.' }
-          .\installer\windows\msi\check.ps1 -Package "packages\ownrmm-agent-$env:PACKAGE.msi" -Exe $exe -Architecture $env:PACKAGE -Version $version -SelfTest -Microsoft:($env:PACKAGE -eq 'x64')
+          .\installer\windows\msi\check.ps1 -Package "packages\ownrmm-agent-$env:PACKAGE.msi" -Exe $exe -Notices $notices -Architecture $env:PACKAGE -Version $version -SelfTest -Microsoft:($env:PACKAGE -eq 'x64')
           if ($LASTEXITCODE) { exit 1 }
           # What an administrator needs beside it (docs/deploying.md). The sums are printed here because a list beside the
           # files proves nothing about them.
@@ -493,7 +501,8 @@ jobs:
           [System.IO.File]::WriteAllText("$PWD\$main", $newer)
           .\scripts\agent-build.ps1 -Target $env:TARGET
           Copy-Item "target\$env:TARGET\release\ownrmm-agent.exe" packages\newer.exe
-          .\installer\windows\msi\build.ps1 -Exe packages\newer.exe -Architecture $env:PACKAGE -Version 200.0.0 -Out packages\again\newer.msi
+          Copy-Item "target\$env:TARGET\release\ownrmm-agent.THIRD-PARTY-NOTICES.txt" packages\newer.THIRD-PARTY-NOTICES.txt
+          .\installer\windows\msi\build.ps1 -Exe packages\newer.exe -Notices packages\newer.THIRD-PARTY-NOTICES.txt -Architecture $env:PACKAGE -Version 200.0.0 -Out packages\again\newer.msi
 
       - name: Install, repair, upgrade, interrupt and remove the package on this runner
         if: env.PACKAGE != ''

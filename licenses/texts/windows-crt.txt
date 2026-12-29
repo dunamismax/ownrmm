@@ -1,0 +1,28 @@
+Microsoft Windows C Runtime (MSVC CRT and Universal CRT, statically linked)
+License: Microsoft Software License Terms (proprietary Distributable Code; NOT MIT)
+
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+This Windows executable is built with Rust's `+crt-static` target feature and
+statically links Release object code from:
+- Microsoft Visual C++ Runtime (`libcmt.lib`, `libvcruntime.lib`), Visual Studio
+  2022 MSVC toolset 14.44.35207; and
+- Microsoft Universal C Runtime (`libucrt.lib`) and Windows import/static
+  libraries (`um\`), Windows SDK 10.0.26100.0.
+
+These Microsoft runtime portions are Microsoft Distributable Code and are NOT
+covered by OwnRMM's MIT License. They remain licensed under the Microsoft
+Software License Terms for Visual Studio 2022 / Build Tools for Visual Studio
+2022 (https://visualstudio.microsoft.com/license-terms/ and
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution)
+and the Microsoft Windows Software Development Kit (SDK) for Windows
+(EULAID:WIN10SDK.RTM.AUG_2018_en-US, Section 2(a) Distributable Code, and
+https://learn.microsoft.com/en-us/legal/windows-sdk/redist):
+- The Microsoft runtime code is distributed solely in linked executable form as
+  part of this Windows program, for use on Microsoft Windows operating systems
+  only.
+- You may not alter any Microsoft copyright, trademark, or patent notices in
+  the Distributable Code, use Microsoft trademarks to imply endorsement, or
+  redistribute the Microsoft Distributable Code under terms less protective of
+  Microsoft's rights or under an Excluded (copyleft) license.
+- Microsoft provides the Distributable Code "as-is" without warranty.

@@ -20,18 +20,25 @@ param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [Parameter(Mandatory = $true)][ValidateSet('x64', 'arm64')][string]$Architecture,
     [Parameter(Mandatory = $true)][ValidatePattern('^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,4})$')][string]$Version,
-    [Parameter(Mandatory = $true)][string]$Out
+    [Parameter(Mandatory = $true)][string]$Out,
+    [string]$Notices = ''
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $number = [version]$Version
 if ($number.Major -gt 255 -or $number.Minor -gt 255 -or $number.Build -gt 65535) { throw 'Windows Installer compares versions up to 255.255.65535.' }
 $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
+if ([string]::IsNullOrWhiteSpace($Notices)) {
+    $Notices = Join-Path (Split-Path $Exe) 'ownrmm-agent.THIRD-PARTY-NOTICES.txt'
+}
+$Notices = (Resolve-Path -LiteralPath $Notices).ProviderPath
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 if (Test-Path -LiteralPath $Out) { throw "$Out is there already." }
 
 # The processor the program is built for, from its own header.
 $bytes = [System.IO.File]::ReadAllBytes($Exe)
+$noticesBytes = [System.IO.File]::ReadAllBytes($Notices)
+if ($noticesBytes.Length -eq 0) { throw "The notices file $Notices is empty." }
 $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
 if ($machine -ne @{ x64 = 0x8664; arm64 = 0xAA64 }[$Architecture]) { throw "$Exe is not built for $Architecture." }
 if (-not ('OwnRMMSetup.Database' -as [type])) { Add-Type -Path "$PSScriptRoot\Msi.cs" }
@@ -73,6 +80,7 @@ $rows = New-Object System.Collections.Generic.List[object]
 function Add([string]$Table, [object[]]$Values) { $rows.Add([PSCustomObject]@{ Table = $Table; Values = $Values }) }
 
 $image = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash.ToLowerInvariant()
+$noticesHash = (Get-FileHash -LiteralPath $Notices -Algorithm SHA256).Hash.ToLowerInvariant()
 # 870CF0AA-... never changes: it is how one version finds another. Both architectures share it, so that either replaces
 # the other. The agent's own removal (crates/ownrmm-agent/src/os/uninstall_actor.rs) looks for it too.
 $upgrade = '{870CF0AA-9599-4626-90F3-B62EA66927A6}'
@@ -99,11 +107,15 @@ Add Directory @('TARGETDIR', $null, 'SourceDir')
 Add Directory @('ProgramFiles64Folder', 'TARGETDIR', '.')
 Add Directory @('InstallDir', 'ProgramFiles64Folder', 'OwnRMM')
 Add Component @('Agent', '{EA3A3C9F-0BA6-48A6-9326-3D8DB3FD7DD5}', 'InstallDir', 256, $null, 'agent')
+Add Component @('Notices', '{4E9B6C1D-7F2A-4D83-A1C5-8B2E94F0D3A7}', 'InstallDir', 256, $null, 'notices')
 Add Feature @('Agent', $null, 'OwnRMM Agent', 'The agent and its service', 1, 1, $null, 8)
 Add FeatureComponents @('Agent', 'Agent')
+Add FeatureComponents @('Agent', 'Notices')
 Add File @('agent', 'Agent', 'OWNRMM~1.EXE|ownrmm-agent.exe', $bytes.Length, $null, $null, 512, 1)
+Add File @('notices', 'Notices', 'THIRD-~1.TXT|THIRD-PARTY-NOTICES.txt', $noticesBytes.Length, $null, $null, 512, 2)
 Add MsiFileHash (@('agent', 0) + [OwnRMMSetup.Database]::HashOf($Exe))
-Add Media @(1, 1, $null, '#agent.cab', $null, $null)
+Add MsiFileHash (@('notices', 0) + [OwnRMMSetup.Database]::HashOf($Notices))
+Add Media @(1, 2, $null, '#agent.cab', $null, $null)
 
 # Stopped for an installation and a removal, and deleted by a removal (162). The action Start starts it. An upgrade does
 # not run DeleteServices, so the service stays registered throughout (PK-17). ErrorControl: a failure to register the
@@ -225,7 +237,7 @@ function Get-Code([string]$Purpose, [string]$Text) {
     return (New-Object Guid (, [byte[]]$hash[0..15])).ToString('B').ToUpperInvariant()
 }
 $contents = ($rows | ForEach-Object { "$($_.Table)`t$($_.Values -join "`t")" }) -join "`n"
-$contents = "$Architecture`n$image`n$contents"
+$contents = "$Architecture`n$image`n$noticesHash`n$contents"
 Add Property @('ProductCode', (Get-Code 'product' $contents))
 
 # ---- Writing ----
@@ -233,12 +245,34 @@ Add Property @('ProductCode', (Get-Code 'product' $contents))
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $work
 try {
-    # A cabinet names its file by the File table's key, and keeps its date.
+    # A cabinet names each file by its File table key, and keeps its date. Use relative names inside $work so no
+    # temporary folder path enters the cabinet (UP-43).
     Copy-Item -LiteralPath $Exe -Destination "$work\agent"
-    Set-ItemProperty -LiteralPath "$work\agent" -Name IsReadOnly -Value $false
-    [System.IO.File]::SetLastWriteTime("$work\agent", [DateTime]'2026-01-01T00:00:00')
-    & "$env:SystemRoot\System32\makecab.exe" /V1 /D CompressionType=LZX /D CompressionMemory=21 "$work\agent" "$work\agent.cab" | Out-Null
-    if ($LASTEXITCODE) { throw 'makecab failed.' }
+    Copy-Item -LiteralPath $Notices -Destination "$work\notices"
+    foreach ($staged in "$work\agent", "$work\notices") {
+        Set-ItemProperty -LiteralPath $staged -Name IsReadOnly -Value $false
+        [System.IO.File]::SetLastWriteTime($staged, [DateTime]'2026-01-01T00:00:00')
+    }
+    $ddf = @(
+        '.OPTION EXPLICIT'
+        '.Set CabinetNameTemplate=agent.cab'
+        '.Set DiskDirectoryTemplate=.'
+        '.Set Cabinet=on'
+        '.Set Compress=on'
+        '.Set CompressionType=LZX'
+        '.Set CompressionMemory=21'
+        '.Set MaxDiskSize=0'
+        '.Set InfFileName=NUL'
+        '.Set RptFileName=NUL'
+        '"agent"'
+        '"notices"'
+    ) -join "`r`n"
+    [System.IO.File]::WriteAllText("$work\agent.ddf", "$ddf`r`n", [System.Text.Encoding]::ASCII)
+    Push-Location -LiteralPath $work
+    try {
+        & "$env:SystemRoot\System32\makecab.exe" /V1 /F 'agent.ddf' | Out-Null
+        if ($LASTEXITCODE) { throw 'makecab failed.' }
+    } finally { Pop-Location }
 
     $db = New-Object OwnRMMSetup.Database "$work\package.msi", ([OwnRMMSetup.Database]::Create)
     try {

@@ -32,8 +32,8 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 [[ "$name" == *-msi-* ]] && files=(ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1 make-transform.ps1 Msi.cs)
-[[ "$name" == ownrmm-agent-x86_64-pc-windows-msvc-windows-latest ]] && files=(ownrmm-agent.exe)
-[[ "$name" == ownrmm-cli-* ]] && files=(ownrmm-cli.exe)
+[[ "$name" == ownrmm-agent-x86_64-pc-windows-msvc-windows-latest ]] && files=(ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt)
+[[ "$name" == ownrmm-cli-* ]] && files=(ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt)
 for file in "${files[@]}"; do cp "$WORLD/ci/$file" "$dir/$file"; done
 STUB
 cat > "$tmp/bin/ssh" << 'STUB'
@@ -70,7 +70,7 @@ commit="$(g rev-parse HEAD)"
 fresh() {
   rm -rf "$tmp/repo/artifacts" "$WORLD"
   mkdir -p "$WORLD/ci" "$WORLD/pc"
-  for file in ownrmm-agent.exe ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1 make-transform.ps1 Msi.cs ownrmm-cli.exe; do
+  for file in ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1 make-transform.ps1 Msi.cs ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt; do
     echo "what the source gives for $file" | tee "$WORLD/ci/$file" > "$WORLD/pc/$file"
   done
   printf '41\n42\n' > "$WORLD/run"
@@ -107,7 +107,7 @@ passes "ALL THE SAME, and the program trusts your keys" --keys "$B,$A" "$commit"
 {
   echo "# OwnRMM 1.4.0"
   cd "$WORLD/pc"
-  shasum -a 256 install-agent.ps1 make-transform.ps1 Msi.cs ownrmm-agent-x64.msi ownrmm-agent.exe ownrmm-cli.exe write-input.ps1
+  shasum -a 256 install-agent.ps1 make-transform.ps1 Msi.cs ownrmm-agent-x64.msi ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt write-input.ps1
   cd "$here"
 } > "$tmp/list"
 grep -qF "SHA-256 of the list     $(shasum -a 256 "$tmp/list" | cut -d' ' -f1)" "$tmp/out"
@@ -115,7 +115,7 @@ refuses "is there already" --keys "$A,$B" "$commit" pc
 fresh
 passes "REHEARSAL" --rehearsal "$commit" pc
 
-for file in ownrmm-agent.exe ownrmm-agent-x64.msi install-agent.ps1 ownrmm-cli.exe; do
+for file in ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt ownrmm-agent-x64.msi install-agent.ps1 ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt; do
   fresh
   echo "one more line" >> "$WORLD/ci/$file"
   refuses "CI's files are not what the source gives" --keys "$A,$B" "$commit" pc

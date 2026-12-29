@@ -317,7 +317,15 @@ cmd_prepare() {
     unset DATABASE_URL
     export CARGO_TARGET_DIR="$candidate/target"
     export OWNRMM_REVISION="$commit"
-    cargo build --release --locked -p ownrmm-server -p ownrmm-cli
+    cargo build --release --locked -p ownrmm-server -p ownrmm-cli --message-format=json-render-diagnostics \
+      > "$candidate/cargo-build.jsonl"
+    host_target="$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')"
+    [[ -n "$host_target" ]] || die 'rustc did not name its host target'
+    ./scripts/third-party-notices.sh \
+      --build-log "$candidate/cargo-build.jsonl" \
+      --target "$host_target" \
+      --program "ownrmm-server and ownrmm-cli" \
+      --out "$candidate/THIRD-PARTY-NOTICES.txt"
   )
 
   # Build the static operator console.
@@ -338,7 +346,9 @@ cmd_prepare() {
   printf '%s\n' "$commit" > "$release/REVISION"
   cp "$candidate/target/release/ownrmm-server" "$release/ownrmm-server"
   cp "$candidate/target/release/ownrmm-cli" "$release/ownrmm-cli"
+  cp "$candidate/THIRD-PARTY-NOTICES.txt" "$release/THIRD-PARTY-NOTICES.txt"
   chmod 0755 "$release/ownrmm-server" "$release/ownrmm-cli"
+  chmod 0644 "$release/THIRD-PARTY-NOTICES.txt"
   cp -a "$candidate/src/web/build" "$release/build"
   cp "$candidate/src/deploy/ownrmm-server.service" "$release/deploy/ownrmm-server.service"
   cp "$candidate/src/deploy/50-resource-boundaries.conf" "$release/deploy/50-resource-boundaries.conf"
@@ -396,6 +406,8 @@ cmd_cutover() {
   [[ "$(cat "$candidate/$RELEASE_DIR/REVISION")" == "$commit" ]] || die 'release REVISION does not match COMMIT'
   [[ -x "$candidate/$RELEASE_DIR/ownrmm-server" && -x "$candidate/$RELEASE_DIR/ownrmm-cli" ]] \
     || die 'candidate release is missing ownrmm-server or ownrmm-cli'
+  [[ -s "$candidate/$RELEASE_DIR/THIRD-PARTY-NOTICES.txt" ]] \
+    || die 'candidate release is missing THIRD-PARTY-NOTICES.txt'
   [[ -x "$candidate/$RELEASE_DIR/deploy/run-server.sh" ]] \
     || die 'candidate release is missing deploy/run-server.sh'
 

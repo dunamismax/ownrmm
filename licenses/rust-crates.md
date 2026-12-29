@@ -4,6 +4,8 @@ Every third-party Rust crate OwnRMM builds with, at its exact version, with its 
 
 A crate is pinned exactly (`name = "=1.2.3"`) in `[workspace.dependencies]` in the root [Cargo.toml](../Cargo.toml) and taken with `name.workspace = true`; `scripts/check-workspace.sh` refuses anything else. The commit that first uses a crate adds its row here, and a row for every crate it brings in. Read versions and licenses from `cargo metadata --locked`, never from memory.
 
+Every finished release build (`ownrmm-agent.exe` and its MSI, `ownrmm-cli.exe`, and the `ownrmm-server` + `ownrmm-cli` release staged by `deploy/update.sh`) collects its `THIRD-PARTY-NOTICES.txt` from what that build actually compiled (`cargo build --message-format=json-render-diagnostics` + `cargo metadata --locked`) via `scripts/third-party-notices.rs`, and fails closed if any compiled crate's license text is missing or empty, if its SPDX license expression is unsatisfied, or if this ledger disagrees with the workspace's resolved crates (`P5.6`).
+
 ## Built with
 
 Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, `P1.1` for the server, and `P1.2a` for operators' credentials) and on 2026-12-13 (`P1.2n` for a passkey's signature). rustls and its crypto provider, aws-lc-rs, were added on 2026-12-13 (`P1.5a`), `webpki-roots` (plus `sha1` reaching the agent) on 2026-12-14 (`P1.5b`), and `windows-sys` reaching `ownrmm-agent` on Windows targets on 2026-12-15 (`P1.6c`).
@@ -369,3 +371,37 @@ Never in a release build of any binary: `proptest` is a dev-dependency, and `ts-
 | `shlex` | `2.0.1` | MIT OR Apache-2.0 | Brought in by `libfuzzer-sys` |
 
 A direct dependency of `ownrmm-agent-core` or `ownrmm-agent` also needs a line in [agent-dependencies.md](agent-dependencies.md) saying why the agent needs it.
+
+## Runtime and primary-source notices
+
+Looked up directly from primary vendor files and official documentation on 2026-12-29 (`P5.6`), and shipped automatically inside every program's `THIRD-PARTY-NOTICES.txt` from [texts/](texts/) so minimal CI and build-PC toolchains (`profile = "minimal"`, no `rust-docs`) produce identical bytes (`UP-43`).
+
+### Rust standard library (`rustc 1.99.1`)
+
+- **Primary sources inspected (2026-12-29):** pinned `rustc 1.99.1` toolchain `share/doc/rust/COPYRIGHT-library.html`, `share/doc/rust/licenses/MIT.txt`, `share/doc/rust/licenses/Unicode-3.0.txt`, `lib/rustlib/src/rust/library/std/Cargo.toml`, `lib/rustlib/src/rust/library/vendor/`, and the target `.rlib` sets in `lib/rustlib/x86_64-pc-windows-msvc/lib/`, `lib/rustlib/x86_64-unknown-linux-gnu/lib/`, and `lib/rustlib/aarch64-apple-darwin/lib/`.
+- **In-tree files:** `core`, `alloc`, `std`, `panic_unwind`, `panic_abort`, `std_detect`, `unwind`, `compiler_builtins`, `windows_link`, `library/backtrace` (Alex Crichton / The Rust Project Developers), and `library/std/src/sync/mpmc` (The Crossbeam Project Developers / The Rust Project Developers) are dual-licensed `Apache-2.0 OR MIT` (OwnRMM takes `MIT`). `library/core/src/unicode` is licensed under `Unicode-3.0` (Copyright 1991-2024 Unicode, Inc.). `library/std/src/sys/sync/mutex/fuchsia.rs` is Fuchsia-only and not compiled on Windows or Linux.
+- **Out-of-tree crates compiled into target `std` `.rlib`s** (excluding unrelated targets such as WASI/UEFI/SGX/Fuchsia and build/test tools such as `autocfg` or `clap` that `COPYRIGHT-library.html` lists for the whole Rust repository):
+  - *Windows MSVC (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`):* `cfg-if` `1.0.4` (`MIT OR Apache-2.0`), `hashbrown` `0.17.1` (`MIT OR Apache-2.0`, `default-features = false`, no `foldhash`), `rustc-demangle` `0.1.28` (`MIT/Apache-2.0`), `rustc-literal-escaper` `0.0.8` (`Apache-2.0 OR MIT`).
+  - *Unix (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`):* the Windows set above plus `addr2line` `0.27.1` (`Apache-2.0 OR MIT`), `adler2` `2.0.1` (`0BSD OR MIT OR Apache-2.0`), `gimli` `0.34.0` (`MIT OR Apache-2.0`), `libc` `0.2.189` (`MIT OR Apache-2.0`), `memchr` `2.8.3` (`Unlicense OR MIT`), `miniz_oxide` `0.9.1` (`MIT OR Zlib OR Apache-2.0`), `object` `0.39.1` (`Apache-2.0 OR MIT`).
+- **Texts shipped:** [texts/rust-stdlib-windows.txt](texts/rust-stdlib-windows.txt) (Windows targets) or [texts/rust-stdlib-unix.txt](texts/rust-stdlib-unix.txt) (Unix targets), together with verbatim [texts/MIT.txt](texts/MIT.txt) and [texts/Unicode-3.0.txt](texts/Unicode-3.0.txt) from `rustc 1.99.1`. When `rust-toolchain.toml` is bumped, re-verify `std`'s `.rlib` set and `COPYRIGHT-library.html` and update these files in the same commit.
+
+### Windows statically linked C runtime (`+crt-static`)
+
+- **Primary sources inspected (2026-12-29):**
+  - Installed Windows SDK `10.0.26100.0` license `C:\Program Files (x86)\Windows Kits\10\Licenses\10.0.26100.0\sdk_license.rtf` (`EULAID:WIN10SDK.RTM.AUG_2018_en-US`, Section 2(a) *Distributable Code*) and `sdk_third_party_notices.rtf`;
+  - Microsoft Learn Windows SDK `REDIST.TXT` list (`https://go.microsoft.com/fwlink/?LinkId=524842`, resolving to `https://learn.microsoft.com/en-us/legal/windows-sdk/redist`), which explicitly lists static `.lib` directories `Windows Kits\10\Lib\<version>\ucrt\{x86,x64,arm,arm64}` (`libucrt.lib`) and `Windows Kits\10\Lib\<version>\um\{x86,x64,arm,arm64}` as Distributable Code;
+  - Installed Visual Studio 2022 Build Tools `Licenses\1033\Redist.txt` (`https://aka.ms/vs/17/redist.txt`), `Licenses\1033\ThirdPartyNotices.txt`, Microsoft Learn *Distributable Code for Visual Studio 2022* (`https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution`), and the Visual Studio License Directory (`https://visualstudio.microsoft.com/license-terms/`).
+- **Findings:**
+  - Windows release builds (`ownrmm-agent.exe`, `ownrmm-cli.exe`) link Release static CRT libraries (`libcmt.lib`, `libvcruntime.lib` from MSVC toolset `14.44.35207`; `libucrt.lib` from Windows SDK `10.0.26100.0`) via `+crt-static` — never the non-redistributable debug libraries (`libcmtd.lib`, `libvcruntimed.lib`) and never the C++ STL (`libcpmt.lib`).
+  - Under Microsoft's Distributable Code terms, `.lib` files may never be redistributed raw, and may only be distributed as the linked output inside an executable that adds significant primary functionality, for use on Microsoft Windows operating systems only, without altering Microsoft's notices, without implying Microsoft endorsement, and without placing Microsoft's Distributable Code under an Excluded (copyleft) license. OwnRMM itself is MIT licensed; the statically linked Microsoft runtime portions remain licensed under Microsoft's terms, not MIT.
+  - Neither `sdk_third_party_notices.rtf` nor Build Tools `ThirdPartyNotices.txt` imposes any additional third-party open-source notice for the linked C runtime.
+- **Text shipped:** [texts/windows-crt.txt](texts/windows-crt.txt) is included automatically in `THIRD-PARTY-NOTICES.txt` for every `*-windows-msvc` target build and omitted on Unix builds.
+
+### `aws-lc` (`aws-lc-rs` `1.20.0` and `aws-lc-sys` `0.48.0`)
+
+- **Primary sources inspected (2026-12-29):** Cargo registry cache `aws-lc-sys-0.48.0/LICENSE` (20,337 bytes), `aws-lc-sys-0.48.0/aws-lc/LICENSE` (identical content, 1 trailing space difference), `aws-lc-sys-0.48.0/aws-lc/third_party/fiat/LICENSE`, and `aws-lc-rs-1.20.0/LICENSE` (11,085 bytes).
+- **Findings:** `aws-lc-sys-0.48.0/LICENSE` is a self-contained combined notice covering every compiled component of AWS-LC: Amazon AWS-LC (`Apache-2.0 OR ISC`), BoringSSL / Google Inc. (`ISC` 2014–2024 and `Apache-2.0` 2025–2026, plus individual contributors Brian Smith, Robert Nagy, Arm Ltd), OpenSSL (`Apache-2.0` 1998–2011) and original SSLeay (`Apache-2.0` 1995–1998 Eric Young, plus Sun Microsystems, Nokia, Intel), `mlkem-native` & `mldsa-native` (`Apache-2.0 OR ISC OR MIT`), Fiat Cryptography (`MIT` 2015–2020, matching `aws-lc/third_party/fiat/LICENSE`), `s2n-bignum` (`Apache-2.0 OR ISC OR MIT-0`), Jitter Entropy RNG (`BSD-3-Clause` 2017–2025 Stephan Mueller, with Amazon expressly electing BSD-3-Clause and NOT GPLv2), and Keccak/AES reference code (`CC0-1.0`), followed by the complete license texts of Apache-2.0, ISC, MIT, BSD-3-Clause, and MIT-0. Including `aws-lc-rs`'s `LICENSE` and `aws-lc-sys`'s `LICENSE` verbatim covers all required notices.
+
+### Published crates without an embedded license file
+
+Only two crates in the workspace omit a license file from their published crates.io tarballs: `objc2-core-foundation` `0.3.2` and `objc2-system-configuration` `0.3.2` (both `Zlib OR Apache-2.0 OR MIT`, macOS only, never compiled into Windows or Linux builds). Their upstream MIT license text (`https://github.com/madsmtm/objc2/blob/main/LICENSE-MIT.txt`, read 2026-12-29) is kept under [texts/crates/](texts/crates/) for local macOS builds, mirroring `web/scripts/lib/license-texts/`. Every crate compiled into Windows or Linux builds ships its own license file inside its package.

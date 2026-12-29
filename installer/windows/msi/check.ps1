@@ -21,6 +21,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [Parameter(Mandatory = $true)][ValidateSet('x64', 'arm64')][string]$Architecture,
     [Parameter(Mandatory = $true)][string]$Version,
+    [string]$Notices = '',
     [switch]$SelfTest,
     [switch]$Microsoft
 )
@@ -29,9 +30,14 @@ $ErrorActionPreference = 'Stop'
 if (-not ('OwnRMMSetup.Database' -as [type])) { Add-Type -Path "$PSScriptRoot\Msi.cs" }
 $Package = (Resolve-Path -LiteralPath $Package).ProviderPath
 $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
+if ([string]::IsNullOrWhiteSpace($Notices)) {
+    $Notices = Join-Path (Split-Path $Exe) 'ownrmm-agent.THIRD-PARTY-NOTICES.txt'
+}
+$Notices = (Resolve-Path -LiteralPath $Notices).ProviderPath
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $work
 $image = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash.ToLowerInvariant()
+$noticesHash = (Get-FileHash -LiteralPath $Notices -Algorithm SHA256).Hash.ToLowerInvariant()
 
 $tables = '_Validation AdvtExecuteSequence AppSearch Component CustomAction Directory Feature FeatureComponents File InstallExecuteSequence InstallUISequence LaunchCondition Media MsiFileHash Property RegLocator Registry ServiceControl ServiceInstall Signature Upgrade'
 $removing = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
@@ -111,11 +117,15 @@ function Find-Faults([string]$Path) {
             foreach ($r in @(Get-Rows "SELECT ``Action`` FROM ``$table``")) { if ($wanted.ContainsKey($r[0])) { $faults.Add("$table runs $($r[0])") } }
         }
 
-        # One file, one place, one service.
-        Want ((Get-Rows 'SELECT `File`, `Component_`, `FileName`, `FileSize`, `Attributes` FROM `File`' | ForEach-Object { $_ -join '|' }) -join ';') "agent|Agent|OWNRMM~1.EXE|ownrmm-agent.exe|$((Get-Item -LiteralPath $Exe).Length)|512" 'files'
+        # Two files (agent + notices), one place, one service.
+        $wantFiles = "agent|Agent|OWNRMM~1.EXE|ownrmm-agent.exe|$((Get-Item -LiteralPath $Exe).Length)|512;notices|Notices|THIRD-~1.TXT|THIRD-PARTY-NOTICES.txt|$((Get-Item -LiteralPath $Notices).Length)|512"
+        Want ((Get-Rows 'SELECT `File`, `Component_`, `FileName`, `FileSize`, `Attributes` FROM `File`' | ForEach-Object { $_ -join '|' } | Sort-Object) -join ';') $wantFiles 'files'
         Want ((Get-Rows 'SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`' | ForEach-Object { $_ -join '|' } | Sort-Object) -join ';') 'InstallDir|ProgramFiles64Folder|OwnRMM;ProgramFiles64Folder|TARGETDIR|.;TARGETDIR||SourceDir' 'directories'
-        Want ((Get-Rows 'SELECT `Component`, `ComponentId`, `Directory_`, `Attributes`, `Condition`, `KeyPath` FROM `Component`' | ForEach-Object { $_ -join '|' }) -join ';') 'Agent|{EA3A3C9F-0BA6-48A6-9326-3D8DB3FD7DD5}|InstallDir|256||agent' 'components'
-        Want ((Get-Rows 'SELECT `HashPart1`, `HashPart2`, `HashPart3`, `HashPart4` FROM `MsiFileHash`' | ForEach-Object { $_ -join ' ' }) -join ';') ([OwnRMMSetup.Database]::HashOf($Exe) -join ' ') 'file hash'
+        $wantComponents = 'Agent|{EA3A3C9F-0BA6-48A6-9326-3D8DB3FD7DD5}|InstallDir|256||agent;Notices|{4E9B6C1D-7F2A-4D83-A1C5-8B2E94F0D3A7}|InstallDir|256||notices'
+        Want ((Get-Rows 'SELECT `Component`, `ComponentId`, `Directory_`, `Attributes`, `Condition`, `KeyPath` FROM `Component`' | ForEach-Object { $_ -join '|' } | Sort-Object) -join ';') $wantComponents 'components'
+        $wantHashes = "agent $([OwnRMMSetup.Database]::HashOf($Exe) -join ' ');notices $([OwnRMMSetup.Database]::HashOf($Notices) -join ' ')"
+        Want ((Get-Rows 'SELECT `File_`, `HashPart1`, `HashPart2`, `HashPart3`, `HashPart4` FROM `MsiFileHash`' | ForEach-Object { $_ -join ' ' } | Sort-Object) -join ';') $wantHashes 'file hash'
+        Want ((Get-Rows 'SELECT `DiskId`, `LastSequence`, `Cabinet` FROM `Media`' | ForEach-Object { $_ -join '|' }) -join ';') '1|2|#agent.cab' 'media'
         Want ((Get-Rows 'SELECT `Name`, `ServiceType`, `StartType`, `ErrorControl`, `Dependencies`, `StartName`, `Password`, `Arguments` FROM `ServiceInstall`' | ForEach-Object { $_ -join '|' }) -join ';') 'OwnRMMAgent|16|2|32769||||service' 'service'
         Want ((Get-Rows 'SELECT `Name`, `Event`, `Arguments`, `Wait` FROM `ServiceControl`' | ForEach-Object { $_ -join '|' }) -join ';') 'OwnRMMAgent|162||1' 'service control'
         foreach ($r in @(Get-Rows 'SELECT `Root`, `Key` FROM `Registry`')) { Want ($r -join '|') '2|SYSTEM\CurrentControlSet\Services\EventLog\Application\OwnRMM' 'registry key' }
@@ -143,18 +153,21 @@ function Find-Faults([string]$Path) {
         Want $db.Summary(15) '2' 'source type'
         Want ("$($db.Summary(11))$($db.Summary(12))$($db.Summary(13))") '' 'times'
 
-        # The program inside is the program that was given.
+        # The program and notices inside are the ones that were given.
         Want ((Get-Rows 'SELECT `Name` FROM `_Streams`' | ForEach-Object { $_[0] } | Where-Object { $_ -notmatch 'SummaryInformation$|DigitalSignature' }) -join ' ') 'agent.cab' 'streams'
         $cab = Join-Path $work "$([Guid]::NewGuid().ToString('N')).cab"
         $cabinet = $db.Stream('SELECT `Data` FROM `_Streams` WHERE `Name` = ''agent.cab''')
-        # [MS-CAB] 2.1 and 2.3: the number of files is at 28, the first file's entry where 16 says, its name 16 bytes in.
-        $at = [BitConverter]::ToInt32($cabinet, 16) + 16
-        Want "$([BitConverter]::ToUInt16($cabinet, 28)) $([System.Text.Encoding]::ASCII.GetString($cabinet, $at, 6).TrimEnd([char]0))" '1 agent' 'cabinet'
+        # [MS-CAB] 2.1: the number of files in the cabinet is at offset 28.
+        Want "$([BitConverter]::ToUInt16($cabinet, 28))" '2' 'cabinet file count'
         [System.IO.File]::WriteAllBytes($cab, $cabinet)
         $null = New-Item -ItemType Directory -Path "$cab.d"
         & "$env:SystemRoot\System32\expand.exe" $cab '-F:*' "$cab.d" | Out-Null
-        $inside = @(Get-ChildItem -LiteralPath "$cab.d" -Force)
-        Want (($inside | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() }) -join ' ') $image 'program in the cabinet'
+        $inside = @(Get-ChildItem -LiteralPath "$cab.d" -Force | Sort-Object Name)
+        Want (($inside | ForEach-Object { $_.Name }) -join ' ') 'agent notices' 'cabinet entries'
+        if ($inside.Count -eq 2) {
+            Want (Get-FileHash -LiteralPath (Join-Path "$cab.d" 'agent')).Hash.ToLowerInvariant() $image 'program in the cabinet'
+            Want (Get-FileHash -LiteralPath (Join-Path "$cab.d" 'notices')).Hash.ToLowerInvariant() $noticesHash 'notices in the cabinet'
+        }
     } catch { $faults.Add("it could not be read: $($_.Exception.Message)") } finally { $db.Dispose() }
     return , $faults.ToArray()
 }
@@ -192,6 +205,7 @@ try {
             'a user who chooses the server' = 'UPDATE `Property` SET `Value` = ''SERVERHOST;WINDOWSBUILDNUMBER'' WHERE `Property` = ''SecureCustomProperties'''
             'a removal that runs what is in ProgramData' = 'UPDATE `CustomAction` SET `Target` = ''[CommonAppDataFolder]OwnRMM\removal\ownrmm-agent.exe'' WHERE `Action` = ''SetRemovalProgram'''
             'a row that names nothing' = 'UPDATE `Component` SET `KeyPath` = ''gone'''
+            'missing third-party notices file' = 'DELETE FROM `File` WHERE `File` = ''notices'''
         }
         foreach ($name in $mutations.Keys) {
             $copy = Join-Path $work "$([Guid]::NewGuid().ToString('N')).msi"
@@ -200,9 +214,15 @@ try {
             try { $db.Run($mutations[$name], @()); $db.Commit() } finally { $db.Dispose() }
             if ((Find-Faults $copy).Count -eq 0) { $failed = $true; Write-Output "FAULT: the check does not see $name" }
         }
-        $Exe = "$env:SystemRoot\System32\cmd.exe"; $right = $image; $image = (Get-FileHash -LiteralPath $Exe).Hash.ToLowerInvariant()
+        $origExe = $Exe; $right = $image
+        $Exe = "$env:SystemRoot\System32\cmd.exe"; $image = (Get-FileHash -LiteralPath $Exe).Hash.ToLowerInvariant()
         if ((Find-Faults $Package) -notcontains "program in the cabinet: '$right', not '$image'") { $failed = $true; Write-Output 'FAULT: the check does not see another program' }
-        Write-Output "Self-test: $($mutations.Count + 1) faults tried."
+        $Exe = $origExe; $image = $right
+        $origNotices = $Notices; $rightNotices = $noticesHash
+        $Notices = "$env:SystemRoot\System32\cmd.exe"; $noticesHash = (Get-FileHash -LiteralPath $Notices).Hash.ToLowerInvariant()
+        if ((Find-Faults $Package) -notcontains "notices in the cabinet: '$rightNotices', not '$noticesHash'") { $failed = $true; Write-Output 'FAULT: the check does not see another notices file' }
+        $Notices = $origNotices; $noticesHash = $rightNotices
+        Write-Output "Self-test: $($mutations.Count + 2) faults tried."
     }
 
     if ($Microsoft) {

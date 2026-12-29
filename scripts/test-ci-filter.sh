@@ -52,7 +52,7 @@ site_only="false false false false false false true"
 
 # Prose: no job.
 expect_jobs "prose at the root" "$nothing" README.md BUILD.md AGENTS.md CONTRIBUTING.md LICENSE
-expect_jobs "docs, specs, decisions, roadmap and the license ledger" "$nothing" docs/build-history.md docs/decisions.md docs/road-to-2.0.md docs/spec/protocol.md licenses/rust-crates.md
+expect_jobs "docs, specs, decisions, roadmap and prose license notes" "$nothing" docs/build-history.md docs/decisions.md docs/road-to-2.0.md docs/spec/protocol.md licenses/brand.md licenses/agent-dependencies.md
 expect_jobs "scoped manuals inside crates and web" "$nothing" crates/ownrmm-db/AGENTS.md crates/ownrmm-server/AGENTS.md crates/ownrmm-agent/AGENTS.md web/AGENTS.md
 expect_jobs "no path at all" "$nothing" ""
 
@@ -102,6 +102,7 @@ expect_jobs "the old scripts, which only the package's tests use" "false false t
 expect_jobs "the wire types reach rust, server, agent and web" "true true true true false" crates/ownrmm-proto/src/lib.rs
 expect_jobs "an API wire contract file starts agent-windows too" "true true true true false" crates/ownrmm-proto/src/api.rs
 expect_jobs "the agent build script starts rust, agent and ops" "true false true false true" scripts/agent-build.ps1
+expect_jobs "the third-party notices collector and its test start rust, agent and ops" "true false true false true" scripts/third-party-notices.rs scripts/third-party-notices.sh scripts/test-third-party-notices.sh
 expect_jobs "the update-installer absence check starts agent and ops" "false false true false true" scripts/agent-cannot-install.sh
 expect_jobs "the workspace check is run by the Rust gate" "true false false false true" scripts/check-workspace.sh
 expect_jobs "the workspace check's own test" "true false false false true" scripts/test-check-workspace.sh
@@ -129,6 +130,7 @@ expect_jobs "the generated API types, which api.rs embeds in tests only, do not 
 expect_jobs "the console's header list, which headers.rs embeds" "true true false true false" web/scripts/lib/security-headers.js
 expect_jobs "a spec no Rust code embeds is still prose" "$nothing" docs/spec/protocol.md
 expect_jobs "the ledger that the build of the console compares with its bundle" "false false false true false" licenses/web-packages.md
+expect_jobs "the Rust crate ledger and runtime notice texts start rust and agent" "true false true false false" licenses/rust-crates.md licenses/texts/windows-crt.txt
 # A document a web test reads: web/src/lib/design/tokens.spec.ts compares the
 # design document's tables with the console's tokens, so the web gate answers
 # for it. The scan of the Rust sources does not see a file a web test opens.

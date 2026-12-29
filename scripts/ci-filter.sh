@@ -56,6 +56,7 @@ classify() {
     docs/spec/terminal.md) echo "rust server web" ;;                 # tests of ownrmm-db, ownrmm-server and the console
     docs/spec/remote-access-catalog.md) echo "rust server" ;;        # test-only include_str! in crates/ownrmm-policy/src/remote_access.rs
     licenses/web-packages.md) echo web ;;                            # web/scripts/third-party-notices.js
+    licenses/rust-crates.md | licenses/texts/*) echo "rust agent" ;; # scripts/third-party-notices.rs
     docs/deploying.md) echo rust ;;                                  # crates/ownrmm-proto/src/manifest.rs
     web/src/lib/api/types.ts) echo "rust server web" ;;              # crates/ownrmm-proto/src/api.rs
     web/scripts/lib/security-headers.js) echo "rust server web" ;;   # crates/ownrmm-server/src/headers.rs
@@ -97,8 +98,8 @@ classify() {
     # The operator's tool is built whenever the Rust gate runs.
     scripts/ci-cli-build.sh) echo "rust ops" ;;
     scripts/pe-machine.sh | scripts/pe-imports.sh) echo "rust agent ops" ;;
-    # Windows' builds of the agent and of the tool.
-    scripts/agent-build.ps1) echo "rust agent ops" ;;
+    # Windows' builds of the agent and of the tool, and third-party license notices.
+    scripts/agent-build.ps1 | scripts/third-party-notices.rs | scripts/third-party-notices.sh | scripts/test-third-party-notices.sh) echo "rust agent ops" ;;
     # A Rust test reads it as well.
     scripts/agent-trusts-no-dev-key.sh) echo "rust agent ops" ;;
     # Installs the browsers for each job that runs browser tests.

@@ -68,6 +68,28 @@ function Invoke-Cargo {
     if ($LASTEXITCODE) { throw "cargo $($args[0]) failed." }
 }
 
+function Invoke-CargoCaptureJson {
+    param([string]$OutFile, [string[]]$CargoArgs)
+    $ErrorActionPreference = 'Continue'
+    $lines = New-Object System.Collections.Generic.List[string]
+    & cargo @CargoArgs 2>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            "$($_.Exception.Message)" | Out-Host
+        } else {
+            $lines.Add("$_")
+        }
+    }
+    if ($LASTEXITCODE) { throw "cargo $($CargoArgs[0]) failed." }
+    [System.IO.File]::WriteAllLines($OutFile, $lines, (New-Object System.Text.UTF8Encoding $false))
+}
+
+function Invoke-Tool {
+    param([string]$ExePath, [string[]]$ToolArgs)
+    $ErrorActionPreference = 'Continue'
+    & $ExePath @ToolArgs 2>&1 | ForEach-Object { "$_" } | Out-Host
+    if ($LASTEXITCODE) { throw "$ExePath failed." }
+}
+
 # The crates have to be there before their folders can be named.
 Invoke-Cargo fetch --locked --target $Target
 $cargoHome = if (Test-Path Env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
@@ -86,8 +108,28 @@ $env:AWS_LC_SYS_CFLAGS = (@($crate, $short) | Select-Object -Unique | ForEach-Ob
         if ($Target -like 'aarch64-*') { "-fmacro-prefix-map=$_\=" } else { "/d1trimfile:$_\" }
     }) -join ' '
 
-Invoke-Cargo build --release --locked -p $Package --target $Target --target-dir $TargetDir `
-    --config "target.$Target.rustflags=['--remap-path-prefix=$index=crates']"
+$noticesWork = Join-Path ([System.IO.Path]::GetTempPath()) ("ownrmm-notices-" + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $noticesWork
+try {
+    $buildLog = Join-Path $noticesWork 'build.jsonl'
+    Invoke-CargoCaptureJson -OutFile $buildLog -CargoArgs @(
+        'build', '--release', '--locked', '-p', $Package, '--target', $Target, '--target-dir', $TargetDir,
+        '--message-format=json-render-diagnostics',
+        '--config', "target.$Target.rustflags=['--remap-path-prefix=$index=crates']"
+    )
+
+    $noticesExe = Join-Path $noticesWork 'third-party-notices.exe'
+    $noticesOut = Join-Path $TargetDir "$Target\release\$Package.THIRD-PARTY-NOTICES.txt"
+    Invoke-Tool -ExePath 'rustc' -ToolArgs @('--edition', '2024', '-O', '-D', 'warnings', 'scripts\third-party-notices.rs', '-o', $noticesExe)
+    Invoke-Tool -ExePath $noticesExe -ToolArgs @(
+        '--build-log', $buildLog,
+        '--target', $Target,
+        '--program', $Package,
+        '--out', $noticesOut
+    )
+} finally {
+    Remove-Item -LiteralPath $noticesWork -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # If two builds differ all the same, these sums say whether the tools did: a later repair of the same toolset or SDK comes
 # into a folder of the same name.
@@ -100,4 +142,6 @@ foreach ($file in $(if ($nasm) { $nasm.Source }), "$tools\bin\Hostx64\x64\cl.exe
     }
 }
 $built = Join-Path $TargetDir "$Target\release\$Package.exe"
+$notices = Join-Path $TargetDir "$Target\release\$Package.THIRD-PARTY-NOTICES.txt"
 "built $((Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash.ToLowerInvariant())  $built"
+"built $((Get-FileHash -LiteralPath $notices -Algorithm SHA256).Hash.ToLowerInvariant())  $notices"

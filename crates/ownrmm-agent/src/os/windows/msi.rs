@@ -98,6 +98,8 @@ const HELD_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// The copy of the program that finishes a removal, in [`REMOVAL_DIR`]. The package's last action deletes it by this name.
 const REMOVAL_PROGRAM: &str = "ownrmm-agent.exe";
+/// Third-party software notices shipped beside `ownrmm-agent.exe` (`P5.6`, `PK-1`).
+const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.txt";
 
 /// Where Windows keeps what it renames and deletes at its next restart.
 const SESSION_MANAGER: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
@@ -397,6 +399,10 @@ fn protect_files(exe: &Path) -> Result<(), Refusal> {
     let dir = exe.parent().ok_or(Refusal::WrongProgram)?;
     apply_protected_dacl(dir, SDDL_PROGRAM_DIR).map_err(|_| Refusal::Service)?;
     apply_protected_dacl(exe, SDDL_PROGRAM_FILE).map_err(|_| Refusal::Service)?;
+    let notices = dir.join(NOTICES_FILE);
+    if is_regular_file_no_follow(&notices) {
+        apply_protected_dacl(&notices, SDDL_PROGRAM_FILE).map_err(|_| Refusal::Service)?;
+    }
     verify_path_custody(exe, AclPolicy::ProgramBinary, true).map_err(|_| Refusal::Service)
 }
 
@@ -419,17 +425,21 @@ fn settle(exe: &Path, keep: &[PathBuf]) -> Result<(), Refusal> {
 }
 
 /// Forgets scheduled renames outside `keep_scheduled`, and deletes files in `exe`'s folder outside `exe`,
-/// `keep_scheduled`, `keep_files`, and a valid `ownrmm-agent.exe.back` pointing at a file in `keep_scheduled`.
+/// a regular `THIRD-PARTY-NOTICES.txt`, `keep_scheduled`, `keep_files`, and a valid `ownrmm-agent.exe.back` pointing
+/// at a file in `keep_scheduled`.
 fn settle_with_schedule(exe: &Path, keep_scheduled: &[PathBuf], keep_files: &[PathBuf]) -> Result<(), Refusal> {
     let dir = exe.parent().ok_or(Refusal::WrongProgram)?;
     forget_scheduled(dir, keep_scheduled)?;
     let record = exe.with_extension(WAY_BACK_EXTENSION);
     let recorded = recorded(exe).filter(|file| keep_scheduled.contains(file)).map(|_| record.as_path());
+    let notices = dir.join(NOTICES_FILE);
+    let regular_notices = is_regular_file_no_follow(&notices).then_some(notices.as_path());
     let names: Vec<&str> = keep_scheduled
         .iter()
         .chain(keep_files.iter())
         .map(PathBuf::as_path)
         .chain([exe])
+        .chain(regular_notices)
         .chain(recorded)
         .filter_map(|path| path.file_name()?.to_str())
         .collect();
@@ -1651,6 +1661,10 @@ pub(super) fn finish_console_removal(root: &Path, exe: &Path) -> Result<(), Stop
     msi_setup::clear_state_three_pass(|keep| Patience::new().repeat(Stuck::in_use, || clear_state(root, keep)))
         .map_err(incomplete)?;
     // Once the mark is gone the scripts may install again, under the program's own name.
+    let notices = exe.with_file_name(NOTICES_FILE);
+    if is_regular_file_no_follow(&notices) {
+        let _ = Patience::new().repeat(Stuck::in_use, || remove(&notices));
+    }
     set_aside(exe, &exe.with_extension(REMOVED_EXTENSION)).map_err(incomplete)?;
     delete_by_handle(&mark).map_err(incomplete)?;
     drop(mark);

@@ -1,0 +1,36 @@
+The Rust Standard Library (rustc 1.99.1, Unix targets)
+License: (Apache-2.0 OR MIT) AND Unicode-3.0
+
+This executable links The Rust Standard Library (core, alloc, std, panic_unwind,
+panic_abort, std_detect, unwind, compiler_builtins) from the Rust 1.99.1
+toolchain.
+
+Copyrights in the Rust Standard Library are retained by their contributors
+(https://thanks.rust-lang.org). Except as otherwise noted below, the Rust
+Standard Library is dual-licensed under the Apache License, Version 2.0 or the
+MIT License, at your option; OwnRMM takes the MIT License (reproduced below).
+
+In-tree attributions (from share/doc/rust/COPYRIGHT-library.html in Rust 1.99.1):
+- The Rust Project Developers (Apache-2.0 OR MIT)
+- library/core/src/unicode: Copyright 1991-2024 Unicode, Inc. (Unicode-3.0,
+  reproduced below)
+- library/backtrace: Copyright 2014 Alex Crichton; The Rust Project Developers
+  (Apache-2.0 OR MIT)
+- library/std/src/sync/mpmc: Copyright 2019 The Crossbeam Project Developers;
+  The Rust Project Developers (Apache-2.0 OR MIT)
+
+Out-of-tree crates linked into std for Unix targets (verified from
+lib/rustlib/x86_64-unknown-linux-gnu/lib/*.rlib,
+lib/rustlib/aarch64-apple-darwin/lib/*.rlib, and library/std/Cargo.toml in
+Rust 1.99.1):
+- addr2line 0.27.1 (Apache-2.0 OR MIT) — gimli-rs contributors
+- adler2 2.0.1 (0BSD OR MIT OR Apache-2.0) — Jonas Schievink, oyvindln
+- cfg-if 1.0.4 (MIT OR Apache-2.0) — Alex Crichton
+- gimli 0.34.0 (MIT OR Apache-2.0) — gimli-rs contributors
+- hashbrown 0.17.1 (MIT OR Apache-2.0) — Amanieu d'Antras and contributors
+- libc 0.2.189 (MIT OR Apache-2.0) — The Rust Project Developers
+- memchr 2.8.3 (Unlicense OR MIT) — Andrew Gallant, bluss
+- miniz_oxide 0.9.1 (MIT OR Zlib OR Apache-2.0) — Frommi, oyvindln
+- object 0.39.1 (Apache-2.0 OR MIT) — gimli-rs contributors
+- rustc-demangle 0.1.28 (MIT/Apache-2.0) — Alex Crichton
+- rustc-literal-escaper 0.0.8 (Apache-2.0 OR MIT) — The Rust Project Developers

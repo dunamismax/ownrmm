@@ -635,6 +635,24 @@ fn f586_pk_18_6_windows_put_kept_back_preserves_locked_kept_file_and_recovers_af
 }
 
 #[test]
+fn p5_6_pk_1_settle_preserves_regular_notices_and_removal_clears_it() {
+    let _shared = handle_activity_shared();
+    let folder = Folder::new();
+    let exe = folder.file("ownrmm-agent.exe", "agent-program", SDDL_PROGRAM_FILE);
+    let notices = folder.file(NOTICES_FILE, "OwnRMM third-party notices\n", SDDL_PROGRAM_FILE);
+    let stray = folder.file("stray.tmp", "delete-me", SDDL_PROGRAM_FILE);
+
+    settle(&exe, &[]).expect("settle preserves regular THIRD-PARTY-NOTICES.txt");
+    assert!(exe.is_file());
+    assert_eq!(fs::read_to_string(&notices).expect("notices survived settle"), "OwnRMM third-party notices\n");
+    assert!(!stray.exists(), "stray file removed by settle");
+
+    // MSI removal cleanup (`clean_program_dir_non_removal`) removes THIRD-PARTY-NOTICES.txt too.
+    clean_program_dir_non_removal(Some(&folder.0));
+    assert!(!notices.exists(), "removal cleanup deletes THIRD-PARTY-NOTICES.txt");
+}
+
+#[test]
 fn q266_pk_13_pk_21_hklm_fallback_removal_marker_write_check_and_clear() {
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD, RegDeleteKeyExW, RegOpenKeyExW,

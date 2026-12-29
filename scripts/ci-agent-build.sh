@@ -151,10 +151,23 @@ cargo fetch --locked
 
 echo "Building ownrmm-agent for $built_for (cold: $cold)..."
 SECONDS=0
-"${build[@]}"
+notices="$out/ownrmm-agent.THIRD-PARTY-NOTICES.txt"
+if [[ "$host" == *-windows-* && "$target" == *-windows-* ]]; then
+  "${build[@]}"
+else
+  build_log="$(mktemp "${TMPDIR:-/tmp}/ownrmm-agent-build.XXXXXX.jsonl")"
+  trap 'rm -f "$build_log"' EXIT
+  "${build[@]}" --message-format=json-render-diagnostics > "$build_log"
+  ./scripts/third-party-notices.sh \
+    --build-log "$build_log" \
+    --target "$built_for" \
+    --program "ownrmm-agent" \
+    --out "$notices"
+fi
 seconds="$SECONDS"
 
 [[ -f "$exe" ]] || fail "the build left no $exe"
+[[ -s "$notices" ]] || fail "the build left no $notices"
 size="$(wc -c < "$exe" | tr -d ' ')"
 
 run="not-run"
@@ -192,4 +205,4 @@ if [[ "$windows" == yes ]]; then
   imports="${imports%,}"
 fi
 
-echo "agent-build target=$built_for host=$host cold=$cold build_seconds=$seconds size_bytes=$size sha256=$(sha256sum "$exe" | cut -d' ' -f1) run=$run cmake=$cmake nasm=$nasm clang=$clang imports=$imports"
+echo "agent-build target=$built_for host=$host cold=$cold build_seconds=$seconds size_bytes=$size sha256=$(sha256sum "$exe" | cut -d' ' -f1) notices_sha256=$(sha256sum "$notices" | cut -d' ' -f1) run=$run cmake=$cmake nasm=$nasm clang=$clang imports=$imports"

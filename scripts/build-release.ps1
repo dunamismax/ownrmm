@@ -26,12 +26,14 @@ $Out = New-Item -ItemType Directory -Path $Out | ForEach-Object FullName
 foreach ($package in 'ownrmm-agent', 'ownrmm-cli') {
     & "$PSScriptRoot\agent-build.ps1" -Package $package -TargetDir "$work\target"
     Copy-Item -LiteralPath "$work\target\x86_64-pc-windows-msvc\release\$package.exe" -Destination $Out
+    Copy-Item -LiteralPath "$work\target\x86_64-pc-windows-msvc\release\$package.THIRD-PARTY-NOTICES.txt" -Destination $Out
 }
 $exe = Join-Path $Out 'ownrmm-agent.exe'
+$notices = Join-Path $Out 'ownrmm-agent.THIRD-PARTY-NOTICES.txt'
 $version = [regex]::Match((& $exe --help)[0], '\d+\.\d+\.\d+').Value
 if (-not $version) { throw 'The program does not say its version.' }
 $msi = Join-Path $root 'installer\windows\msi'
-& "$msi\build.ps1" -Exe $exe -Architecture x64 -Version $version -Out (Join-Path $Out 'ownrmm-agent-x64.msi') | Out-Null
+& "$msi\build.ps1" -Exe $exe -Notices $notices -Architecture x64 -Version $version -Out (Join-Path $Out 'ownrmm-agent-x64.msi') | Out-Null
 foreach ($name in 'install-agent.ps1', 'write-input.ps1', 'make-transform.ps1', 'Msi.cs') {
     Copy-Item -LiteralPath (Join-Path $msi $name) -Destination $Out
 }

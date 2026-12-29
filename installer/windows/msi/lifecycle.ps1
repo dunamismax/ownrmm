@@ -260,13 +260,37 @@ $first = "$Work\first.msi"; $second = "$Work\second.msi"
 Copy-Item -LiteralPath $Package -Destination $first
 Copy-Item -LiteralPath $Newer -Destination $second
 
+function Expand-Entry([string]$Path, [string]$To, [string]$Entry, [string]$OutName) {
+    $db = New-Object OwnRMMSetup.Database $Path, 0
+    try { [System.IO.File]::WriteAllBytes("$To\agent.cab", $db.Stream('SELECT `Data` FROM `_Streams` WHERE `Name` = ''agent.cab''')) } finally { $db.Dispose() }
+    $cabDir = Join-Path $To 'cab-extract'
+    if (Test-Path -LiteralPath $cabDir) { Remove-Item -LiteralPath $cabDir -Recurse -Force }
+    $null = New-Item -ItemType Directory -Path $cabDir
+    & "$env:SystemRoot\System32\expand.exe" "$To\agent.cab" "-F:$Entry" $cabDir | Out-Null
+    Copy-Item -LiteralPath (Join-Path $cabDir $Entry) -Destination (Join-Path $To $OutName) -Force
+    Remove-Item -LiteralPath $cabDir -Recurse -Force
+    return (Join-Path $To $OutName)
+}
+function Expand-Program([string]$Path, [string]$To) {
+    return (Expand-Entry $Path $To 'agent' 'agent.bin')
+}
+function Expand-Notices([string]$Path, [string]$To) {
+    return (Expand-Entry $Path $To 'notices' 'notices.txt')
+}
+
 function Read-Package([string]$Path) {
     $db = New-Object OwnRMMSetup.Database $Path, 0
     try {
         $p = @{}
         foreach ($r in $db.Rows('SELECT `Property`, `Value` FROM `Property`')) { $p[$r[0]] = $r[1] }
         $target = $db.Rows('SELECT `Target` FROM `CustomAction` WHERE `Action` = ''Configure''')[0][0]
-        return @{ Code = $p.ProductCode; Version = $p.ProductVersion; Image = [regex]::Match($target, '--image ([0-9a-f]{64})').Groups[1].Value }
+        $noticesPath = Expand-Notices $Path $Work
+        return @{
+            Code = $p.ProductCode
+            Version = $p.ProductVersion
+            Image = [regex]::Match($target, '--image ([0-9a-f]{64})').Groups[1].Value
+            Notices = (Get-FileHash -LiteralPath $noticesPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
     } finally { $db.Dispose() }
 }
 $one = Read-Package $first
@@ -288,13 +312,6 @@ function New-Variant([string]$Path, [int]$At, [string]$What) {
         $db.Commit()
     } finally { $db.Dispose() }
     return $copy
-}
-
-function Expand-Program([string]$Path, [string]$To) {
-    $db = New-Object OwnRMMSetup.Database $Path, 0
-    try { [System.IO.File]::WriteAllBytes("$To\agent.cab", $db.Stream('SELECT `Data` FROM `_Streams` WHERE `Name` = ''agent.cab''')) } finally { $db.Dispose() }
-    & "$env:SystemRoot\System32\expand.exe" "$To\agent.cab" '-F:*' "$To\agent.bin" | Out-Null
-    return "$To\agent.bin"
 }
 
 # ---- Things a case does ----
@@ -451,12 +468,20 @@ function Test-Agent($Which, [string]$When) {
     $actions = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\OwnRMMAgent').FailureActions
     Want ([BitConverter]::ToString($actions)) '80-51-01-00-00-00-00-00-00-00-00-00-03-00-00-00-14-00-00-00-01-00-00-00-88-13-00-00-01-00-00-00-30-75-00-00-01-00-00-00-C0-D4-01-00' "$When, restart rules"
     Want ((Get-Acl -LiteralPath $program).Sddl -replace 'G:.*?D:', 'D:') 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)(A;OICIIO;GXGR;;;BU)' "$When, program folder's list"
+    $noticesPath = "$program\THIRD-PARTY-NOTICES.txt"
+    Want (Test-Path -LiteralPath $noticesPath) $true "$When, THIRD-PARTY-NOTICES.txt"
+    if (Test-Path -LiteralPath $noticesPath) {
+        Want ((Get-Acl -LiteralPath $noticesPath).Sddl -replace 'G:.*?D:', 'D:') 'O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)' "$When, notices ACL"
+        if ($Which.ContainsKey('Notices')) {
+            Want (Get-FileHash -LiteralPath $noticesPath -Algorithm SHA256).Hash.ToLowerInvariant() $Which.Notices "$When, notices hash"
+        }
+    }
     foreach ($left in "$state\setup-undo", "$program\removal", "$state\removal.pending") { Want (Test-Path -LiteralPath $left) $false "$When, $left" }
 }
-# An agent, and nothing else in its folder or left for the restart.
+# An agent, its notices, and nothing else in its folder or left for the restart.
 function Test-Clean($Which, [string]$When) {
     Test-Agent $Which $When; Want (Get-Scheduled) '' "$When, nothing is scheduled"
-    Want ((Get-ChildItem -LiteralPath $program -Force).Name -join ' ') 'ownrmm-agent.exe' "$When, what is in the folder"
+    Want ((@(Get-ChildItem -LiteralPath $program -Force | Select-Object -ExpandProperty Name) | Sort-Object) -join ' ') 'ownrmm-agent.exe THIRD-PARTY-NOTICES.txt' "$When, what is in the folder"
 }
 # The held replacement still occupies ownrmm-agent.exe until the next restart (or unlocked retry), while the previous
 # agent is ALREADY running immediately from ownrmm-agent.rollback.exe with its protection, restart rules, and PK-18
@@ -496,7 +521,7 @@ function Test-Waiting($Here, $Waiting, [string]$When) {
         Want (Get-FileHash -LiteralPath $ours[1][0]).Hash.ToLowerInvariant() $Waiting.Image "$When, what comes"
         Want ((Get-Acl -LiteralPath $ours[1][0]).Sddl -replace 'G:.*?D:', 'D:') 'O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)' "$When, way back ACL"
     }
-    $wantNames = (@('ownrmm-agent.exe', 'ownrmm-agent.exe.back', 'ownrmm-agent.rollback.exe', (Split-Path $ours[1][0] -Leaf)) | Sort-Object) -join ' '
+    $wantNames = (@('ownrmm-agent.exe', 'ownrmm-agent.exe.back', 'ownrmm-agent.rollback.exe', 'THIRD-PARTY-NOTICES.txt', (Split-Path $ours[1][0] -Leaf)) | Sort-Object) -join ' '
     $gotNames = (@(Get-ChildItem -LiteralPath $program -Force | Select-Object -ExpandProperty Name) | Sort-Object) -join ' '
     Want $gotNames $wantNames "$When, what is in the folder"
 }
@@ -980,7 +1005,7 @@ $cases = [ordered]@{
         New-Folder "$Work\from"; New-Folder "$Work\copy"; $name = [System.IO.Path]::GetFileName($first); Copy-Item $first "$Work\from\$name"; Copy-Item $first "$Work\copy\$name"
         $planted = "$Work\planted.exe"; $b = [System.IO.File]::ReadAllBytes((Expand-Program $first $Work)); $at = [System.Text.Encoding]::ASCII.GetString($b, 0, 512).IndexOf('DOS mode'); Want ($at -gt 0) $true 'a place to change'
         $b[$at] = 0x64; [System.IO.File]::WriteAllBytes($planted, $b); $image = (Get-FileHash $planted).Hash
-        & "$PSScriptRoot\build.ps1" -Exe $planted -Architecture $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }) -Version $one.Version -Out "$Work\planted.msi" | Out-Null
+        & "$PSScriptRoot\build.ps1" -Exe $planted -Notices (Expand-Notices $first $Work) -Architecture $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }) -Version $one.Version -Out "$Work\planted.msi" | Out-Null
         $db = New-Object OwnRMMSetup.Database "$Work\planted.msi", 1; $db.Run('UPDATE `Property` SET `Value` = ? WHERE `Property` = ''ProductCode''', @($one.Code)); $db.SetSummary(@{ 9 = (Get-PackageCode $first) }); $db.Commit(); $db.Dispose()
         Write-Fixed; Want (Invoke-Msi "/i ""$Work\from\$name"" /qn SERVERHOST=$serverHost") 0 'the installation'; Test-Source 'installed'; $before = Get-Settings
         Copy-Item "$Work\planted.msi" "$Work\from\$name" -Force
