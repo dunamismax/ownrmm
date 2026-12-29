@@ -40,11 +40,24 @@ mix of Windows 10 and Windows 11 workstations that Datto RMM and
 Kaseya manage today. It is for Windows sysadmins and small IT teams.
 
 An RMM server can run anything on every PC it manages, which makes it the best
-target on the network. **OwnRMM's goal is that a hacked server does not mean a
-hacked fleet:** each PC checks for itself that a script, an agent update or a
-weaker security policy was signed by a person, with a key the server never has.
-Those checks are designed and not built yet. Version 1.0 does not ship until a
-server made deliberately hostile fails to get past them.
+target on the network. **OwnRMM's first promise is hacked server, safe fleet
+(D-29):** in signed-script mode (the default for every new tenant), someone who
+takes over the server cannot run their own code on a managed PC, open a shell,
+replace its agent, weaken Microsoft Defender, add Defender exclusions, decline
+or hold Windows updates, weaken the Windows Update plan, or remove the agent
+remotely. Each PC verifies scripts, agent updates, weaker security policy, and
+remote removals against keys the server never holds. A standalone hostile server
+holding the live PostgreSQL 18 database and server TLS key failed all 64/64
+attacks on Windows 10, Windows 11, and Windows Server 2019
+([hostile-server proof](docs/hostile-server-proof.md)).
+
+**Limits.** This promise holds for tenants in signed-script mode while the
+offline release keys, tenant root key, operator signing keys, signing tool, and
+managed PCs remain intact. A compromised server can still read inventory and
+stored output, stop answering, withhold alerts, updates, and newer signed lists,
+deliver already-signed work until it expires, raise protection settings without
+a signature, and request restarts (bounded to 4 per 24 hours; restarting a PC
+needs no signature). See [residual risk](docs/spec/threat-model.md#6-what-remains).
 
 Four choices shape it:
 
@@ -111,13 +124,19 @@ machines.
   them to SMTP, a webhook, Discord, Slack, ntfy or Pushover.
 - **Keep a record nobody can quietly edit.** Sign-ins, enrollments, policy
   changes and script runs go into an append-only, hash-chained audit log.
+- **Survive a hacked server (signed-script mode and protection floor).** New
+  tenants start in signed-script mode by default. Operators verify each target
+  PC's code from `ownrmm-agent trust show` and sign scripts, scheduled rules,
+  protection-weakening policy exceptions, and remote agent removals locally with
+  `ownrmm-cli`. Each PC verifies signatures and enforces its own protection
+  floor before acting, refuses weakening whole, and logs refusals to the Windows
+  Event Log (Event ID `150`). Agent updates accept only manifests signed by the
+  offline release keys. Proven against a live hostile server on Windows 10,
+  Windows 11, and Windows Server 2019
+  ([hostile-server proof](docs/hostile-server-proof.md)).
 
 ### Still to build for 1.0
 
-- **Survive a hacked server.** Agent updates signed by a key kept offline.
-  Scripts signed on the operator's own PC, on by default, and checked by each
-  machine before anything runs. Policy that weakens a machine's protection
-  needs a signature too.
 - **Patch Windows in rings.** Updates go through the Windows Update Agent in
   stages: canary machines at once, standard workstations a week later, critical
   machines two weeks later or by hand. Individual updates can be approved,
@@ -125,12 +144,11 @@ machines.
   time. The person at the desk is warned before a reboot and can snooze it.
   Reports show how many days each update took to install against the target a
   tenant sets, the evidence insurers now ask for.
-- **Work with RustDesk instead of replacing it.** OwnRMM will find each
-  machine's RustDesk ID, check that it points at your own relay, and put a
-  one-click connect on every device.
-- **Watch the backups.** Duplicati job health is read on the machine, so no
-  backup passphrase is ever sent to the server.
-- **Ship it.** A Docker Compose kit and documentation for self-hosters.
+- **Complete signed self-update lab rollouts and remaining 1.0 proofs.** Live
+  signed upgrade/rollback proofs on Windows lab VMs, RustDesk launch UI lab
+  verification, and backup monitoring UI.
+- **Ship it.** A Docker Compose kit, self-hosting documentation, 500-agent load
+  test, written security review, and 30–60 day shadow run.
 
 ## Platforms
 
@@ -165,7 +183,7 @@ Each control answers one question: if an attacker gets this, what do they have?
 | An enrollment token | The chance to add machines to one site, until the token expires or runs out | Tokens are short-lived, bound to one tenant and site, and limited in uses. They cannot impersonate a machine that is already enrolled |
 | One managed machine | That machine's identity, and nothing else | Each agent makes its own Ed25519 key on the machine. There is no secret shared between agents, and a machine can be revoked at once |
 | An operator's password | Nothing yet | Sign-in needs a passkey, or a password with a one-time code, and every high-risk action needs a fresh proof within five minutes |
-| The server | Today, the ability to run commands as `SYSTEM` on managed machines | This is what 1.0 closes. The planned updater accepts only releases signed offline. Signed scripts, on by default, and a protection floor will make each machine refuse the server's own code and weaker policy. The server will still be able to read inventory and to withhold updates and alerts |
+| The server | In signed-script mode (default for new tenants): read inventory and stored output, stop answering, withhold alerts/updates/lists, raise protection, deliver already-signed work until expiry, and request restarts (up to 4 per 24 hours). Outside signed-script mode: run commands as `SYSTEM` | Each PC checks scripts, weaker Defender/Windows Update policy, and remote removals against operator keys the server never holds, refuses interactive shells, and accepts agent updates only from the offline release keys. Proven on Windows 10, 11, and Server 2019 ([hostile-server proof](docs/hostile-server-proof.md)) |
 | The server's database role | Write access to operational data within its permissions, including the job queue, and the ability to append audit entries | Existing audit entries are hash-chained and protected from edits and deletion by that role |
 | The database owner | The ability to rewrite a whole chain and make it internally consistent | The planned daily off-host anchor lets an operator detect changes to the history it covers. The current verifier checks the chain's internal consistency, and compares it with an anchor it is given |
 
@@ -187,9 +205,11 @@ Around that:
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
-None of that containment is built yet, and it will have limits when it is. The
-threat model explains them and names the test planned for each control. No
-outside security review has been made.
+Containment is built and verified against a live hostile server on Windows 10,
+Windows 11, and Windows Server 2019
+([hostile-server proof](docs/hostile-server-proof.md)), and still has explicit
+limits. The threat model explains every residual risk and assumption. No outside
+security review has been made.
 [Threat model](docs/spec/threat-model.md#6-what-remains)
 
 ## How it fits together
@@ -239,7 +259,7 @@ why containment, Windows hardening and patch evidence come first.
 | 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Built and running in the lab. Three checks are left, and they need a physical Windows machine, Windows Hello and somebody who did not write the guide to follow it. See [Phase 1](BUILD.md#phase-1--the-core-slice) |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Done: Defender policy, compliance, metrics, monitors, incidents, alert delivery, uninstall reporting, remote-access detection, and scheduled and triggered scripts |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Started: the agent scans and reports, and operators set rings and maintenance windows and approve, hold or decline updates in the console. Nothing installs yet |
-| 4 | Containment: the installer, updates signed offline, signed scripts and the protection floor. Beside it, the interactive shell, RustDesk and backup monitoring | Started, beside Phase 3: the rules for signed scripts and for the shell are written, operators sign a script, or a rule once for all its runs, with a tool on their own PC, and can take the signature back, and a machine that was told whose signatures to trust runs only what they signed. This is not yet protection against a hacked server: other ways in are still open, and the tests with a hostile server come at the end of the phase. The installer package is built and tested in the lab: on single machines, through Group Policy, and as the job of a stand-in for another management tool. Windows builds are not code-signed, and there is no plan to change that before 1.0 |
+| 4 | Containment: the installer, updates signed offline, signed scripts and the protection floor. Beside it, the interactive shell, RustDesk and backup monitoring | Core containment proven on Windows 10, 11, and Server 2019: signed scripts by default, target-PC verification, the protection floor, and the 64-attack hostile-server proof all passed ([proof](docs/hostile-server-proof.md)). The MSI installer and production release signing keys are in place; live signed self-update rollouts, RustDesk lab launch, backup UI, and a few pre-1.0 Windows proofs remain |
 | 5 | The public kit: the Docker Compose kit and the documentation site | Not started. It is built during the run of Phase 6 |
 | 6 | Proof: a hostile server, 500 simulated agents, a security audit, and a 30 to 60 day run beside the tools it replaces, then `v1.0.0` | Not started |
 | After 1.0 | [The road to 2.0](#after-10-the-road-to-20), six `1.x` releases | After `v1.0.0` |

@@ -40,10 +40,20 @@ for (const colorScheme of ['light', 'dark'] as const) {
 				await expect(page.getByRole('heading', { level: 2, name })).toBeVisible();
 			}
 			await expect(page.getByText('There is nothing to install yet.')).toBeVisible();
-			// The containment promise is a goal until the hostile-server tests pass (D-29), and the page
-			// says so where it states the goal and where it explains the plan.
-			await expect(page.getByText('are designed, not built yet')).toBeVisible();
-			await expect(page.getByText('Planned for 1.0, not built yet')).toBeVisible();
+			// The containment promise (D-29) is stated with its explicit limits and links to the dated
+			// hostile-server proof on Windows 10, Windows 11, and Windows Server 2019.
+			await expect(
+				page.getByText(
+					'Proven against a live hostile server on Windows 10, Windows 11, and Windows Server 2019'
+				)
+			).toBeVisible();
+			await expect(page.getByText('Built and proven in the lab (D-29)')).toBeVisible();
+			await expect(
+				page.getByRole('link', { name: 'Read the dated hostile-server proof' })
+			).toHaveAttribute(
+				'href',
+				'https://github.com/dunamismax/ownrmm/blob/main/docs/hostile-server-proof.md'
+			);
 			// A link to the site names its one origin, and its preview is the site's own social card.
 			await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
 				'href',

@@ -6,7 +6,7 @@
 	const origin = 'https://ownrmm.com';
 	const title = 'OwnRMM: self-hosted RMM for Windows';
 	const description =
-		'Open-source remote monitoring and management for Windows that you host yourself. The goal: a hacked server must not mean hacked PCs. See what works today and what is left before 1.0.';
+		'Open-source remote monitoring and management for Windows that you host yourself. Hacked server, safe fleet: each PC checks scripts, updates and weaker security policy against keys the server never holds.';
 
 	const icons = {
 		external: 'M5 19 19 5M6 5h13v13',
@@ -95,22 +95,22 @@
 		},
 		{
 			name: 'The server itself',
-			text: 'Today, the ability to run commands as SYSTEM on every managed PC. This is the hole version 1.0 has to close.',
+			text: 'In signed-script mode (on by default for new tenants), it cannot run its own code, open a shell, replace the agent, weaken Defender, add exclusions, decline updates or remove the agent. It can still read inventory, stop answering, hold back alerts and updates, raise protection, and request restarts (up to 4 per 24 hours).',
 			open: true
 		}
 	];
 	const signing = [
 		{
 			name: 'You sign',
-			text: 'A small tool on your own PC will show you the whole script and its targets, then sign them with a key the server never sees.'
+			text: 'A small tool on your own PC shows you the whole script, its verified targets, or any protection exception, then signs them with a key the server never sees.'
 		},
 		{
 			name: 'The server delivers',
-			text: 'It will be able to hold a signed script back, but not to write one, change one or aim it at another machine.'
+			text: 'It can hold signed work back, but cannot write a script, alter parameters, swap a target PC, or push weaker security policy without a signature.'
 		},
 		{
 			name: 'Each PC checks',
-			text: 'The agent will verify the signature, the target and the end date before anything runs, and refuse the rest.'
+			text: 'The agent verifies the signature, target, expiry, and protection floor before acting, refuses the rest, and logs policy refusals to the Windows event log.'
 		}
 	];
 	const questions = [
@@ -215,11 +215,13 @@
 			</h1>
 			<p>
 				Open-source remote monitoring and management that you host yourself. An RMM server can run
-				anything on every PC it manages. The goal here is that taking over the server is not enough
-				to take over the PCs.
+				anything on every PC it manages. With OwnRMM, a hacked server does not mean a hacked fleet:
+				each PC checks scripts, agent updates, and weaker security policy against keys the server
+				never holds.
 			</p>
 			<p class="note">
-				The checks that will enforce this are designed, not built yet. They come before version 1.0.
+				Proven against a live hostile server on Windows 10, Windows 11, and Windows Server 2019
+				(64/64 attacks refused on each), with clear limits. Pre-1.0 builds are for lab machines.
 			</p>
 			<div class="actions">
 				<a class="button primary" href={github}>{@render icon('branch')} View on GitHub</a>
@@ -330,8 +332,8 @@
 				</dl>
 			</div>
 			<div class="plan">
-				<p class="eyebrow">Planned for 1.0, not built yet</p>
-				<h3>How a hacked server will be stopped</h3>
+				<p class="eyebrow">Built and proven in the lab (D-29)</p>
+				<h3>How a hacked server is stopped</h3>
 				<ol>
 					{#each signing as step (step.name)}
 						<li>
@@ -341,10 +343,15 @@
 					{/each}
 				</ol>
 				<p class="lead">
-					Agent updates, and any setting that weakens a PC’s protection, will need a signature too.
-					There will be limits: a hacked server could still read inventory, stop answering, and hold
-					back alerts and updates.
+					Agent updates need an offline release key, and weakening Defender, adding exclusions,
+					declining updates, or removing the agent remotely needs an operator signature too. Limits
+					apply: this holds in signed-script mode while signing keys, the signing tool, and the PC
+					stay intact; a compromised server can still read inventory, stop answering, withhold
+					alerts and updates, raise protection, and request restarts (bounded to 4 per 24 hours).
 				</p>
+				<a class="text-link" href="{github}/blob/main/docs/hostile-server-proof.md">
+					Read the dated hostile-server proof {@render icon('external')}
+				</a>
 			</div>
 		</div>
 	</section>
@@ -383,9 +390,12 @@
 			<section id="status">
 				<h2>Project status</h2>
 				<p>
-					<strong>There is nothing to install yet.</strong> Inventory, scripts, alerts and Defender
-					enforcement <a href="#today">work in the lab</a>. The agent can report missing Windows
-					updates; installing them in rings comes next.
+					<strong>There is nothing to install yet.</strong> Inventory, scripts, alerts, Defender
+					enforcement, signed-script mode, and the protection floor
+					<a href="#today">work in the lab</a>
+					and passed the
+					<a href="{github}/blob/main/docs/hostile-server-proof.md">hostile-server proof</a>
+					on Windows 10, Windows 11, and Windows Server 2019.
 				</p>
 			</section>
 			<section id="does">
@@ -395,13 +405,12 @@
 						Windows updates in staged rings, with approvals, maintenance windows, reboot notices and
 						patch timing reports.
 					</li>
+					<li>Signed agent self-update rollout proofs and remaining Windows lab verifications.</li>
+					<li>RustDesk launch and backup job monitoring UI.</li>
 					<li>
-						Signed scripts, on by default, and agent updates that need a signature from an offline
-						key.
+						A Docker Compose kit, self-hosting documentation, load test, security audit, and shadow
+						run.
 					</li>
-					<li>Machines that refuse weaker security policy unless a person signed it.</li>
-					<li>RustDesk launch and backup job monitoring.</li>
-					<li>A Docker Compose kit and documentation for self-hosters.</li>
 				</ul>
 			</section>
 			<section id="after">

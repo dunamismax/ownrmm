@@ -2,7 +2,7 @@
 
 How an operator signs a script, so that a PC can tell that a person wanted it to run and not only the server. The rules behind this guide are in [spec/signed-intent.md](spec/signed-intent.md).
 
-> **Where this stands (2026-12-24).** In **signed-script mode** a PC runs only what an operator has signed. The PC checks each script itself, right before it starts it: who signed, for which PC, exactly which script and parameters, until when, and that the signature was not used before. **This is not yet protection against a server that was taken over.** Whoever holds the server can still weaken the PC's protection with a policy, for example, and no test with a hostile server has passed yet. That follows, step by step. A rule, which runs a script by itself, is [signed once for many runs](#sign-a-rule). There is no release to download yet either: the tool and the agent are built from this repository.
+> **Where this stands (2026-12-29).** In **signed-script mode** (the default for every new tenant, `D-13`), a PC checks each script, each protection-weakening policy exception, and each remote agent removal against keys the server never holds, and accepts agent updates only from the offline release keys (`D-12`). A standalone hostile server holding the live PostgreSQL 18 database and server TLS key failed all 64 attacks across 7 categories on Windows 10, Windows 11, and Windows Server 2019 ([hostile-server proof](hostile-server-proof.md)), with explicit limits ([threat model §6](spec/threat-model.md#6-what-remains), including `Q-156` restarts). A rule, which runs a script by itself, is [signed once for many runs](#sign-a-rule). There is no public 1.0 release yet: lab builds come from this repository.
 
 **Your first time?** Do these three parts in order: [set up a tenant](#set-up-a-tenant), steps 1 to 5; put one PC into signed-script mode ([a new one](../installer/windows/msi/README.md), or [one that has the agent](#bring-pcs-that-are-enrolled-already-into-signed-script-mode)); and [sign a script](#sign-a-script). Allow half an hour. If you follow this guide as a test of it, use the [record of the walkthrough](lab-walkthrough.md#step-8--sign-a-script-and-time-it-r-17), and write the times down as you go.
 
@@ -179,6 +179,16 @@ A PC that is not in the mode checks nothing. And as said at the top, a signature
 | You signed a rule with the same script or the same name before, and this one does not replace it | Did somebody make the rule anew? Delete the old one. If nobody did, stop: a server that was taken over could have made up a second one |
 | When you signed this rule before, something else set it off | Make sure that this is the rule you mean |
 | The tenant's list of keys ends before this signature | Nothing now. The rule runs nowhere after the list has ended, until the root holder signs a new one |
+
+## Sign protection exceptions and remote removal
+
+In signed-script mode, every PC keeps a **protection floor** ([spec/protection-floor.md](spec/protection-floor.md)). Raising protection needs no signature. Weakening Microsoft Defender, adding Defender exclusions, declining or holding Windows updates, changing the Windows Update plan, or removing the agent remotely requires a signature from an operator key on the tenant's key list:
+
+- **Tenant protection exceptions list (`ownrmm-cli signing exceptions [<file>]`):** signs the tenant's whole exceptions list (used when a tenant, site, ring, or tag policy weakens protection). The tool shows every added, unchanged, and removed item compared with the verified current list, proposes a 365-day expiry (up to 400 days), writes a local copy, and submits it with a console code (or reads `<file>` offline).
+- **Single-PC protection exception (`ownrmm-cli signing pc-exception [<file>]`):** signs a single-use exception bound to one PC (for an exception that must not be reusable across the tenant, or to resolve a `below_floor` refusal on one PC). Verifies the target PC against `verified-pcs.json` (or its `Pin code` from `ownrmm-agent trust show`) before signing.
+- **Remote agent removal (`ownrmm-cli signing remove-agent [<file>]`):** signs a single-use remote uninstall statement (`PF-23`) bound to one PC and its `request_id`. Verifies the target PC against `verified-pcs.json` before signing; the PC never leaves signed-script mode to uninstall.
+
+Unused per-PC protection exceptions and remote removal statements can be withdrawn with `ownrmm-cli signing take-back`.
 
 ## Take back a signature
 
