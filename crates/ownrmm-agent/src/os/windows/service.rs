@@ -37,19 +37,21 @@ use windows_sys::Win32::Foundation::{
     ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
     GENERIC_WRITE, GetLastError, NO_ERROR,
 };
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RegFlushKey, RegOpenKeyExW};
 use windows_sys::Win32::System::Services::{
-    ChangeServiceConfig2W, ControlService, CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
-    QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW, QueryServiceStatusEx,
+    ChangeServiceConfig2W, ChangeServiceConfigW, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
+    OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW, QueryServiceStatusEx,
     RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
     SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_SHUTDOWN,
-    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION,
     SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
     SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
-    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING,
-    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_USER_DEFINED_CONTROL, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-    StartServiceCtrlDispatcherW, StartServiceW,
+    SERVICE_DESCRIPTIONW, SERVICE_DISABLED, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
+    SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+    SERVICE_USER_DEFINED_CONTROL, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+    StartServiceW,
 };
 
 use super::acl::{
@@ -60,10 +62,11 @@ use super::dpapi::WindowsDpapiKeyCustody;
 use super::driver::{ServiceSignal, WindowsAgentDriver, WindowsMonotonicClock};
 use super::handle::{OwnedScHandle, to_wide_null, wide_ptr_to_string};
 use super::own_folder;
+use super::registry::OwnedHkey;
 use super::storage::WindowsStorage;
 use super::terminal::ConPtyHost;
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
-use crate::os::msi_setup::{Asked, plan_trust};
+use crate::os::msi_setup::{Asked, classify_service_command, plan_trust};
 use crate::os::service_path::{format_quoted_service_command, verify_quoted_service_command};
 use crate::os::throttle::{RestartThrottle, ThrottleConfig};
 
@@ -281,7 +284,25 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
     query_service_config_handle(svc.raw())
 }
 
-/// Checks the service that Windows Installer registered and sets its restart rules (`PK-12`).
+/// Flushes `HKLM\SYSTEM\CurrentControlSet\Services` to disk so a retargeted service path or fail-closed disable
+/// survives an immediate power cut (`PK-18`, items 2–3).
+fn flush_services_registry() {
+    let Ok(key_w) = to_wide_null(r"SYSTEM\CurrentControlSet\Services") else { return };
+    let mut raw = ptr::null_mut();
+    // SAFETY: `key_w` is NUL-terminated; `OwnedHkey` closes `raw` on drop.
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_w.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut raw) } == 0
+        && !raw.is_null()
+    {
+        let handle = OwnedHkey::new(raw);
+        // SAFETY: `handle` is a valid open registry key handle.
+        unsafe {
+            let _ = RegFlushKey(handle.raw());
+        }
+    }
+}
+
+/// Checks the service that Windows Installer registered, retargets it from `ownrmm-agent.rollback.exe` back to
+/// `ownrmm-agent.exe` if needed, and sets its restart rules (`PK-12`).
 ///
 /// The package's own tables register it, so that a rollback takes it back. They cannot set the restart rules reliably.
 ///
@@ -289,19 +310,170 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
 ///
 /// What is wrong with the registration. Nothing is changed then.
 pub fn tune_registered_service(service_name: &str, exe_path: &Path) -> Result<(), String> {
-    let exe = exe_path.to_str().ok_or_else(|| "executable path must be valid UTF-8".to_owned())?;
-    let expected = format_quoted_service_command(exe, None).map_err(|e| e.to_string())?;
+    retarget_and_tune_registered_service(service_name, exe_path, exe_path)
+}
+
+/// Verifies that `service_name` is registered for OwnRMM inside `canonical_exe`'s folder (`ownrmm-agent.exe` or
+/// `ownrmm-agent.rollback.exe`, `LocalSystem`, `SERVICE_WIN32_OWN_PROCESS`, `SERVICE_AUTO_START`, no `--state-dir`),
+/// updates `lpBinaryPathName` to the strictly quoted `target_exe` when needed (`TM-39`), verifies read-back, flushes
+/// SCM, and configures description and restart rules (`PK-12`, `PK-17`, `PK-18` item 3).
+///
+/// # Errors
+///
+/// Returns an error without modifying SCM if custody, current registration, or read-back verification fails.
+pub fn retarget_and_tune_registered_service(
+    service_name: &str,
+    canonical_exe: &Path,
+    target_exe: &Path,
+) -> Result<(), String> {
+    verify_path_custody(target_exe, AclPolicy::ProgramBinary, true)
+        .map_err(|e| format!("target service binary custody check failed: {e}"))?;
+    let canonical_str = canonical_exe.to_str().ok_or_else(|| "canonical path must be valid UTF-8".to_owned())?;
+    let target_str = target_exe.to_str().ok_or_else(|| "target path must be valid UTF-8".to_owned())?;
+    let expected = format_quoted_service_command(target_str, None).map_err(|e| e.to_string())?;
+    verify_quoted_service_command(&expected).map_err(|e| e.to_string())?;
+    if classify_service_command(&expected, canonical_str, false).is_none() {
+        return Err("target service path is not an allowed program in the agent folder".to_owned());
+    }
+
     let scm = open_scm(SC_MANAGER_CONNECT)?;
     let svc = open_service(scm.raw(), service_name, SERVICE_ALL_ACCESS)?;
     let info = query_service_config_handle(svc.raw())?;
-    if !info.binary_path_name.trim_end().eq_ignore_ascii_case(&expected)
+    if classify_service_command(&info.binary_path_name, canonical_str, false).is_none()
         || !info.service_start_name.eq_ignore_ascii_case("LocalSystem")
         || info.service_type != SERVICE_WIN32_OWN_PROCESS
         || info.start_type != SERVICE_AUTO_START
     {
         return Err("the service is registered with another program, account or start type".to_owned());
     }
+    if !info.binary_path_name.trim_end().eq_ignore_ascii_case(&expected) {
+        let wide = to_wide_null(&expected).map_err(|e| e.to_owned())?;
+        // SAFETY: `svc` has `SERVICE_ALL_ACCESS` and `wide` is NUL-terminated UTF-16.
+        if unsafe {
+            ChangeServiceConfigW(
+                svc.raw(),
+                SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE,
+                wide.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+            )
+        } == 0
+        {
+            // SAFETY: thread-local error code.
+            return Err(format!("ChangeServiceConfigW(BinaryPathName) failed: Win32 error {}", unsafe {
+                GetLastError()
+            }));
+        }
+        flush_services_registry();
+        let after = query_service_config_handle(svc.raw())?;
+        if !after.binary_path_name.trim_end().eq_ignore_ascii_case(&expected) {
+            return Err("service binary path did not match expected value after retargeting".to_owned());
+        }
+    }
     configure_service_metadata_and_recovery(svc.raw())
+}
+
+/// Retargets an OwnRMM service between `ownrmm-agent.rollback.exe` and `ownrmm-agent.exe` inside `canonical_exe`'s
+/// folder, preserving any existing `--state-dir`, verifying read-back, and flushing SCM (`PK-18` item 3).
+///
+/// Returns `Ok(true)` if `lpBinaryPathName` was changed, or `Ok(false)` if it already matched `target_exe`.
+///
+/// # Errors
+///
+/// Returns an error if custody fails, the registered service is not an OwnRMM service in `canonical_exe`'s folder,
+/// or SCM rejects/fails read-back of the update.
+pub fn retarget_service_preserving_state_dir(
+    service_name: &str,
+    canonical_exe: &Path,
+    target_exe: &Path,
+) -> Result<bool, String> {
+    verify_path_custody(target_exe, AclPolicy::ProgramBinary, true)
+        .map_err(|e| format!("target service binary custody check failed: {e}"))?;
+    let canonical_str = canonical_exe.to_str().ok_or_else(|| "canonical path must be valid UTF-8".to_owned())?;
+    let target_str = target_exe.to_str().ok_or_else(|| "target path must be valid UTF-8".to_owned())?;
+
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = open_service(scm.raw(), service_name, SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG)?;
+    let info = query_service_config_handle(svc.raw())?;
+    if !info.service_start_name.eq_ignore_ascii_case("LocalSystem") || info.service_type != SERVICE_WIN32_OWN_PROCESS {
+        return Err("the service is registered with another account or service type".to_owned());
+    }
+    let Some(current) = classify_service_command(&info.binary_path_name, canonical_str, true) else {
+        return Err("the service is registered with another program".to_owned());
+    };
+    let expected =
+        format_quoted_service_command(target_str, current.state_dir.as_deref()).map_err(|e| e.to_string())?;
+    verify_quoted_service_command(&expected).map_err(|e| e.to_string())?;
+    if classify_service_command(&expected, canonical_str, true).is_none() {
+        return Err("target service path is not an allowed program in the agent folder".to_owned());
+    }
+    if info.binary_path_name.trim_end().eq_ignore_ascii_case(&expected) {
+        return Ok(false);
+    }
+
+    let wide = to_wide_null(&expected).map_err(|e| e.to_owned())?;
+    // SAFETY: `svc` has `SERVICE_CHANGE_CONFIG` and `wide` is NUL-terminated UTF-16.
+    if unsafe {
+        ChangeServiceConfigW(
+            svc.raw(),
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            wide.as_ptr(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        )
+    } == 0
+    {
+        // SAFETY: thread-local error code.
+        return Err(format!("ChangeServiceConfigW(BinaryPathName) failed: Win32 error {}", unsafe { GetLastError() }));
+    }
+    flush_services_registry();
+    let after = query_service_config_handle(svc.raw())?;
+    if !after.binary_path_name.trim_end().eq_ignore_ascii_case(&expected) {
+        return Err("service binary path did not match expected value after retargeting".to_owned());
+    }
+    Ok(true)
+}
+
+/// Disables `service_name` in SCM (`SERVICE_DISABLED`) and flushes the services key so Windows Installer's
+/// `StopServices` rollback cannot start the wrong pre-cutoff program when `KeptRestore::Unresolved` fails closed
+/// (`PK-18`, item 6).
+pub fn disable_service_for_fail_closed(service_name: &str) -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = open_service(scm.raw(), service_name, SERVICE_CHANGE_CONFIG)?;
+    // SAFETY: `svc` has `SERVICE_CHANGE_CONFIG`.
+    if unsafe {
+        ChangeServiceConfigW(
+            svc.raw(),
+            SERVICE_NO_CHANGE,
+            SERVICE_DISABLED,
+            SERVICE_NO_CHANGE,
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        )
+    } == 0
+    {
+        // SAFETY: thread-local error code.
+        return Err(format!("ChangeServiceConfigW(DISABLED) failed: Win32 error {}", unsafe { GetLastError() }));
+    }
+    flush_services_registry();
+    Ok(())
 }
 
 fn open_install_storage(state_dir: &Path, check_ancestors_admin_only: bool) -> Result<WindowsStorage, String> {
@@ -963,6 +1135,12 @@ fn run_service_body(
     verify_path_custody(&exe_path, AclPolicy::ProgramBinary, true)?;
     // The package's last action has done this. An installation that was taken back has undone it (`PK-38`).
     let _ = super::msi::forget_source();
+    // Reconcile SCM `ImagePath` back to `ownrmm-agent.exe` after a reboot restored it, or clean up leftover
+    // `ownrmm-agent.rollback.exe` once running from `ownrmm-agent.exe` (`PK-18`, item 3). If boot-time Windows
+    // Installer activity or a pending rename defers this, retry periodically in the loop below.
+    let mut rollback_reconciled = super::msi::reconcile_service_program(&cfg.service_name, &exe_path);
+    let mut last_reconcile_attempt_ms = WindowsMonotonicClock.now_ms();
+    let reconcile_exe = exe_path.clone();
 
     // 2. Open custody-verified protected storage, logs dir, and SYSTEM-only DPAPI key custody (`TM-39`, `D-11`).
     let storage = WindowsStorage::for_service(cfg.state_dir.clone())
@@ -1084,8 +1262,13 @@ fn run_service_body(
     let mut remotely_uninstalled = false;
     driver.look_at_capabilities();
     while !signal.is_shutdown_requested() {
+        let now_ms = mono.now_ms();
+        if !rollback_reconciled && now_ms.saturating_sub(last_reconcile_attempt_ms) >= 30_000 {
+            last_reconcile_attempt_ms = now_ms;
+            rollback_reconciled = super::msi::reconcile_service_program(&cfg.service_name, &reconcile_exe);
+        }
         if let Some(throttle) = &mut throttle {
-            throttle.maybe_mark_healthy(mono.now_ms(), &storage, &OsRandom);
+            throttle.maybe_mark_healthy(now_ms, &storage, &OsRandom);
         }
         match agent.step(&mut driver, &mut transport) {
             ownrmm_agent_core::agent::LoopStep::Shutdown => break,

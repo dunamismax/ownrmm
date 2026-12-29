@@ -65,7 +65,8 @@ use super::service::{query_service_config, query_service_current_state, wake_ser
 use super::storage::WindowsStorage;
 use super::uninstall::resolve_state_dir;
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
-use crate::os::recovery_command::update_folder;
+use crate::os::msi_setup::{ROLLBACK_PROGRAM_FILE, classify_service_command};
+use crate::os::recovery_command::{PROGRAM_FILE, update_folder};
 use crate::os::service_path::verify_quoted_service_command;
 use crate::os::update_local;
 
@@ -482,8 +483,24 @@ impl WindowsUpdates {
         })
     }
 
+    /// Canonical program path in the agent folder: maps `ownrmm-agent.rollback.exe` back to `ownrmm-agent.exe` while
+    /// keeping custom test binary names unchanged (`PK-18`, item 3).
+    fn canonical_program(&self) -> PathBuf {
+        if self
+            .program
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|n| n.eq_ignore_ascii_case(ROLLBACK_PROGRAM_FILE))
+        {
+            self.program.with_file_name(PROGRAM_FILE)
+        } else {
+            self.program.clone()
+        }
+    }
+
     fn place(&self) -> Result<WindowsPlace, String> {
-        WindowsPlace::open(&self.program, &self.folder, &self.service, &self.state_dir, None)
+        let canonical = self.canonical_program();
+        WindowsPlace::open(&canonical, &self.folder, &self.service, &self.state_dir, None)
     }
 
     fn is_there(&self) -> bool {
@@ -620,11 +637,23 @@ impl UpdateBackend for WindowsUpdates {
 
     fn hand_over(&mut self, manifest: &ReleaseManifest) -> Result<(), UpdateFailure> {
         let unprepared = |_| UpdateFailure::NotPrepared;
-        // What the agent's service starts has to be what is exchanged (`UP-12`, item 4).
+        // What the agent's service starts has to be what is exchanged (`UP-12`, item 4; `PK-18`, item 3).
+        // Accept `ownrmm-agent.exe` or `ownrmm-agent.rollback.exe` in the same folder, and fail closed if any
+        // `PendingFileRenameOperations` / `PendingFileRenameOperations2` entry still references canonical
+        // `ownrmm-agent.exe` so `OwnRMMRecovery` never drops a pending deferred way back before swapping.
+        let canonical = self.canonical_program();
         let registered = query_service_config(&self.service).map_err(unprepared)?;
-        let registered =
+        let parsed =
             verify_quoted_service_command(&registered.binary_path_name).map_err(|_| UpdateFailure::NotPrepared)?;
-        if !self.program.to_str().is_some_and(|program| program.eq_ignore_ascii_case(&registered.exe_path)) {
+        let matches_program =
+            self.program.to_str().is_some_and(|program| program.eq_ignore_ascii_case(&parsed.exe_path))
+                || canonical
+                    .to_str()
+                    .is_some_and(|c| classify_service_command(&registered.binary_path_name, c, true).is_some());
+        if !matches_program {
+            return Err(UpdateFailure::NotPrepared);
+        }
+        if !matches!(super::msi::has_any_pending_for(&canonical), Ok(false)) {
             return Err(UpdateFailure::NotPrepared);
         }
         let mut place = self.place().map_err(unprepared)?;
@@ -698,8 +727,11 @@ pub fn show(service_name: &str, state_dir: Option<&Path>, version: Version) -> R
 /// The update folder of the agent that is installed here.
 fn place_of(service_name: &str, state_dir: Option<&Path>) -> Result<WindowsPlace, String> {
     let registered = query_service_config(service_name)?;
-    let program = verify_quoted_service_command(&registered.binary_path_name).map_err(|error| error.to_string())?;
-    let program = PathBuf::from(program.exe_path);
+    let parsed = verify_quoted_service_command(&registered.binary_path_name).map_err(|error| error.to_string())?;
+    let mut program = PathBuf::from(parsed.exe_path);
+    if program.file_name().and_then(OsStr::to_str).is_some_and(|n| n.eq_ignore_ascii_case(ROLLBACK_PROGRAM_FILE)) {
+        program = program.with_file_name(PROGRAM_FILE);
+    }
     let folder = update_folder(&program).filter(|folder| folder.exists()).ok_or("there is no update folder")?;
     WindowsPlace::open(&program, &folder, service_name, &resolve_state_dir(service_name, state_dir), None)
 }

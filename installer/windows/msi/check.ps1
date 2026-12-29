@@ -50,9 +50,10 @@ $actions = @(
     'StopNewer|19||*|NEWERFOUND'
     "SetRemovalProgram|51|RemovalProgram|[ProgramFiles64Folder]OwnRMM\removal\ownrmm-agent.exe|$removing"
     "SetCommandProgram|51|CommandProgram|[System64Folder]cmd.exe|$removing"
-    'UndoRemoval|3346|agent|msi undo-removal|Installed'
+    'UndoRemoval|3346|agent|msi undo-removal --before-stop 1|Installed'
     "PrepareRemoval|3154|agent|msi prepare-removal|$removing"
     "MakeRoomEarly|3346|agent|msi make-room --image $image|OLDERFOUND"
+    "DropRepairSchedule|3346|agent|msi drop-repair-schedule --image $image|$repairing"
     "MakeRoom|3346|agent|msi make-room --image $image|OLDERFOUND OR ($repairing)"
     "UndoConfigure|3346|agent|msi undo --stop 1 --older ""[OLDERFOUND]"" --image $image|NOT Installed"
     "UndoRepair|3346|agent|msi undo --stop 0 --older """" --image $image|$repairing"
@@ -65,7 +66,7 @@ $actions = @(
     ('DeleteRemovalProgram|3698|CommandProgram|/d /e:on /c cd /d "[ProgramFiles64Folder]" && for /l %i in (1,1,15) do @(for /l %j in (1,1,60) do @if exist OwnRMM\removal del /f /q OwnRMM\removal\ownrmm-agent.exe & rd OwnRMM\removal) & rd OwnRMM & if exist OwnRMM [System64Folder]ping.exe -n 2 127.0.0.1|' + $removing)
 )
 # Each has to come before the next.
-$order = 'NeverRestart KeepRollback ForgetOlder ForgetNewer AlwaysReplace AllAgain StopBoth CostInitialize CostFinalize InstallValidate StopNoRollback SetRemovalProgram SetCommandProgram InstallInitialize FindRelatedProducts StopNewer RemoveExistingProducts UndoRemoval PrepareRemoval StopServices DeleteServices RemoveFiles MakeRoomEarly InstallFiles MakeRoom InstallServices UndoConfigure UndoRepair Configure ConfigureRepair PublishProduct Start Commit CommitRepair FinishRemoval DeleteRemovalProgram InstallFinalize'
+$order = 'NeverRestart KeepRollback ForgetOlder ForgetNewer AlwaysReplace AllAgain StopBoth CostInitialize CostFinalize InstallValidate StopNoRollback SetRemovalProgram SetCommandProgram InstallInitialize FindRelatedProducts StopNewer RemoveExistingProducts StopServices UndoRemoval PrepareRemoval DeleteServices RemoveFiles MakeRoomEarly DropRepairSchedule InstallFiles MakeRoom InstallServices UndoConfigure UndoRepair Configure ConfigureRepair PublishProduct Start Commit CommitRepair FinishRemoval DeleteRemovalProgram InstallFinalize'
 
 function Find-Faults([string]$Path) {
     $faults = New-Object System.Collections.Generic.List[string]
@@ -173,7 +174,11 @@ try {
             'a commit action that can fail' = 'UPDATE `CustomAction` SET `Type` = 3602 WHERE `Action` = ''Commit'''
             'one more action' = 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''More'', 3090, ''agent'', ''probe'')'
             'a rollback that comes too late' = 'UPDATE `InstallExecuteSequence` SET `Sequence` = 5825 WHERE `Action` = ''UndoConfigure'''
-            'a way back that is not made free' = 'UPDATE `InstallExecuteSequence` SET `Sequence` = 3995 WHERE `Action` = ''MakeRoom'''
+            'an undo-removal that runs after StopServices rollback' = 'UPDATE `InstallExecuteSequence` SET `Sequence` = 1850 WHERE `Action` = ''UndoRemoval'''
+            'an undo-removal that runs before DeleteServices rollback' = 'UPDATE `InstallExecuteSequence` SET `Sequence` = 2050 WHERE `Action` = ''UndoRemoval'''
+            'a repair schedule drop missing' = 'DELETE FROM `InstallExecuteSequence` WHERE `Action` = ''DropRepairSchedule'''
+            'a repair schedule drop that runs after InstallFiles' = 'UPDATE `InstallExecuteSequence` SET `Sequence` = 4002 WHERE `Action` = ''DropRepairSchedule'''
+            'a way back that is not made free' = 'UPDATE `InstallExecuteSequence` SET `Sequence` = 3997 WHERE `Action` = ''MakeRoom'''
             'a start that comes too early' = 'UPDATE `InstallExecuteSequence` SET `Sequence` = 5900 WHERE `Action` = ''Start'''
             'a removal that also runs in an upgrade' = 'UPDATE `InstallExecuteSequence` SET `Condition` = ''REMOVE="ALL"'' WHERE `Action` = ''FinishRemoval'''
             'a service that an upgrade deletes' = 'UPDATE `InstallExecuteSequence` SET `Condition` = '''' WHERE `Action` = ''DeleteServices'''

@@ -55,13 +55,40 @@ public sealed class Setup
     [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern int MsiEnableLogW(int mode, string file, int attributes);
     [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern IntPtr MsiSetExternalUIW(Handler handler, int filter, IntPtr context);
     Thread thread; Handler keep; volatile bool cancel; int result = -1;
+    System.IO.FileStream held;
     // Installs a package or, with remove, removes a product, and can be cancelled as a person does it in the window.
     public static Setup Start(string what, string line, bool remove, string log)
+    {
+        return StartWatching(what, line, remove, log, null, null);
+    }
+    // Same as Start, and when watchPath's SHA-256 equals watchHash during Windows Installer callbacks (e.g. inside
+    // InstallFiles), opens watchPath with FileShare.Read (blocking deletion/rename) and cancels immediately (Q-246).
+    public static Setup StartWatching(string what, string line, bool remove, string log, string watchPath, string watchHash)
     {
         Setup s = new Setup();
         s.thread = new Thread(delegate()
         {
-            s.keep = delegate(IntPtr c, uint t, IntPtr m) { return s.cancel ? 2 : 0; };
+            s.keep = delegate(IntPtr c, uint t, IntPtr m)
+            {
+                if (!s.cancel && watchPath != null && watchHash != null && s.held == null)
+                {
+                    try
+                    {
+                        using (System.IO.FileStream probe = new System.IO.FileStream(watchPath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete))
+                        using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                        {
+                            string got = BitConverter.ToString(sha.ComputeHash(probe)).Replace("-", "").ToLowerInvariant();
+                            if (got == watchHash)
+                            {
+                                s.held = new System.IO.FileStream(watchPath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read);
+                                s.cancel = true;
+                            }
+                        }
+                    }
+                    catch (Exception) { }
+                }
+                return s.cancel ? 2 : 0;
+            };
             MsiSetInternalUI(2, IntPtr.Zero);
             MsiEnableLogW(0x3FFF, log, 0);
             MsiSetExternalUIW(s.keep, 0x1F7F, IntPtr.Zero);
@@ -74,6 +101,8 @@ public sealed class Setup
     }
     public void Cancel() { cancel = true; }
     public bool Ended { get { return !thread.IsAlive; } }
+    public bool Held { get { return held != null; } }
+    public void ReleaseHold() { if (held != null) { held.Dispose(); held = null; } }
     public int Wait() { if (!thread.Join(300000)) { throw new TimeoutException("The installation did not end."); } return result; }
 }
 // The clock that nobody can set (UP-17).
@@ -268,13 +297,16 @@ function Wait-Hold($Setup) { Wait-Until { (Test-Path "$Work\waiting") -or $Setup
 function Continue-Setup { $null = New-Item -ItemType File -Path "$Work\go" -Force }
 
 # Takes an installation back that waits at its hold, while the program in place is held open so that nobody may delete it.
-function Undo-Held($Run, [int]$Seconds) {
+# With -KeepHeld, returns the open FileStream handle so the caller can assert immediate rollback and follow-up retries
+# while the replacement stays locked (Q-246).
+function Undo-Held($Run, [int]$Seconds, [switch]$KeepHeld) {
     Wait-Hold $Run; $held = $(if ($Seconds) { [System.IO.File]::Open($exe, 'Open', 'Read', 'Read') })
     try {
         $Run.Cancel(); Continue-Setup; $until = [DateTime]::UtcNow.AddSeconds($Seconds)
         while (-not $Run.Ended -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 100 }
+        Want $Run.Wait() 1602 "held for $Seconds s, the end"
+        if ($KeepHeld) { $out = $held; $held = $null; return $out }
     } finally { if ($held) { $held.Dispose() } }
-    Want $Run.Wait() 1602 "held for $Seconds s, the end"
 }
 # The first package, which waits at one place when it repairs.
 function New-Repair([int]$At) {
@@ -388,20 +420,47 @@ function Test-Clean($Which, [string]$When) {
     Test-Agent $Which $When; Want (Get-Scheduled) '' "$When, nothing is scheduled"
     Want ((Get-ChildItem -LiteralPath $program -Force).Name -join ' ') 'ownrmm-agent.exe' "$When, what is in the folder"
 }
-# The program of a failed installation is still there and runs. The other one takes its place at the next restart.
+# The held replacement still occupies ownrmm-agent.exe until the next restart (or unlocked retry), while the previous
+# agent is ALREADY running immediately from ownrmm-agent.rollback.exe with its protection, restart rules, and PK-18
+# deferred fallback intact (PK-17, PK-18 item 3, Q-246).
 function Test-Waiting($Here, $Waiting, [string]$When) {
     $plain = { param($Name) $Name -replace '^[^\\]*\\\?\?\\' }
-    Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $Here.Image "$When, the program"; Want (Get-Service OwnRMMAgent).Status 'Running' "$When, an agent runs"
+    $rollbackExe = "$program\ownrmm-agent.rollback.exe"
+    Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $Here.Image "$When, held replacement at ownrmm-agent.exe"
+    $svc = Get-Service OwnRMMAgent -ErrorAction SilentlyContinue
+    if (-not $svc) { Want 'no service' 'a service' $When; return }
+    if ($svc.Status -ne 'Running') { try { $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10)) } catch { $null = $_ } }
+    Want $svc.Status 'Running' "$When, previous agent runs immediately"
+    $cim = Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMAgent'"
+    Want $cim.PathName """$rollbackExe"" service" "$When, service targets rollback copy"
+    $procPath = $(if ($cim.ProcessId) { (Get-CimInstance Win32_Process -Filter "ProcessId = $($cim.ProcessId)").ExecutablePath })
+    Want $procPath $rollbackExe "$When, running process is rollback copy"
+    Want (Test-Path -LiteralPath $rollbackExe) $true "$When, rollback copy exists"
+    if (Test-Path -LiteralPath $rollbackExe) {
+        Want (Get-FileHash -LiteralPath $rollbackExe).Hash.ToLowerInvariant() $Waiting.Image "$When, running rollback copy matches pre-installation hash"
+        Want ((Get-Acl -LiteralPath $rollbackExe).Sddl -replace 'G:.*?D:', 'D:') 'O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)' "$When, rollback copy ACL"
+    }
     $code = $(if ($Here.Code -eq $two.Code) { $Waiting.Code } else { $Here.Code }); Want ((Get-Products) -join ' ') $code "$When, products"
-    $null = & $exe verify-custody 2>&1; Want $LASTEXITCODE 0 "$When, verify-custody"; Want (Test-Path "$state\setup-undo") $false "$When, the undo record"
+    $check = @(& $rollbackExe verify-custody 2>&1 | ForEach-Object { "$_" })
+    Want $LASTEXITCODE 0 "$When, verify-custody ($($check -join ' '))"
+    $actions = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\OwnRMMAgent').FailureActions
+    Want ([BitConverter]::ToString($actions)) '80-51-01-00-00-00-00-00-00-00-00-00-03-00-00-00-14-00-00-00-01-00-00-00-88-13-00-00-01-00-00-00-30-75-00-00-01-00-00-00-C0-D4-01-00' "$When, restart rules"
+    Want ((Get-Acl -LiteralPath $program).Sddl -replace 'G:.*?D:', 'D:') 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)(A;OICIIO;GXGR;;;BU)' "$When, program folder's list"
+    Want (Test-Path "$state\setup-undo") $false "$When, the undo record"
     Want (Get-Events)[0] 104 "$When, the last event"
+    Want ((Get-EventText 104) -match 'protected rollback copy') $true "$When, event 104 reports immediate rollback copy"
     $p = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager').PSObject.Properties['PendingFileRenameOperations']; $ours = @()
     if ($p) { $names = @($p.Value); for ($i = 0; $i + 1 -lt $names.Count; $i += 2) { if ("$($names[$i])$($names[$i + 1])" -like "*$program\*") { $ours += , @((& $plain $names[$i]), (& $plain $names[$i + 1])) } } }
     # Windows renames over nothing that is there, so the deletion has to come first.
     Want $ours.Count 2 "$When, what is scheduled"; if ($ours.Count -ne 2) { return }
     Want ($ours[0] -join '|') "$exe|" "$When, what goes first"; Want $ours[1][1] $exe "$When, what it replaces"; Want (Test-Path -LiteralPath $ours[1][0]) $true "$When, the file"
-    if (Test-Path -LiteralPath $ours[1][0]) { Want (Get-FileHash -LiteralPath $ours[1][0]).Hash.ToLowerInvariant() $Waiting.Image "$When, what comes" }
-    Want ((Get-ChildItem -LiteralPath $program -Force).Name -join ' ') "ownrmm-agent.exe ownrmm-agent.exe.back $(Split-Path $ours[1][0] -Leaf)" "$When, what is in the folder"
+    if (Test-Path -LiteralPath $ours[1][0]) {
+        Want (Get-FileHash -LiteralPath $ours[1][0]).Hash.ToLowerInvariant() $Waiting.Image "$When, what comes"
+        Want ((Get-Acl -LiteralPath $ours[1][0]).Sddl -replace 'G:.*?D:', 'D:') 'O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)' "$When, way back ACL"
+    }
+    $wantNames = (@('ownrmm-agent.exe', 'ownrmm-agent.exe.back', 'ownrmm-agent.rollback.exe', (Split-Path $ours[1][0] -Leaf)) | Sort-Object) -join ' '
+    $gotNames = (@(Get-ChildItem -LiteralPath $program -Force | Select-Object -ExpandProperty Name) | Sort-Object) -join ' '
+    Want $gotNames $wantNames "$When, what is in the folder"
 }
 # ---- An update that the agent makes itself (self-update.md) ----
 
@@ -1025,30 +1084,67 @@ $cases = [ordered]@{
             Undo-Held (Start-Setup (New-Variant $second $at 'wait') '' $false) 8
             Test-Clean $one "an upgrade taken back at $at"; Want (Get-Settings) $before "the settings, $at"
         }
-        # Held longer than setup tries. The new program runs on, and Windows has what puts the old one back at its next
-        # restart. Without that a new program that does not start would stay for good.
+        # Held beyond PK-28 (20 s) throughout rollback: the previous agent runs immediately from ownrmm-agent.rollback.exe
+        # before any restart or retry, while the PK-18 deferred fallback (event 104, protected way back, delete+rename)
+        # stays intact (Q-246). Test both late (6505) and right after InstallFiles (4002), keeping the lock open across
+        # follow-up refused/failed retries, and then verify unlocked in-place recovery and successful upgrade.
         foreach ($at in 6505, 4002) {
-            Undo-Held (Start-Setup (New-Variant $second $at 'wait') '' $false) 300; Test-Waiting $two $one "held for good, $at"; Want (Get-Settings) $before "its settings, $at"
+            $held = Undo-Held (Start-Setup (New-Variant $second $at 'wait') '' $false) 300 -KeepHeld
+            try {
+                Test-Waiting $two $one "held beyond PK-28, $at"; Want (Get-Settings) $before "its settings, $at"
+                if ($at -eq 4002) {
+                    # While the replacement stays held open, another try that is refused, a refused repair of the old
+                    # version (which carries the same bytes as the way back), and an upgrade that fails to start must
+                    # all keep the previous agent running immediately and preserve the PK-18 fallback.
+                    Write-Fixed 'hello'; Want (Invoke-Msi "/i ""$second"" /qn") 1603 'a held try that is refused'; Remove-Item $fixed -Force; Test-Waiting $two $one 'held refused'
+                    Write-Fixed 'hello'; Want (Invoke-Msi "/fvomus ""$first"" /qn") 1603 'a held repair that is refused'; Remove-Item $fixed -Force; Test-Waiting $two $one 'held repair refused'
+                    $bad = New-Variant $second 6450 'fail'; $db = New-Object OwnRMMSetup.Database $bad, 1
+                    $db.Run('UPDATE `CustomAction` SET `Target` = ? WHERE `Action` = ''Test''', @('[System64Folder]cmd.exe /c echo x> [CommonAppDataFolder]OwnRMM\config.json')); $db.Commit(); $db.Dispose()
+                    Want (Invoke-Msi "/i ""$bad"" /qn") 1603 'a held try that does not start'; Test-Waiting $two $one 'held did not start'; Want (Get-Settings) $before 'the settings after held retries'
+                }
+            } finally { if ($held) { $held.Dispose() } }
+            # Once the lock is released, a refused retry restores ownrmm-agent.exe cleanly in place (PK-18 item 2).
+            Write-Fixed 'hello'; Want (Invoke-Msi "/i ""$second"" /qn") 1603 "unlocked refused retry, $at"; Remove-Item $fixed -Force
+            Test-Clean $one "unlocked retry healed in place, $at"; Want (Get-Settings) $before "unlocked retry settings, $at"
         }
-        # Another try that fails must not lose it, whether it is refused, taken back, or its program does not start.
-        Write-Fixed 'hello'; Want (Invoke-Msi "/i ""$second"" /qn") 1603 'a try that is refused'; Remove-Item $fixed -Force; Test-Waiting $two $one 'refused'
-        # A repair of the old version carries the very program that waits.
-        Write-Fixed 'hello'; Want (Invoke-Msi "/fvomus ""$first"" /qn") 1603 'a repair that is refused'; Remove-Item $fixed -Force; Test-Waiting $two $one 'the repair refused'
-        $bad = New-Variant $second 6450 'fail'; $db = New-Object OwnRMMSetup.Database $bad, 1
-        $db.Run('UPDATE `CustomAction` SET `Target` = ? WHERE `Action` = ''Test''', @('[System64Folder]cmd.exe /c echo x> [CommonAppDataFolder]OwnRMM\config.json')); $db.Commit(); $db.Dispose()
-        Want (Invoke-Msi "/i ""$bad"" /qn") 1603 'a try that does not start'; Test-Waiting $two $one 'did not start'; Want (Get-Settings) $before 'the settings after that'
         Want (Invoke-Msi "/i ""$second"" /qn") 0 'the next try'; Test-Clean $two 'the next try'; Want (Get-Settings) $before 'the settings afterwards'
     }
     'busy-repair-taken-back-while-held' = {
-        # A repair with a package older than the program, as after the agent's own update. The newer program has to come back.
-        $repair = New-Repair 6450; Write-Fixed; Want (Invoke-Msi "/i ""$repair"" /qn SERVERHOST=$serverHost") 0 'the installation'; $before = Get-Settings; $this = @{ Image = $two.Image; Code = (Read-Package $repair).Code }
+        # A repair with a package older than the program, as after the agent's own update. The newer program has to come back
+        # immediately, both after MakeRoom (6450) and when stopped right after / during file copying (4002 and live
+        # mid-InstallFiles cancellation) (PK-17, PK-18, Q-246).
+        foreach ($at in 6450, 4002) {
+            $repair = New-Repair $at; Write-Fixed; Want (Invoke-Msi "/i ""$repair"" /qn SERVERHOST=$serverHost") 0 "install for repair at $at"; $before = Get-Settings; $this = @{ Image = $two.Image; Code = (Read-Package $repair).Code }
+            New-Folder "$Work\newer"; $newer = Expand-Program $second "$Work\newer"; Stop-Agent; Copy-Item -LiteralPath $newer -Destination $exe -Force; Start-Service OwnRMMAgent; Remove-Item "$Work\newer" -Recurse -Force
+            Undo-Held (Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false) 8
+            Test-Clean $this "repair taken back at $at (brief hold)"; Want (Get-Settings) $before "settings after brief hold at $at"
+            # Held beyond PK-28 (20 s): previous agent runs immediately from ownrmm-agent.rollback.exe while held.
+            $held = Undo-Held (Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false) 300 -KeepHeld
+            try {
+                Test-Waiting @{ Image = $one.Image; Code = $this.Code } $two "repair held beyond PK-28 at $at"
+                # A second repair while still held keeps the previous agent running and preserves the PK-18 fallback.
+                $run2 = Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false; Wait-Hold $run2; $run2.Cancel(); Continue-Setup; Want $run2.Wait() 1602 "second held repair at $at"
+                Test-Waiting @{ Image = $one.Image; Code = $this.Code } $two "second held repair at $at"
+            } finally { if ($held) { $held.Dispose() } }
+            # Once released, a cancelled repair restores ownrmm-agent.exe cleanly in place.
+            Undo-Held (Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false) 0
+            Test-Clean $this "unlocked repair healed in place at $at"; Want (Get-Settings) $before "settings after unlocked repair at $at"
+            Want (Invoke-Msi "/x $($this.Code) /qn") 0 "remove after repair at $at"; Test-Gone "removed after repair at $at"
+        }
+        # Live cancellation during InstallFiles on the unmodified package while locking the replacement against deletion.
+        Install-First; $before = Get-Settings
         New-Folder "$Work\newer"; $newer = Expand-Program $second "$Work\newer"; Stop-Agent; Copy-Item -LiteralPath $newer -Destination $exe -Force; Start-Service OwnRMMAgent; Remove-Item "$Work\newer" -Recurse -Force
-        Undo-Held (Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false) 8
-        Test-Clean $this 'a repair taken back'; Want (Get-Settings) $before 'the settings'
-        # Any user may have the program open, and may ask for a repair. Twice must not do what once does not.
-        Undo-Held (Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false) 300; Test-Waiting @{ Image = $one.Image; Code = $this.Code } $two 'held for good'
-        Undo-Held (Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false) 0; Test-Waiting @{ Image = $one.Image; Code = $this.Code } $two 'once more'
-        Want (Get-Settings) $before 'the settings afterwards'
+        $script:log++
+        $live = [Setup]::StartWatching($first, 'REINSTALL=ALL REINSTALLMODE=amus', $false, "$Work\$($script:case)-$($script:log).log", $exe, $one.Image)
+        try {
+            Want $live.Wait() 1602 'live repair cancelled during InstallFiles'
+            Want $live.Held $true 'live repair held replacement during InstallFiles'
+            Test-Waiting $one $two 'live repair cancelled during InstallFiles'
+            Want (Get-Settings) $before 'settings after live InstallFiles cancel'
+        } finally { $live.ReleaseHold() }
+        # Removing while OwnRMMAgent runs from ownrmm-agent.rollback.exe must remove everything and drop pending renames (PK-18 item 3, PK-21).
+        Want (Invoke-Msi "/x ""$first"" /qn") 0 'remove while running from rollback copy'
+        Test-Gone 'removed from rollback copy'; Want (Get-Scheduled) '' 'pending renames dropped on removal'
     }
     'busy-over-the-scripts-taken-back' = {
         # The first package over an agent of the unsigned scripts. No old package makes room, so Windows leaves the old

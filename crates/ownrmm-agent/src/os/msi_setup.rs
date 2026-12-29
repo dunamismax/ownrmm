@@ -21,7 +21,12 @@ use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::intent::TrustAnchor;
 
 use super::config::{MAX_CONFIG_BYTES, ServiceConfig};
-use super::service_path::validate_windows_local_path;
+use super::recovery_command::PROGRAM_FILE;
+use super::service_path::{validate_windows_local_path, verify_quoted_service_command};
+
+/// Protected copy of the previous program run by `OwnRMMAgent` when a failed upgrade or repair cannot replace a held
+/// `ownrmm-agent.exe` immediately (`PK-17`, `PK-18`, `Q-246`).
+pub const ROLLBACK_PROGRAM_FILE: &str = "ownrmm-agent.rollback.exe";
 
 /// The one-time input's fixed place inside the state folder (`PK-7`, Q-146).
 pub const ENROLL_INPUT_FILE_NAME: &str = "enroll.input";
@@ -303,6 +308,12 @@ pub enum MsiStep {
         /// The SHA-256 of the program in the package.
         image: Sha256Hex,
     },
+    /// Drop a repair package's own pending rename right after `InstallFiles` rolls back, without moving
+    /// `ownrmm-agent.exe` away (`PK-18`, item 2).
+    DropRepairSchedule {
+        /// The SHA-256 of the program in the package.
+        image: Sha256Hex,
+    },
     /// Start the service and see that it keeps running.
     Start,
     /// Erase the input after everything has succeeded.
@@ -312,8 +323,13 @@ pub enum MsiStep {
     },
     /// Put a copy of the program where it outlives the removal.
     PrepareRemoval,
-    /// Protect the restored program and service as `Configure` does.
-    UndoRemoval,
+    /// Protect the restored program and service as `Configure` does (`PK-17`, `PK-18`, `Q-246`).
+    UndoRemoval {
+        /// True when invoked by a package that sequences `UndoRemoval` after `StopServices` (so on rollback it runs
+        /// before `StopServices` restarts the service). False for legacy packages whose `StopServices` already rolled
+        /// back first.
+        before_stop: bool,
+    },
     /// Report the removal and erase the state folder.
     FinishRemoval {
         /// The account that asked for the removal, as Windows Installer gives it.
@@ -383,10 +399,24 @@ pub fn parse_step(args: &[String]) -> Result<MsiStep, Refusal> {
             let [image] = options(rest, ["--image"])?;
             Ok(MsiStep::MakeRoom { image: Sha256Hex::parse(&image).map_err(|_| Refusal::Arguments)? })
         }
+        "drop-repair-schedule" => {
+            let [image] = options(rest, ["--image"])?;
+            Ok(MsiStep::DropRepairSchedule { image: Sha256Hex::parse(&image).map_err(|_| Refusal::Arguments)? })
+        }
         "start" => options(rest, []).map(|[]| MsiStep::Start),
         "commit" => options(rest, ["--input"]).map(|[input]| MsiStep::Commit { input }),
         "prepare-removal" => options(rest, []).map(|[]| MsiStep::PrepareRemoval),
-        "undo-removal" => options(rest, []).map(|[]| MsiStep::UndoRemoval),
+        "undo-removal" => {
+            if rest.is_empty() {
+                Ok(MsiStep::UndoRemoval { before_stop: false })
+            } else {
+                let [flag] = options(rest, ["--before-stop"])?;
+                match flag.as_str() {
+                    "1" => Ok(MsiStep::UndoRemoval { before_stop: true }),
+                    _ => Err(Refusal::Arguments),
+                }
+            }
+        }
         "finish-removal" => options(rest, ["--user"]).map(|[user_sid]| MsiStep::FinishRemoval { user_sid }),
         "finish-console-removal" => {
             options(rest, ["--state-dir"]).map(|[state_dir]| MsiStep::FinishConsoleRemoval { state_dir })
@@ -476,6 +506,120 @@ pub fn scheduled_for(raw: &[u16], program: &str) -> Vec<String> {
         }
     }
     files
+}
+
+/// Whether any `PendingFileRenameOperations` / `PendingFileRenameOperations2` entry references `program` as either
+/// source (`from`, including deletion-only entries where `to` is empty) or destination (`to`) (`PK-18`, item 3).
+#[must_use]
+pub fn has_scheduled_for_program(raw: &[u16], program: &str) -> bool {
+    let mut names = raw.split(|unit| *unit == 0);
+    while let (Some(from), Some(to)) = (names.next(), names.next()) {
+        if from.is_empty() {
+            break;
+        }
+        if plain(from).is_some_and(|path| path.eq_ignore_ascii_case(program))
+            || (!to.is_empty() && plain(to).is_some_and(|path| path.eq_ignore_ascii_case(program)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drops all scheduled renames (`to != ""`) touching `folder` during final removal (`PK-18` item 3, `PK-19`, `PK-21`),
+/// while preserving a deletion-only entry (`to == ""`) for `keep_delete_for` when that file still awaits reboot
+/// deletion under exit 3010.
+#[must_use]
+pub fn drop_scheduled_renames(raw: &[u16], folder: &str, keep_delete_for: Option<&str>) -> Option<Vec<u16>> {
+    let folder = format!("{}\\", folder.trim_end_matches('\\')).to_lowercase();
+    let inside = |name: &[u16]| plain(name).is_some_and(|path| path.to_lowercase().starts_with(&folder));
+    let mut names = raw.split(|unit| *unit == 0);
+    let mut kept: Vec<[&[u16]; 2]> = Vec::new();
+    let mut found: Vec<[&[u16]; 2]> = Vec::new();
+    while let (Some(from), Some(to)) = (names.next(), names.next()) {
+        if from.is_empty() {
+            break;
+        }
+        found.push([from, to]);
+        if !(inside(from) || inside(to)) {
+            kept.push([from, to]);
+            continue;
+        }
+        let keep_delete = to.is_empty()
+            && keep_delete_for.is_some_and(|target| plain(from).is_some_and(|path| path.eq_ignore_ascii_case(target)));
+        if keep_delete {
+            kept.push([from, to]);
+        }
+    }
+    if kept == found {
+        return None;
+    }
+    let mut new: Vec<u16> = Vec::new();
+    for name in kept.into_iter().flatten() {
+        new.extend_from_slice(name);
+        new.push(0);
+    }
+    if !new.is_empty() {
+        new.push(0);
+    }
+    Some(new)
+}
+
+/// Validates the plain single file name stored inside `ownrmm-agent.exe.back` (`PK-18`, item 5).
+///
+/// Rejects empty strings, lengths above 255 bytes, path separators, drive colons, control characters, and `.` / `..`.
+#[must_use]
+pub fn parse_way_back_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.len() > 255
+        || matches!(name, "." | "..")
+        || name.chars().any(|ch| ch.is_control() || matches!(ch, '\\' | '/' | ':' | '"' | '*' | '?' | '<' | '>' | '|'))
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Which of the two fixed binaries in `C:\Program Files\OwnRMM` an SCM `lpBinaryPathName` targets (`PK-12`, `PK-18`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceProgramKind {
+    /// Canonical `ownrmm-agent.exe`.
+    Canonical,
+    /// Immediate-rollback executable `ownrmm-agent.rollback.exe`.
+    Rollback,
+}
+
+/// Parsed, verified OwnRMM service target inside the canonical program folder (`PK-12`, `PK-18`, `TM-39`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceProgramTarget {
+    /// Whether SCM targets `ownrmm-agent.exe` or `ownrmm-agent.rollback.exe`.
+    pub kind: ServiceProgramKind,
+    /// Optional `--state-dir` value (always `None` when `allow_state_dir == false`).
+    pub state_dir: Option<String>,
+}
+
+/// Verifies that an SCM `lpBinaryPathName` is strictly quoted (`TM-39`) and targets either `ownrmm-agent.exe` or
+/// `ownrmm-agent.rollback.exe` inside the exact same directory as `canonical_exe` (`PK-12`, `PK-18`).
+#[must_use]
+pub fn classify_service_command(cmd: &str, canonical_exe: &str, allow_state_dir: bool) -> Option<ServiceProgramTarget> {
+    let parsed = verify_quoted_service_command(cmd.trim_end()).ok()?;
+    if !allow_state_dir && parsed.state_dir.is_some() {
+        return None;
+    }
+    let (want_dir, _) = canonical_exe.rsplit_once('\\')?;
+    let (got_dir, got_file) = parsed.exe_path.rsplit_once('\\')?;
+    if !got_dir.eq_ignore_ascii_case(want_dir) {
+        return None;
+    }
+    let kind = if got_file.eq_ignore_ascii_case(PROGRAM_FILE) {
+        ServiceProgramKind::Canonical
+    } else if got_file.eq_ignore_ascii_case(ROLLBACK_PROGRAM_FILE) {
+        ServiceProgramKind::Rollback
+    } else {
+        return None;
+    };
+    Some(ServiceProgramTarget { kind, state_dir: parsed.state_dir })
 }
 
 /// Checks the text of `ENROLLFILE` before anything opens it (`PK-8`): a full path on the drive Windows is on.
@@ -807,6 +951,92 @@ pub fn restore_kept_program(exe: &Path, kept: &Path, aside: &Path, ops: &mut imp
             }
             KeptRestore::Unresolved { preserve }
         }
+    }
+}
+
+/// Outcome of immediate rollback recovery when Windows Installer left the previous program waiting for restart
+/// (`PK-17`, `PK-18` items 2–3, `Q-246`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollbackRestore {
+    /// Canonical `exe` already matches `way_back`; pending renames and rollback leftovers may be cleared.
+    AlreadyCanonical,
+    /// `exe` was unlocked and replaced in place by a verified copy of `way_back` (with `way_back` itself still intact
+    /// until the caller retargets SCM and clears `PendingFileRenameOperations` first).
+    RestoredInPlace,
+    /// `exe` stayed held open; `rollback_exe` holds a custody- and hash-verified copy of `way_back` ready for immediate
+    /// service execution while keeping `way_back`, `.back`, and scheduled delete+rename intact.
+    RunningRollbackCopy {
+        /// The `PendingFileRenameOperations` source file (`way_back`) to keep protected.
+        way_back: PathBuf,
+        /// The protected rollback executable (`ownrmm-agent.rollback.exe`) staged for immediate service execution.
+        rollback_exe: PathBuf,
+    },
+    /// Staging or reading failed (for example disk full or unreadable `way_back`); preserve the `PK-18` deferred
+    /// fallback (`way_back`, `.back`, scheduled delete+rename, event 104).
+    FallbackDeferred {
+        /// The `PendingFileRenameOperations` source file (`way_back`) to keep protected.
+        way_back: PathBuf,
+    },
+}
+
+/// Portable file and service hooks for [`restore_waiting_program`] (`PK-17`, `PK-18` items 2–3, `Q-246`).
+pub trait RollbackRestoreOps {
+    /// Reads a non-reparse regular program file, returning `None` if unreadable or not a plain file.
+    fn read_program(&self, path: &Path) -> Option<Vec<u8>>;
+    /// Stops the agent service before moving or replacing binaries.
+    fn stop_service(&mut self);
+    /// Moves `exe` aside to `aside`. When `wait_for_unlock` is true, retries up to `PK-28` (20 s); when false, tries
+    /// once immediately.
+    fn rename_exe_aside(&mut self, exe: &Path, aside: &Path, wait_for_unlock: bool) -> bool;
+    /// Atomically stages `bytes` onto `dest` (same-directory no-follow temp file, sync, `SDDL_PROGRAM_FILE`, rename,
+    /// and post-rename custody + SHA-256 read-back verification).
+    fn stage_program(&mut self, dest: &Path, bytes: &[u8]) -> bool;
+    /// Moves `from` onto `to` (used to restore `aside` back onto `exe` if in-place staging fails).
+    fn rename_into_place(&mut self, from: &Path, to: &Path) -> bool;
+    /// Checks whether an existing `path` already passes no-follow custody checks and matches `want`.
+    fn verify_existing_copy(&self, path: &Path, want: Sha256Hex) -> bool;
+}
+
+/// Crash-safe immediate rollback recovery (`PK-17`, `PK-18` items 2–3, `Q-246`).
+///
+/// 1. Never deletes or moves `way_back` itself (so a power cut before clearing `PendingFileRenameOperations` leaves
+///    `way_back` intact for SMSS at the next boot).
+/// 2. If `exe` is unlocked, copies `way_back` atomically onto `exe` (reverting `aside -> exe` on copy failure).
+/// 3. If `exe` stays held open against deletion/rename, stages (or reuses a verified matching) `rollback_exe` so
+///    `OwnRMMAgent` can start the previous agent immediately while preserving the `PK-18` deferred fallback.
+pub fn restore_waiting_program(
+    exe: &Path,
+    way_back: &Path,
+    aside: &Path,
+    rollback_exe: &Path,
+    wait_for_unlock: bool,
+    ops: &mut impl RollbackRestoreOps,
+) -> RollbackRestore {
+    let Some(way_back_bytes) = ops.read_program(way_back) else {
+        return RollbackRestore::FallbackDeferred { way_back: way_back.to_path_buf() };
+    };
+    let want_hash = Sha256Hex::of(&way_back_bytes);
+    if ops.read_program(exe).is_some_and(|exe_bytes| Sha256Hex::of(&exe_bytes) == want_hash) {
+        return RollbackRestore::AlreadyCanonical;
+    }
+
+    ops.stop_service();
+    if ops.rename_exe_aside(exe, aside, wait_for_unlock) {
+        if ops.stage_program(exe, &way_back_bytes) {
+            return RollbackRestore::RestoredInPlace;
+        }
+        // Staging onto `exe` failed (e.g. disk full): try to put `aside` back so `exe` is not missing, then fall
+        // through to immediate rollback (which may still reuse an already-staged matching `rollback_exe`).
+        let _ = ops.rename_into_place(aside, exe);
+    }
+
+    if ops.verify_existing_copy(rollback_exe, want_hash) || ops.stage_program(rollback_exe, &way_back_bytes) {
+        RollbackRestore::RunningRollbackCopy {
+            way_back: way_back.to_path_buf(),
+            rollback_exe: rollback_exe.to_path_buf(),
+        }
+    } else {
+        RollbackRestore::FallbackDeferred { way_back: way_back.to_path_buf() }
     }
 }
 
@@ -1232,6 +1462,37 @@ pub fn self_check_portable() -> Result<(), String> {
     {
         return Err("setup kept-restore self-check failed".to_owned());
     }
+    struct EmptyRollbackOps;
+    impl RollbackRestoreOps for EmptyRollbackOps {
+        fn read_program(&self, _: &Path) -> Option<Vec<u8>> {
+            None
+        }
+        fn stop_service(&mut self) {}
+        fn rename_exe_aside(&mut self, _: &Path, _: &Path, _: bool) -> bool {
+            false
+        }
+        fn stage_program(&mut self, _: &Path, _: &[u8]) -> bool {
+            false
+        }
+        fn rename_into_place(&mut self, _: &Path, _: &Path) -> bool {
+            false
+        }
+        fn verify_existing_copy(&self, _: &Path, _: Sha256Hex) -> bool {
+            false
+        }
+    }
+    let expected_fallback = RollbackRestore::FallbackDeferred { way_back: PathBuf::from("b.tmp") };
+    if restore_waiting_program(
+        Path::new("a.exe"),
+        Path::new("b.tmp"),
+        Path::new("a.exe.undone"),
+        Path::new(ROLLBACK_PROGRAM_FILE),
+        false,
+        &mut EmptyRollbackOps,
+    ) != expected_fallback
+    {
+        return Err("setup rollback-restore self-check failed".to_owned());
+    }
     // Windows Installer gives these numbers and texts to the event log, one for each refusal.
     let codes: std::collections::BTreeSet<u8> = Refusal::ALL.iter().map(|refusal| refusal.code()).collect();
     if codes.len() != Refusal::ALL.len() || Refusal::ALL.iter().any(|refusal| !refusal.to_string().ends_with('.')) {
@@ -1250,6 +1511,15 @@ pub fn self_check_portable() -> Result<(), String> {
     if drop_scheduled(&removal, r"C:\OwnRMM", &[]) != Some(Vec::new())
         || old != [r"C:\OwnRMM\b.tmp"]
         || drop_scheduled(&way_back, r"C:\OwnRMM", &old).is_some()
+        || !has_scheduled_for_program(&way_back, r"C:\OwnRMM\a.exe")
+        || drop_scheduled_renames(&way_back, r"C:\OwnRMM", Some(r"C:\OwnRMM\a.exe")).is_none()
+        || parse_way_back_name("TB1.tmp") != Some("TB1.tmp")
+        || parse_way_back_name(r"..\a.exe").is_some()
+        || classify_service_command(
+            &format!("\"C:\\OwnRMM\\{ROLLBACK_PROGRAM_FILE}\" service"),
+            r"C:\OwnRMM\ownrmm-agent.exe",
+            false,
+        ) != Some(ServiceProgramTarget { kind: ServiceProgramKind::Rollback, state_dir: None })
     {
         return Err("setup scheduled-renames self-check failed".to_owned());
     }

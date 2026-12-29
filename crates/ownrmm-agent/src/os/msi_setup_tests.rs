@@ -1343,3 +1343,271 @@ fn f586_pk_18_6_kept_restore_preserves_intervening_program_on_every_failure_and_
     assert!(!ops.files.contains_key(&kept) && !ops.files.contains_key(&aside));
     assert_eq!(ops.started, 1);
 }
+
+struct FakeRollbackOps {
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    unreadable: std::collections::BTreeSet<PathBuf>,
+    held_exe: bool,
+    fail_stage: std::collections::BTreeSet<PathBuf>,
+    fail_custody: std::collections::BTreeSet<PathBuf>,
+    stopped: usize,
+    rename_wait_calls: Vec<bool>,
+}
+
+impl FakeRollbackOps {
+    fn new() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            unreadable: std::collections::BTreeSet::new(),
+            held_exe: false,
+            fail_stage: std::collections::BTreeSet::new(),
+            fail_custody: std::collections::BTreeSet::new(),
+            stopped: 0,
+            rename_wait_calls: Vec::new(),
+        }
+    }
+}
+
+impl RollbackRestoreOps for FakeRollbackOps {
+    fn read_program(&self, path: &Path) -> Option<Vec<u8>> {
+        if self.unreadable.contains(path) {
+            return None;
+        }
+        self.files.get(path).cloned()
+    }
+
+    fn stop_service(&mut self) {
+        self.stopped += 1;
+    }
+
+    fn rename_exe_aside(&mut self, exe: &Path, aside: &Path, wait_for_unlock: bool) -> bool {
+        self.rename_wait_calls.push(wait_for_unlock);
+        if self.held_exe {
+            return false;
+        }
+        let Some(bytes) = self.files.remove(exe) else { return false };
+        self.files.insert(aside.to_path_buf(), bytes);
+        true
+    }
+
+    fn stage_program(&mut self, dest: &Path, bytes: &[u8]) -> bool {
+        if self.fail_stage.contains(dest) {
+            return false;
+        }
+        self.files.insert(dest.to_path_buf(), bytes.to_vec());
+        true
+    }
+
+    fn rename_into_place(&mut self, from: &Path, to: &Path) -> bool {
+        let Some(bytes) = self.files.remove(from) else { return false };
+        self.files.insert(to.to_path_buf(), bytes);
+        true
+    }
+
+    fn verify_existing_copy(&self, path: &Path, want: Sha256Hex) -> bool {
+        !self.fail_custody.contains(path) && self.files.get(path).is_some_and(|bytes| Sha256Hex::of(bytes) == want)
+    }
+}
+
+#[test]
+fn q246_pk_10_pk_17_pk_18_parse_new_and_legacy_rollback_steps() {
+    let hash = Sha256Hex::of(b"pkg").to_string();
+    let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+
+    // Legacy `undo-removal` and new `undo-removal --before-stop 1` both parse strictly.
+    assert_eq!(parse_step(&s(&["undo-removal"])), Ok(MsiStep::UndoRemoval { before_stop: false }));
+    assert_eq!(parse_step(&s(&["undo-removal", "--before-stop", "1"])), Ok(MsiStep::UndoRemoval { before_stop: true }));
+    assert_eq!(parse_step(&s(&["undo-removal", "--before-stop", "0"])), Err(Refusal::Arguments));
+    assert_eq!(parse_step(&s(&["undo-removal", "--extra", "1"])), Err(Refusal::Arguments));
+
+    // `drop-repair-schedule --image <sha256>` parses strictly and rejects malformed/extra args.
+    assert_eq!(
+        parse_step(&s(&["drop-repair-schedule", "--image", &hash])),
+        Ok(MsiStep::DropRepairSchedule { image: Sha256Hex::of(b"pkg") })
+    );
+    assert_eq!(parse_step(&s(&["drop-repair-schedule"])), Err(Refusal::Arguments));
+    assert_eq!(parse_step(&s(&["drop-repair-schedule", "--image", "not-a-hash"])), Err(Refusal::Arguments));
+}
+
+#[test]
+fn q246_pk_12_pk_18_service_command_classification_and_way_back_validation() {
+    let canonical = r"C:\Program Files\OwnRMM\ownrmm-agent.exe";
+    let rollback = format!(r"C:\Program Files\OwnRMM\{ROLLBACK_PROGRAM_FILE}");
+
+    assert_eq!(
+        classify_service_command(&format!("\"{canonical}\" service"), canonical, false),
+        Some(ServiceProgramTarget { kind: ServiceProgramKind::Canonical, state_dir: None })
+    );
+    assert_eq!(
+        classify_service_command(&format!("\"{rollback}\" service"), canonical, false),
+        Some(ServiceProgramTarget { kind: ServiceProgramKind::Rollback, state_dir: None })
+    );
+    // MSI service path rejects `--state-dir` when `allow_state_dir == false`, accepts when `true`.
+    let with_state = format!("\"{rollback}\" service --state-dir \"C:\\ProgramData\\OwnRMM\"");
+    assert_eq!(classify_service_command(&with_state, canonical, false), None);
+    assert_eq!(
+        classify_service_command(&with_state, canonical, true),
+        Some(ServiceProgramTarget {
+            kind: ServiceProgramKind::Rollback,
+            state_dir: Some(r"C:\ProgramData\OwnRMM".to_owned()),
+        })
+    );
+    // Rejects other folders, other filenames, unquoted paths, and stray flags.
+    assert_eq!(
+        classify_service_command("\"C:\\Program Files\\Other\\ownrmm-agent.exe\" service", canonical, true),
+        None
+    );
+    assert_eq!(classify_service_command("\"C:\\Program Files\\OwnRMM\\other.exe\" service", canonical, true), None);
+    assert_eq!(classify_service_command(&format!("{rollback} service"), canonical, true), None);
+
+    // Way-back filename validation rejects traversal, separators, drive colons, and control chars.
+    assert_eq!(parse_way_back_name("TB12AB.tmp\r\n"), Some("TB12AB.tmp"));
+    for bad in ["", "   ", ".", "..", r"..\evil.exe", "sub/file.tmp", "C:file.tmp", "a\"b", "a\0b", "a*b"] {
+        assert_eq!(parse_way_back_name(bad), None, "{bad:?}");
+    }
+    let long = "a".repeat(256);
+    assert_eq!(parse_way_back_name(&long), None);
+}
+
+#[test]
+fn q246_pk_18_pk_21_pending_detection_and_removal_rename_dropping() {
+    let encode = |pairs: &[(&str, &str)]| -> Vec<u16> {
+        let mut out = Vec::new();
+        for (a, b) in pairs {
+            out.extend(a.encode_utf16());
+            out.push(0);
+            out.extend(b.encode_utf16());
+            out.push(0);
+        }
+        if !out.is_empty() {
+            out.push(0);
+        }
+        out
+    };
+    let folder = r"C:\Program Files\OwnRMM";
+    let exe = r"C:\Program Files\OwnRMM\ownrmm-agent.exe";
+    let way_back = r"C:\Program Files\OwnRMM\TB1.tmp";
+    let other_from = r"\??\C:\Other\a.tmp";
+    let other_to = r"\??\C:\Other\b.exe";
+
+    // Deletion-only entry for `exe` MUST be detected by `has_scheduled_for_program` (unlike `scheduled_for`).
+    let del_only = encode(&[(r"\??\C:\Program Files\OwnRMM\ownrmm-agent.exe", "")]);
+    assert!(scheduled_for(&del_only, exe).is_empty());
+    assert!(has_scheduled_for_program(&del_only, exe));
+
+    // Rename onto `exe` MUST also be detected.
+    let rename_pair = encode(&[
+        (other_from, other_to),
+        (r"\??\C:\Program Files\OwnRMM\ownrmm-agent.exe", ""),
+        (r"\??\C:\Program Files\OwnRMM\TB1.tmp", r"!??\ignored"),
+        (r"\??\C:\Program Files\OwnRMM\TB1.tmp", r"\??\C:\Program Files\OwnRMM\ownrmm-agent.exe"),
+    ]);
+    assert!(has_scheduled_for_program(&rename_pair, exe));
+    assert!(!has_scheduled_for_program(&encode(&[(other_from, other_to)]), exe));
+
+    // `drop_scheduled_renames` during removal drops ALL renames inside `folder` (preventing reboot resurrection)
+    // while keeping unrelated entries and preserving `exe -> ""` only when `keep_delete_for == Some(exe)`.
+    let kept_with_delete = drop_scheduled_renames(&rename_pair, folder, Some(exe)).expect("changed");
+    assert_eq!(
+        kept_with_delete,
+        encode(&[(other_from, other_to), (r"\??\C:\Program Files\OwnRMM\ownrmm-agent.exe", "")])
+    );
+    let kept_clean = drop_scheduled_renames(&rename_pair, folder, None).expect("changed");
+    assert_eq!(kept_clean, encode(&[(other_from, other_to)]));
+    // Unchanged when nothing in `folder` is present.
+    assert_eq!(drop_scheduled_renames(&encode(&[(other_from, other_to)]), folder, None), None);
+    let _ = way_back;
+}
+
+#[test]
+fn q246_pk_17_pk_18_restore_waiting_program_covers_in_place_immediate_rollback_and_fallbacks() {
+    let exe = PathBuf::from(r"C:\Program Files\OwnRMM\ownrmm-agent.exe");
+    let way_back = PathBuf::from(r"C:\Program Files\OwnRMM\TB1234.tmp");
+    let aside = PathBuf::from(r"C:\Program Files\OwnRMM\ownrmm-agent.exe.undone");
+    let rollback_exe = PathBuf::from(r"C:\Program Files\OwnRMM\ownrmm-agent.rollback.exe");
+
+    // 1. Replacement held open beyond PK-28 -> stages `ownrmm-agent.rollback.exe` and leaves `way_back` intact.
+    let mut ops = FakeRollbackOps::new();
+    ops.files.insert(exe.clone(), b"new-replacement".to_vec());
+    ops.files.insert(way_back.clone(), b"old-previous".to_vec());
+    ops.held_exe = true;
+    assert_eq!(
+        restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, false, &mut ops),
+        RollbackRestore::RunningRollbackCopy { way_back: way_back.clone(), rollback_exe: rollback_exe.clone() }
+    );
+    assert_eq!(ops.rename_wait_calls, vec![false]);
+    assert_eq!(ops.files.get(&rollback_exe).map(Vec::as_slice), Some(&b"old-previous"[..]));
+    assert_eq!(ops.files.get(&way_back).map(Vec::as_slice), Some(&b"old-previous"[..]), "way_back stays intact");
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"new-replacement"[..]));
+
+    // 2. Repeated failed upgrade while held reuses already-verified `ownrmm-agent.rollback.exe` even if staging would fail.
+    ops.fail_stage.insert(rollback_exe.clone());
+    assert_eq!(
+        restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, false, &mut ops),
+        RollbackRestore::RunningRollbackCopy { way_back: way_back.clone(), rollback_exe: rollback_exe.clone() }
+    );
+
+    // 3. Staging failure (e.g. disk full) with no valid existing rollback copy -> FallbackDeferred keeping `way_back`.
+    let mut ops = FakeRollbackOps::new();
+    ops.files.insert(exe.clone(), b"new-replacement".to_vec());
+    ops.files.insert(way_back.clone(), b"old-previous".to_vec());
+    ops.held_exe = true;
+    ops.fail_stage.insert(rollback_exe.clone());
+    assert_eq!(
+        restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, true, &mut ops),
+        RollbackRestore::FallbackDeferred { way_back: way_back.clone() }
+    );
+    assert_eq!(ops.rename_wait_calls, vec![true]);
+    assert_eq!(ops.files.get(&way_back).map(Vec::as_slice), Some(&b"old-previous"[..]));
+
+    // 4. Unreadable `way_back` -> FallbackDeferred without touching `exe`.
+    let mut ops = FakeRollbackOps::new();
+    ops.files.insert(exe.clone(), b"new-replacement".to_vec());
+    ops.files.insert(way_back.clone(), b"old-previous".to_vec());
+    ops.unreadable.insert(way_back.clone());
+    assert_eq!(
+        restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, true, &mut ops),
+        RollbackRestore::FallbackDeferred { way_back: way_back.clone() }
+    );
+    assert_eq!(ops.stopped, 0);
+
+    // 5. `exe` already matches `way_back` -> AlreadyCanonical.
+    let mut ops = FakeRollbackOps::new();
+    ops.files.insert(exe.clone(), b"old-previous".to_vec());
+    ops.files.insert(way_back.clone(), b"old-previous".to_vec());
+    assert_eq!(
+        restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, true, &mut ops),
+        RollbackRestore::AlreadyCanonical
+    );
+
+    // 6. Unlocked `exe` (e.g. repair stopped during file copying with brief hold, or unlocked retry) ->
+    //    crash-safe in-place copy onto `exe`, leaving `way_back` untouched until caller clears pending renames!
+    let mut ops = FakeRollbackOps::new();
+    ops.files.insert(exe.clone(), b"new-replacement".to_vec());
+    ops.files.insert(way_back.clone(), b"old-previous".to_vec());
+    assert_eq!(
+        restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, true, &mut ops),
+        RollbackRestore::RestoredInPlace
+    );
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"old-previous"[..]));
+    assert_eq!(
+        ops.files.get(&way_back).map(Vec::as_slice),
+        Some(&b"old-previous"[..]),
+        "way_back must remain intact until PendingFileRenameOperations is cleared"
+    );
+
+    // 7. In-place staging failure (e.g. disk full after moving `exe -> aside`) reverts `aside -> exe` and falls back
+    //    to reusing a verified `rollback_exe` if present (or FallbackDeferred otherwise).
+    let mut ops = FakeRollbackOps::new();
+    ops.files.insert(exe.clone(), b"new-replacement".to_vec());
+    ops.files.insert(way_back.clone(), b"old-previous".to_vec());
+    ops.files.insert(rollback_exe.clone(), b"old-previous".to_vec());
+    ops.fail_stage.insert(exe.clone());
+    ops.fail_stage.insert(rollback_exe.clone());
+    assert_eq!(
+        restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, false, &mut ops),
+        RollbackRestore::RunningRollbackCopy { way_back: way_back.clone(), rollback_exe: rollback_exe.clone() }
+    );
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"new-replacement"[..]), "aside reverted to exe");
+    assert!(!ops.files.contains_key(&aside));
+}

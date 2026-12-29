@@ -66,10 +66,11 @@ use super::driver::ServiceSignal;
 use super::handle::{OwnedHandle, OwnedScHandle, path_to_wide_null, to_wide_null, wide_ptr_to_string};
 use super::msi::{SDDL_PROGRAM_FILE, clear_folder, forget_scheduled, log_event};
 use super::registry::{OwnedHkey, read_hklm_string};
-use super::service::wake_service;
+use super::service::{retarget_service_preserving_state_dir, wake_service};
 use super::state_value;
 use super::storage::WindowsStorage;
 use super::update::{awake_ms, installer_at_work};
+use crate::os::msi_setup::{ServiceProgramKind, classify_service_command};
 use crate::os::recovery_command::{RecoveryCommand, program_beside, recovery_service_name, update_folder};
 
 /// Lets only `SYSTEM` and Administrators read the program while an update is open (`UP-15`).
@@ -644,7 +645,11 @@ impl Place for WindowsPlace {
                 }
             })
         });
-        moved.unwrap_or(Err(ERROR_INVALID_PARAMETER)).map_err(as_storage)
+        let outcome = moved.unwrap_or(Err(ERROR_INVALID_PARAMETER)).map_err(as_storage);
+        if outcome.is_ok() {
+            let _ = ensure_agent_not_on_rollback(&self.service, &self.program);
+        }
+        outcome
     }
 
     fn copy(&mut self, from: File, to: File) -> Result<(), StorageError> {
@@ -716,6 +721,9 @@ impl Place for WindowsPlace {
     }
 
     fn start_agent(&mut self) -> bool {
+        if !ensure_agent_not_on_rollback(&self.service, &self.program) {
+            return false;
+        }
         open_service(&self.service, SERVICE_START | SERVICE_QUERY_STATUS).is_ok_and(|service| service.start().is_ok())
     }
 
@@ -1037,11 +1045,27 @@ impl EarlyPlace for WindowsEarlyPlace<'_> {
         let Some(program) = self.program.as_deref() else { return };
         let hash = hash_in_time(program);
         if [self.order.predecessor, self.order.candidate].iter().any(|good| hash == Hashed::Is(*good))
+            && ensure_agent_not_on_rollback(self.service, program)
             && let Ok(service) = open_service(self.service, SERVICE_START | SERVICE_QUERY_STATUS)
         {
             let _ = service.start();
         }
     }
+}
+
+/// If `service_name` currently points at `ownrmm-agent.rollback.exe` inside `canonical_program`'s folder, retargets
+/// SCM back to `canonical_program` (`ownrmm-agent.exe`) before starting the service (`PK-18` item 3, `PK-26`).
+/// Returns `false` if SCM points at the rollback copy and retargeting fails so a barred candidate is never started.
+fn ensure_agent_not_on_rollback(service_name: &str, canonical_program: &Path) -> bool {
+    let Some(canonical_str) = canonical_program.to_str() else { return true };
+    let Ok(service) = open_service(service_name, SERVICE_QUERY_CONFIG) else { return true };
+    let Ok((line, _)) = service.config() else { return true };
+    let on_rollback = classify_service_command(&line, canonical_str, true)
+        .is_some_and(|target| target.kind == ServiceProgramKind::Rollback);
+    if !on_rollback {
+        return true;
+    }
+    retarget_service_preserving_state_dir(service_name, canonical_program, canonical_program).is_ok()
 }
 
 fn resolve_update_paths() -> Result<(PathBuf, PathBuf), String> {

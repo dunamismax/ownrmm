@@ -6,15 +6,17 @@
 #![expect(unsafe_code, reason = "Win32 file, service and event log calls live under crates/ownrmm-agent/src/os/")]
 
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use ownrmm_agent_core::clock::{OsRandom, SystemWallClock, WallClock};
+use ownrmm_agent_core::clock::{OsRandom, RandomSource as _, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{KeyCustody, KeySlot, PolicyCacheCustody, Storage, StorageError};
 use ownrmm_agent_core::store::{IDENTITY_CACHE_PATH, StoreError, read_identity_state_strict};
 use ownrmm_agent_core::update::handover::{AbolishOutcome, abolish, beside, delete_leftovers, lowest_for_package};
@@ -28,8 +30,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_BEGIN, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FlushFileBuffers, OPEN_EXISTING,
-    READ_CONTROL, ReadFile, SetFileInformationByHandle, SetFilePointerEx, WriteFile,
+    FILE_FLAG_WRITE_THROUGH, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    FileBasicInfo, FlushFileBuffers, OPEN_EXISTING, READ_CONTROL, ReadFile, SetFileInformationByHandle,
+    SetFilePointerEx, WriteFile,
 };
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE, REPORT_EVENT_TYPE,
@@ -51,14 +54,19 @@ use super::process::windows_system_directory;
 use super::recovery::{WindowsPlace, is_registered};
 use super::registry::{enum_hklm_value_names, hklm_key_exists, rewrite_hklm_multi_sz};
 use super::removal_mark::{self, WindowsFallbackMark};
-use super::service::{DEFAULT_STATE_DIR, start_and_watch, stop_service, tune_registered_service};
+use super::service::{
+    DEFAULT_STATE_DIR, disable_service_for_fail_closed, query_service_config, retarget_and_tune_registered_service,
+    retarget_service_preserving_state_dir, start_and_watch, stop_service, tune_registered_service,
+};
 use super::storage::WindowsStorage;
 use super::uninstall::{report_local_uninstall_as_system, windows_actor_from_sid};
-use super::update::update_is_there;
+use super::update::{installer_at_work, update_is_there};
 use crate::os::DEFAULT_SERVICE_NAME;
 use crate::os::msi_setup::{
     self, ENROLL_INPUT_FILE_NAME, ENROLL_TOKEN_FILE_NAME, EnrollInput, KeptRestore, KeptRestoreOps,
-    MAX_ENROLL_INPUT_BYTES, MsiStep, PROOF_FILE_NAME, Patience, REMOVAL_DIR, REMOVAL_MARK, Refusal, SetupRequest,
+    MAX_ENROLL_INPUT_BYTES, MsiStep, PROOF_FILE_NAME, Patience, REMOVAL_DIR, REMOVAL_MARK, ROLLBACK_PROGRAM_FILE,
+    Refusal, RollbackRestore, RollbackRestoreOps, ServiceProgramKind, SetupRequest, classify_service_command,
+    parse_way_back_name,
 };
 use crate::os::recovery_command::{PROGRAM_FILE, update_folder};
 
@@ -82,6 +90,11 @@ const KEPT_EXTENSION: &str = "exe.kept";
 const STAYS_EXTENSION: &str = "exe.stays";
 /// Holds the name of the file that is the way back after a failed installation (`PK-18`), as long as there is one.
 const WAY_BACK_EXTENSION: &str = "exe.back";
+/// Short-lived marker written when `make_room` exhausts `PK-28` on a held replacement so later rollback steps try once
+/// without repeating the 20-second wait (`PK-18`, item 2).
+const HELD_EXTENSION: &str = "exe.held";
+/// Maximum age for [`HELD_EXTENSION`] before it is treated as stale from an earlier cut-off rollback.
+const HELD_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// The copy of the program that finishes a removal, in [`REMOVAL_DIR`]. The package's last action deletes it by this name.
 const REMOVAL_PROGRAM: &str = "ownrmm-agent.exe";
@@ -89,6 +102,7 @@ const REMOVAL_PROGRAM: &str = "ownrmm-agent.exe";
 /// Where Windows keeps what it renames and deletes at its next restart.
 const SESSION_MANAGER: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
 const SCHEDULED: &str = "PendingFileRenameOperations";
+const SCHEDULED2: &str = "PendingFileRenameOperations2";
 
 /// Protects the program itself. Every user may run it.
 pub(super) const SDDL_PROGRAM_FILE: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)";
@@ -139,10 +153,14 @@ pub fn run(step: Result<MsiStep, Refusal>, version: Version) -> Result<(), u8> {
                 make_room(image);
                 Ok(())
             }
+            MsiStep::DropRepairSchedule { image } => {
+                drop_repair_schedule(image);
+                Ok(())
+            }
             MsiStep::Start => start(),
             MsiStep::Commit { input } => commit(&input),
             MsiStep::PrepareRemoval => prepare_removal(),
-            MsiStep::UndoRemoval => undo_removal(),
+            MsiStep::UndoRemoval { before_stop } => undo_removal(before_stop),
             MsiStep::FinishRemoval { user_sid } => finish_removal(&user_sid, version),
             MsiStep::FinishConsoleRemoval { state_dir } => {
                 let exe = std::env::current_exe().map_err(|_| Refusal::RemovalIncomplete)?;
@@ -248,8 +266,16 @@ fn configure(request: &SetupRequest, image: Sha256Hex, package: &str, version: V
         place.enable_agent(true);
     }
 
-    // The way back of an earlier installation stays until this one has started its program.
-    protect_program(&exe, &spared(&exe, image))?;
+    // Drop any stale `.held` marker from a prior cut-off rollback, and spare both the way back of an earlier
+    // installation and any existing `ownrmm-agent.rollback.exe` on disk until `Start` succeeds (`PK-12`, `PK-18`).
+    clear_held(&exe);
+    let keep_scheduled = spared(&exe, image);
+    let mut keep_files = keep_scheduled.clone();
+    let rollback_exe = exe.with_file_name(ROLLBACK_PROGRAM_FILE);
+    if rollback_exe.is_file() {
+        keep_files.push(rollback_exe);
+    }
+    protect_program_with_files(&exe, &keep_scheduled, &keep_files)?;
     let mode = if done.in_mode {
         "This PC is in signed-script mode."
     } else {
@@ -375,24 +401,33 @@ fn protect_files(exe: &Path) -> Result<(), Refusal> {
 }
 
 /// Protects the installed program and its folder, sets the service's restart rules, and forgets what an earlier
-/// installation left for the next restart (`PK-12`, `PK-18`). The programs `keep` stay, protected like this one.
-fn protect_program(exe: &Path, keep: &[PathBuf]) -> Result<(), Refusal> {
+/// installation left for the next restart (`PK-12`, `PK-18`). `keep_scheduled` files stay in both
+/// `PendingFileRenameOperations` and the folder; `keep_files` stay on disk only (never kept in pending renames).
+fn protect_program_with_files(exe: &Path, keep_scheduled: &[PathBuf], keep_files: &[PathBuf]) -> Result<(), Refusal> {
     protect_files(exe)?;
-    for program in keep {
+    for program in keep_scheduled.iter().chain(keep_files.iter()) {
         let _ = apply_protected_dacl(program, SDDL_PROGRAM_FILE);
     }
-    settle(exe, keep)?;
+    settle_with_schedule(exe, keep_scheduled, keep_files)?;
     tune_registered_service(DEFAULT_SERVICE_NAME, exe).map_err(|_| Refusal::Service)
 }
 
 /// Forgets what is scheduled for the program's folder, and deletes everything in it but the program. Both spare `keep`.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by msi_tests"))]
 fn settle(exe: &Path, keep: &[PathBuf]) -> Result<(), Refusal> {
+    settle_with_schedule(exe, keep, keep)
+}
+
+/// Forgets scheduled renames outside `keep_scheduled`, and deletes files in `exe`'s folder outside `exe`,
+/// `keep_scheduled`, `keep_files`, and a valid `ownrmm-agent.exe.back` pointing at a file in `keep_scheduled`.
+fn settle_with_schedule(exe: &Path, keep_scheduled: &[PathBuf], keep_files: &[PathBuf]) -> Result<(), Refusal> {
     let dir = exe.parent().ok_or(Refusal::WrongProgram)?;
-    forget_scheduled(dir, keep)?;
+    forget_scheduled(dir, keep_scheduled)?;
     let record = exe.with_extension(WAY_BACK_EXTENSION);
-    let recorded = recorded(exe).filter(|file| keep.contains(file)).map(|_| record.as_path());
-    let names: Vec<&str> = keep
+    let recorded = recorded(exe).filter(|file| keep_scheduled.contains(file)).map(|_| record.as_path());
+    let names: Vec<&str> = keep_scheduled
         .iter()
+        .chain(keep_files.iter())
         .map(PathBuf::as_path)
         .chain([exe])
         .chain(recorded)
@@ -406,11 +441,99 @@ fn settle(exe: &Path, keep: &[PathBuf]) -> Result<(), Refusal> {
 pub(super) fn forget_scheduled(dir: &Path, keep: &[PathBuf]) -> Result<(), Refusal> {
     let dir = dir.to_str().ok_or(Refusal::Service)?;
     let keep: Vec<String> = keep.iter().filter_map(|path| path.to_str().map(str::to_owned)).collect();
-    for name in [SCHEDULED, "PendingFileRenameOperations2"] {
+    for name in [SCHEDULED, SCHEDULED2] {
         rewrite_hklm_multi_sz(SESSION_MANAGER, name, |raw| msi_setup::drop_scheduled(raw, dir, &keep))
             .map_err(|_| Refusal::Service)?;
     }
     Ok(())
+}
+
+/// Whether either `PendingFileRenameOperations` or `PendingFileRenameOperations2` has any entry (rename or deletion)
+/// referencing `program` (`PK-18`, item 3). Fails closed (`Err`) on registry read error.
+pub(super) fn has_any_pending_for(program: &Path) -> Result<bool, Refusal> {
+    let program = program.to_str().ok_or(Refusal::Service)?;
+    let found = Cell::new(false);
+    for name in [SCHEDULED, SCHEDULED2] {
+        rewrite_hklm_multi_sz(SESSION_MANAGER, name, |raw| {
+            if msi_setup::has_scheduled_for_program(raw, program) {
+                found.set(true);
+            }
+            None
+        })
+        .map_err(|_| Refusal::Service)?;
+    }
+    Ok(found.get())
+}
+
+/// Drops all scheduled renames (`to != ""`) inside `program_dir` from both pending-rename values during removal
+/// (`PK-18` item 3, `PK-19`, `PK-21`), preserving a deletion-only entry for `ownrmm-agent.exe` only if it still exists
+/// on disk awaiting reboot deletion (exit 3010).
+fn drop_scheduled_renames_on_removal(program_dir: Option<&Path>) {
+    let Some(dir) = program_dir else { return };
+    let Some(dir_str) = dir.to_str() else { return };
+    let exe = dir.join(PROGRAM_FILE);
+    let keep_delete = fs::symlink_metadata(&exe).is_ok().then(|| exe.to_string_lossy().into_owned());
+    for name in [SCHEDULED, SCHEDULED2] {
+        let _ = rewrite_hklm_multi_sz(SESSION_MANAGER, name, |raw| {
+            msi_setup::drop_scheduled_renames(raw, dir_str, keep_delete.as_deref())
+        });
+    }
+}
+
+/// Reconciles `OwnRMMAgent`'s SCM `lpBinaryPathName` and cleans up leftover rollback files (`PK-18`, item 3):
+/// - When running from `ownrmm-agent.rollback.exe`, once Windows Installer is idle, no pending rename/deletion
+///   references `ownrmm-agent.exe`, and `ownrmm-agent.exe` passes custody checks with the exact same SHA-256 as the
+///   running rollback binary, retargets SCM back to `ownrmm-agent.exe` and removes `ownrmm-agent.exe.back`.
+/// - When running from `ownrmm-agent.exe`, once SCM confirms `OwnRMMAgent` targets `ownrmm-agent.exe`, Windows
+///   Installer is idle, and no pending rename/deletion references `ownrmm-agent.exe`, removes leftover
+///   `ownrmm-agent.rollback.exe` and `ownrmm-agent.exe.back` with no-follow deletion.
+///
+/// Returns `true` when reconciliation is complete (no further periodic retry needed in this process).
+pub(super) fn reconcile_service_program(service_name: &str, exe_path: &Path) -> bool {
+    let Some(file_name) = exe_path.file_name().and_then(OsStr::to_str) else { return true };
+    if file_name.eq_ignore_ascii_case(ROLLBACK_PROGRAM_FILE) {
+        let canonical = exe_path.with_file_name(PROGRAM_FILE);
+        if installer_at_work() || !matches!(has_any_pending_for(&canonical), Ok(false)) {
+            return false;
+        }
+        if verify_path_custody(&canonical, AclPolicy::ProgramBinary, true).is_err() {
+            return false;
+        }
+        let (Some(running), Some(restored)) = (read_program_no_follow(exe_path), read_program_no_follow(&canonical))
+        else {
+            return false;
+        };
+        if Sha256Hex::of(&running) != Sha256Hex::of(&restored) {
+            return false;
+        }
+        if retarget_service_preserving_state_dir(service_name, &canonical, &canonical).is_ok() {
+            let _ = remove(&canonical.with_extension(WAY_BACK_EXTENSION));
+            return true;
+        }
+        return false;
+    }
+    if file_name.eq_ignore_ascii_case(PROGRAM_FILE) {
+        let rollback = exe_path.with_file_name(ROLLBACK_PROGRAM_FILE);
+        let back = exe_path.with_extension(WAY_BACK_EXTENSION);
+        if fs::symlink_metadata(&rollback).is_err() && fs::symlink_metadata(&back).is_err() {
+            return true;
+        }
+        if installer_at_work() || !matches!(has_any_pending_for(exe_path), Ok(false)) {
+            return false;
+        }
+        let Some(canonical_str) = exe_path.to_str() else { return true };
+        let targets_canonical = query_service_config(service_name).is_ok_and(|info| {
+            classify_service_command(&info.binary_path_name, canonical_str, true)
+                .is_some_and(|target| target.kind == ServiceProgramKind::Canonical)
+        });
+        if !targets_canonical {
+            return false;
+        }
+        let r1 = remove(&rollback).is_ok();
+        let r2 = remove(&back).is_ok();
+        return r1 && r2;
+    }
+    true
 }
 
 /// Makes Windows forget the folder that the package came from (`PK-38`).
@@ -477,7 +600,7 @@ fn start() -> Result<(), Stopped> {
     forget_source()?;
     start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
     let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
-    settle(&exe, &[])?;
+    settle_with_schedule(&exe, &[], &[])?;
     // While an update is not over the recovery service moves programs too. If it has moved one over ours, this is another.
     if let Some(place) = place_of_update(&exe)?
         && let Some(note) = PackageNote::read(place.updates())
@@ -489,20 +612,31 @@ fn start() -> Result<(), Stopped> {
     Ok(())
 }
 
-/// The programs that Windows has left beside this one to take its place at the next restart, in its order.
+/// The programs that Windows has left beside this one to take its place at the next restart, in its order, across both
+/// `PendingFileRenameOperations` and `PendingFileRenameOperations2`.
 fn waiting(exe: &Path) -> Vec<PathBuf> {
-    let found = Cell::new(Vec::new());
+    let mut all: Vec<String> = Vec::new();
     let Some(program) = exe.to_str() else { return Vec::new() };
-    let _ = rewrite_hklm_multi_sz(SESSION_MANAGER, SCHEDULED, |raw| {
-        found.set(msi_setup::scheduled_for(raw, program));
-        None
-    });
-    found.take().into_iter().map(PathBuf::from).collect()
+    for value in [SCHEDULED, SCHEDULED2] {
+        let found = Cell::new(Vec::new());
+        let _ = rewrite_hklm_multi_sz(SESSION_MANAGER, value, |raw| {
+            found.set(msi_setup::scheduled_for(raw, program));
+            None
+        });
+        for item in found.take() {
+            if !all.iter().any(|seen| seen.eq_ignore_ascii_case(&item)) {
+                all.push(item);
+            }
+        }
+    }
+    all.into_iter().map(PathBuf::from).collect()
 }
 
-/// The way back that the last rollback action has recorded. Only an administrator can write there.
+/// The way back that the last rollback action has recorded, validated as a plain single file name (`PK-18`, item 5).
 fn recorded(exe: &Path) -> Option<PathBuf> {
-    let name = fs::read_to_string(exe.with_extension(WAY_BACK_EXTENSION)).ok()?;
+    let raw = read_program_no_follow(&exe.with_extension(WAY_BACK_EXTENSION))?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    let name = parse_way_back_name(text)?;
     Some(exe.with_file_name(name))
 }
 
@@ -513,8 +647,13 @@ fn waiting_for(exe: &Path, image: Sha256Hex) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let recorded = recorded(exe);
     waiting(exe)
         .into_iter()
-        .filter(|file| file.is_file())
+        .filter(|file| is_regular_file_no_follow(file))
         .partition(|file| recorded.as_ref() != Some(file) && is_program(file, image) == Some(true))
+}
+
+/// Whether `path` exists as a regular non-reparse file.
+fn is_regular_file_no_follow(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 /// What the configure action leaves alone of what waits for the restart (`PK-18`): the way back of an earlier installation,
@@ -530,13 +669,132 @@ fn spared(exe: &Path, image: Sha256Hex) -> Vec<PathBuf> {
 
 /// Whether this file is the program with that SHA-256. `None` if it cannot be read.
 fn is_program(path: &Path, image: Sha256Hex) -> Option<bool> {
-    read_program(path).map(|bytes| Sha256Hex::of(&bytes) == image)
+    read_program_no_follow(path).map(|bytes| Sha256Hex::of(&bytes) == image)
+}
+
+/// Reads a regular non-reparse program file that something may have open for itself alone for a moment (`PK-18`).
+fn read_program_no_follow(path: &Path) -> Option<Vec<u8>> {
+    if !is_regular_file_no_follow(path) {
+        return None;
+    }
+    let in_use = |err: &std::io::Error| error_code(err) == ERROR_SHARING_VIOLATION;
+    Patience::new()
+        .repeat(in_use, || {
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            let mut file = options.open(path)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+        .ok()
 }
 
 /// Reads a program that something may have open for itself alone for a moment.
 fn read_program(path: &Path) -> Option<Vec<u8>> {
-    let in_use = |err: &std::io::Error| error_code(err) == ERROR_SHARING_VIOLATION;
-    Patience::new().repeat(in_use, || fs::read(path)).ok()
+    read_program_no_follow(path)
+}
+
+/// Atomically stages `bytes` onto `dest` via a same-directory no-follow temporary file, syncing it, applying
+/// `SDDL_PROGRAM_FILE`, renaming into place (deleting any existing `dest` with POSIX delete semantics under `PK-28`),
+/// and verifying custody + SHA-256 read-back (`PK-18`, items 2–3).
+fn stage_program_atomic(dest: &Path, bytes: &[u8]) -> Result<(), Stuck> {
+    let Some(dir) = dest.parent() else { return Err(Stuck::NotOurs) };
+    let mut rand = [0u8; 8];
+    if OsRandom.fill_bytes(&mut rand).is_err() {
+        return Err(Stuck::Refused(0));
+    }
+    let mut suffix = String::with_capacity(16);
+    for byte in rand {
+        let _ = fmt::Write::write_fmt(&mut suffix, format_args!("{byte:02x}"));
+    }
+    let tmp = dir.join(format!("ownrmm-stage.{suffix}.tmp"));
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .map_err(|err| Stuck::Refused(error_code(&err)));
+    if let Err(err) = written {
+        let _ = remove(&tmp);
+        return Err(err);
+    }
+    if apply_protected_dacl(&tmp, SDDL_PROGRAM_FILE).is_err() {
+        let _ = remove(&tmp);
+        return Err(Stuck::NotOurs);
+    }
+    if fs::symlink_metadata(dest).is_ok()
+        && let Err(err) = Patience::new().repeat(Stuck::in_use, || remove(dest))
+    {
+        let _ = remove(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = set_aside(&tmp, dest) {
+        let _ = remove(&tmp);
+        return Err(err);
+    }
+    if apply_protected_dacl(dest, SDDL_PROGRAM_FILE).is_err()
+        || verify_path_custody(dest, AclPolicy::ProgramBinary, true).is_err()
+    {
+        return Err(Stuck::NotOurs);
+    }
+    let want = Sha256Hex::of(bytes);
+    if read_program_no_follow(dest).is_some_and(|got| Sha256Hex::of(&got) == want) {
+        Ok(())
+    } else {
+        Err(Stuck::Refused(0))
+    }
+}
+
+/// Writes the plain way-back file name into `ownrmm-agent.exe.back` atomically with `Patience` retry and
+/// `SDDL_PROGRAM_FILE` (`PK-18`, items 3 & 5).
+fn write_way_back_record(exe: &Path, name: &str) -> Result<(), Stuck> {
+    let Some(name) = parse_way_back_name(name) else { return Err(Stuck::NotOurs) };
+    stage_program_atomic(&exe.with_extension(WAY_BACK_EXTENSION), name.as_bytes())
+}
+
+/// Whether a fresh `ownrmm-agent.exe.held` marker (< 60 s old) says `make_room` already exhausted `PK-28` during this
+/// rollback (`PK-18`, item 2). When `expect_image` is `Some`, the marker's SHA-256 must also match.
+fn fresh_held(exe: &Path, expect_image: Option<Sha256Hex>) -> bool {
+    let held = exe.with_extension(HELD_EXTENSION);
+    let Ok(meta) = fs::symlink_metadata(&held) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else { return false };
+    let Ok(age) = SystemTime::now().duration_since(modified) else { return false };
+    if age >= HELD_MAX_AGE {
+        return false;
+    }
+    let Some(raw) = read_program_no_follow(&held) else { return false };
+    let Ok(text) = std::str::from_utf8(&raw) else { return false };
+    let Ok(recorded_image) = Sha256Hex::parse(text.trim()) else { return false };
+    expect_image.is_none_or(|want| recorded_image == want)
+}
+
+fn write_held(exe: &Path, image: Sha256Hex) {
+    let held = exe.with_extension(HELD_EXTENSION);
+    let text = image.to_string();
+    let _ = stage_program_atomic(&held, text.as_bytes());
+}
+
+fn clear_held(exe: &Path) {
+    let _ = remove(&exe.with_extension(HELD_EXTENSION));
+}
+
+/// Drops a repair package's own pending rename right after `InstallFiles` rolls back, without moving `ownrmm-agent.exe`
+/// away (`PK-18`, item 2). Prevents an interrupted repair whose pre-repair binary was held open from leaving the
+/// repairing package's older binary in `PendingFileRenameOperations` for `UndoRemoval` to mistake as a way back.
+fn drop_repair_schedule(image: Sha256Hex) {
+    let _ = stop_service(DEFAULT_SERVICE_NAME);
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(dir) = exe.parent() else { return };
+    let (_, earlier) = waiting_for(&exe, image);
+    let _ = forget_scheduled(dir, &earlier);
 }
 
 /// Runs in a rollback before Windows Installer puts the old program back, and moves the new one out of its way (`PK-18`).
@@ -565,12 +823,15 @@ fn make_room(image: Sha256Hex) {
         keep_program(&exe);
         return;
     }
-    if set_aside(&exe, &exe.with_extension(UNDONE_EXTENSION)).is_ok() {
+    let aside = exe.with_extension(UNDONE_EXTENSION);
+    let moved = if fresh_held(&exe, Some(image)) { set_aside_once(&exe, &aside) } else { set_aside(&exe, &aside) };
+    if moved.is_ok() {
+        clear_held(&exe);
         // The restart rules may have started it again meanwhile.
         let _ = stop_service(DEFAULT_SERVICE_NAME);
     } else {
-        // Then Windows starts the service with this one. If the configure action never ran, nobody has protected it yet,
-        // and the agent refuses to run from a program that others may change.
+        write_held(&exe, image);
+        // If `UndoRemoval` later falls back to deferred-only recovery, keep `exe` protected.
         let _ = protect_files(&exe);
     }
 }
@@ -622,16 +883,56 @@ fn put_kept_back(exe: &Path) -> KeptRestore {
     msi_setup::restore_kept_program(exe, &kept, &aside, &mut ops)
 }
 
+/// Gives a program, which may be running, another name, trying once immediately.
+fn set_aside_once(exe: &Path, aside: &Path) -> Result<(), Stuck> {
+    fs::rename(exe, aside).map_err(|err| match error_code(&err) {
+        // The program may run, so only this error says that somebody else has it open.
+        ERROR_SHARING_VIOLATION => Stuck::InUse,
+        code if aside.exists() => why(aside, code),
+        code => Stuck::Refused(code),
+    })
+}
+
 /// Gives a program, which may be running, another name. Nothing keeps that name for it.
 pub(super) fn set_aside(exe: &Path, aside: &Path) -> Result<(), Stuck> {
-    Patience::new().repeat(Stuck::in_use, || {
-        fs::rename(exe, aside).map_err(|err| match error_code(&err) {
-            // The program may run, so only this error says that somebody else has it open.
-            ERROR_SHARING_VIOLATION => Stuck::InUse,
-            code if aside.exists() => why(aside, code),
-            code => Stuck::Refused(code),
-        })
-    })
+    Patience::new().repeat(Stuck::in_use, || set_aside_once(exe, aside))
+}
+
+struct WindowsRollbackOps;
+
+impl RollbackRestoreOps for WindowsRollbackOps {
+    fn read_program(&self, path: &Path) -> Option<Vec<u8>> {
+        read_program_no_follow(path)
+    }
+
+    fn stop_service(&mut self) {
+        let _ = stop_service(DEFAULT_SERVICE_NAME);
+    }
+
+    fn rename_exe_aside(&mut self, exe: &Path, aside: &Path, wait_for_unlock: bool) -> bool {
+        if fs::symlink_metadata(aside).is_ok() {
+            let _ = remove(aside);
+        }
+        let outcome = if wait_for_unlock { set_aside(exe, aside) } else { set_aside_once(exe, aside) };
+        outcome.is_ok()
+    }
+
+    fn stage_program(&mut self, dest: &Path, bytes: &[u8]) -> bool {
+        stage_program_atomic(dest, bytes).is_ok()
+    }
+
+    fn rename_into_place(&mut self, from: &Path, to: &Path) -> bool {
+        set_aside(from, to).is_ok()
+    }
+
+    fn verify_existing_copy(&self, path: &Path, want: Sha256Hex) -> bool {
+        if !is_regular_file_no_follow(path) {
+            return false;
+        }
+        let _ = apply_protected_dacl(path, SDDL_PROGRAM_FILE);
+        verify_path_custody(path, AclPolicy::ProgramBinary, true).is_ok()
+            && read_program_no_follow(path).is_some_and(|got| Sha256Hex::of(&got) == want)
+    }
 }
 
 fn undo(stop: bool, alone: bool, image: Sha256Hex) -> Result<(), Stopped> {
@@ -880,59 +1181,153 @@ fn prepare_removal() -> Result<(), Stopped> {
     Ok(copy.sync_data().map_err(failed)?)
 }
 
-fn undo_removal() -> Result<(), Stopped> {
+fn undo_removal(before_stop: bool) -> Result<(), Stopped> {
     // Windows Installer puts the program, its folder and the service back, without their protection and restart rules.
     // The copy that `prepare_removal` made goes with everything else in the folder that is not the program.
     let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
+    let dir = exe.parent().ok_or(Refusal::WrongProgram)?;
+    let already_waited = fresh_held(&exe, None);
+    clear_held(&exe);
+    let quarantined = is_disabled_beside_update(&exe);
+
+    // `PK-18`, item 6: legitimate intervening updates saved in `.kept` always take precedence over any stale
+    // `PendingFileRenameOperations` way back from the cut-off installation.
     let kept_outcome = put_kept_back(&exe);
-    // Windows could not put the old program back, and will at the next restart. Without that file and that entry the
-    // program of the failed installation would stay for good, also one that does not start (PK-18).
-    let here = read_program(&exe);
+    match kept_outcome {
+        KeptRestore::Identical | KeptRestore::Restored => {
+            if let Err(refusal) = protect_program_with_files(&exe, &[], &[])
+                && !quarantined
+            {
+                return Err(refusal.into());
+            }
+            if matches!(kept_outcome, KeptRestore::Restored) && !quarantined {
+                // Windows has started the other one, or none if none ran when that installation began.
+                start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
+            }
+            return Ok(());
+        }
+        KeptRestore::Unresolved { preserve } => {
+            // Never stage `ownrmm-agent.rollback.exe` from (or keep/record) a stale pre-cutoff pending rename, and
+            // disable `OwnRMMAgent` before failing closed so `StopServices` rollback cannot start the wrong binary.
+            let _ = apply_protected_dacl(dir, SDDL_PROGRAM_DIR);
+            for path in &preserve {
+                let _ = apply_protected_dacl(path, SDDL_PROGRAM_FILE);
+            }
+            let _ = settle_with_schedule(&exe, &[], &preserve);
+            let _ = stop_service(DEFAULT_SERVICE_NAME);
+            let _ = disable_service_for_fail_closed(DEFAULT_SERVICE_NAME);
+            return Err(Refusal::Service.into());
+        }
+        KeptRestore::None => {}
+    }
+
+    // Check whether Windows Installer left a distinct previous program waiting for restart (`PK-18`, items 2–5).
+    let here = read_program_no_follow(&exe);
     let mut old = waiting(&exe);
     // One that cannot be read counts: leaving it costs a restart, deleting it could cost the only good program. Of two the
     // first is what was there before the first failure.
-    old.retain(|file| file.is_file() && read_program(file).is_none_or(|bytes| here.as_ref() != Some(&bytes)));
+    old.retain(|file| {
+        is_regular_file_no_follow(file)
+            && read_program_no_follow(file).is_none_or(|bytes| here.as_ref() != Some(&bytes))
+    });
     old.truncate(1);
-    let mut keep = old.clone();
-    if let KeptRestore::Unresolved { preserve } = &kept_outcome {
-        // Protect the program directory and every preserved file first, even if `exe` itself is absent after an
-        // interrupted rename/undo, and keep them out of `settle`'s deletion pass (`PK-18`, item 6; `F586`).
-        if let Some(dir) = exe.parent() {
-            let _ = apply_protected_dacl(dir, SDDL_PROGRAM_DIR);
+
+    let Some(way_back) = old.first().cloned() else {
+        if let Err(refusal) = protect_program_with_files(&exe, &[], &[])
+            && !quarantined
+        {
+            return Err(refusal.into());
         }
-        for path in preserve {
-            let _ = apply_protected_dacl(path, SDDL_PROGRAM_FILE);
-            if !keep.contains(path) {
-                keep.push(path.clone());
+        return Ok(());
+    };
+
+    let aside = exe.with_extension(UNDONE_EXTENSION);
+    let rollback_exe = exe.with_file_name(ROLLBACK_PROGRAM_FILE);
+    let mut ops = WindowsRollbackOps;
+    match msi_setup::restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, !already_waited, &mut ops) {
+        RollbackRestore::AlreadyCanonical | RollbackRestore::RestoredInPlace => {
+            // Crash-safe order (`PK-18`, item 2): `exe` already holds the verified copy, so retarget/tune SCM first,
+            // then clear both pending-rename values, and only after that delete `way_back` and rollback leftovers.
+            protect_files(&exe)?;
+            if !quarantined {
+                retarget_and_tune_registered_service(DEFAULT_SERVICE_NAME, &exe, &exe).map_err(|_| Refusal::Service)?;
             }
-        }
-    }
-    // In a quarantine the service is disabled, and stays so.
-    if let Err(refusal) = protect_program(&exe, &keep)
-        && !is_disabled_beside_update(&exe)
-        && !matches!(kept_outcome, KeptRestore::Unresolved { .. })
-    {
-        return Err(refusal.into());
-    }
-    if let Some(name) = old.first().and_then(|old| old.file_name()?.to_str()) {
-        let _ = fs::write(exe.with_extension(WAY_BACK_EXTENSION), name);
-        log_event(
-            EVENTLOG_WARNING_TYPE,
-            EVENT_WAITS_FOR_RESTART,
-            "The installation was taken back, but another program kept the agent's new program open. Windows puts the old \
-             one back at the next restart. Restart this PC, or install again.",
-        );
-    }
-    match kept_outcome {
-        KeptRestore::Restored => {
-            // Windows has started the other one, or none if none ran when that installation began.
-            start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
+            settle_with_schedule(&exe, &[], &[])?;
+            if !before_stop && !quarantined {
+                start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
+            }
             Ok(())
         }
-        KeptRestore::None | KeptRestore::Identical => Ok(()),
-        // Never start the wrong program when restoring `.kept` failed; fail while keeping `.kept` (and `.undone`) safe.
-        KeptRestore::Unresolved { .. } => Err(Refusal::Service.into()),
+        RollbackRestore::RunningRollbackCopy { way_back, rollback_exe } => {
+            let _ = apply_protected_dacl(dir, SDDL_PROGRAM_DIR);
+            let _ = apply_protected_dacl(&way_back, SDDL_PROGRAM_FILE);
+            let _ = apply_protected_dacl(&rollback_exe, SDDL_PROGRAM_FILE);
+            let _ = apply_protected_dacl(&exe, SDDL_PROGRAM_FILE);
+            if let Some(name) = way_back.file_name().and_then(OsStr::to_str) {
+                let _ = write_way_back_record(&exe, name);
+            }
+            let retargeted = if quarantined {
+                true
+            } else {
+                retarget_and_tune_registered_service(DEFAULT_SERVICE_NAME, &exe, &rollback_exe).is_ok()
+            };
+            if retargeted {
+                settle_with_schedule(&exe, std::slice::from_ref(&way_back), &[way_back.clone(), rollback_exe])?;
+                log_event(
+                    EVENTLOG_WARNING_TYPE,
+                    EVENT_WAITS_FOR_RESTART,
+                    "The installation was taken back, but another program kept ownrmm-agent.exe open. The previous \
+                     agent is running immediately from its protected rollback copy, and Windows puts ownrmm-agent.exe \
+                     back at the next restart. Restart this PC, or install again.",
+                );
+                if !before_stop && !quarantined {
+                    start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
+                }
+                Ok(())
+            } else {
+                preserve_deferred_fallback(&exe, dir, &way_back, &rollback_exe, quarantined);
+                Ok(())
+            }
+        }
+        RollbackRestore::FallbackDeferred { way_back } => {
+            preserve_deferred_fallback(&exe, dir, &way_back, &rollback_exe, quarantined);
+            Ok(())
+        }
     }
+}
+
+/// Preserves the `PK-18` deferred fallback (protected way back, `.back` record, scheduled delete+rename, and any
+/// `ownrmm-agent.rollback.exe` that SCM still targets) and writes warning event 104 (`Q-246`).
+fn preserve_deferred_fallback(exe: &Path, dir: &Path, way_back: &Path, rollback_exe: &Path, quarantined: bool) {
+    let _ = apply_protected_dacl(dir, SDDL_PROGRAM_DIR);
+    let _ = apply_protected_dacl(way_back, SDDL_PROGRAM_FILE);
+    let _ = apply_protected_dacl(exe, SDDL_PROGRAM_FILE);
+    let mut keep_files = vec![way_back.to_path_buf()];
+    let scm_on_rollback = exe.to_str().is_some_and(|canonical_str| {
+        query_service_config(DEFAULT_SERVICE_NAME).is_ok_and(|info| {
+            classify_service_command(&info.binary_path_name, canonical_str, true)
+                .is_some_and(|target| target.kind == ServiceProgramKind::Rollback)
+        })
+    });
+    if scm_on_rollback && is_regular_file_no_follow(rollback_exe) {
+        let _ = apply_protected_dacl(rollback_exe, SDDL_PROGRAM_FILE);
+        keep_files.push(rollback_exe.to_path_buf());
+    }
+    if let Some(name) = way_back.file_name().and_then(OsStr::to_str) {
+        let _ = write_way_back_record(exe, name);
+    }
+    let _ = settle_with_schedule(exe, &[way_back.to_path_buf()], &keep_files);
+    if !quarantined {
+        let target = if scm_on_rollback { rollback_exe } else { exe };
+        let _ = retarget_and_tune_registered_service(DEFAULT_SERVICE_NAME, exe, target);
+    }
+    log_event(
+        EVENTLOG_WARNING_TYPE,
+        EVENT_WAITS_FOR_RESTART,
+        "The installation was taken back, but another program kept ownrmm-agent.exe open and the protected rollback \
+         copy could not be started. Windows puts the old program back at the next restart. Restart this PC, or install \
+         again.",
+    );
 }
 
 /// Runs from the copy, after the service and the installed program are gone for good (`PK-19`, `PK-21`, `PK-27`).
@@ -1067,13 +1462,15 @@ fn finish_removal(user_sid: &str, version: Version) -> Result<(), Stopped> {
     Ok(())
 }
 
-/// Clears non-`removal` files left in `C:\Program Files\OwnRMM` when the folder passes custody checks (`PK-21`).
+/// Clears non-`removal` files left in `C:\Program Files\OwnRMM` when the folder passes custody checks, and drops any
+/// scheduled renames inside that folder so reboot cannot resurrect `ownrmm-agent.exe` (`PK-18` item 3, `PK-21`).
 fn clean_program_dir_non_removal(program_dir: Option<&Path>) {
     if let Some(program) = program_dir
         && verify_path_custody(program, AclPolicy::ProgramBinary, true).is_ok()
     {
         let _ = Patience::new().repeat(Stuck::in_use, || clear_folder(program, &[REMOVAL_DIR]));
     }
+    drop_scheduled_renames_on_removal(program_dir);
 }
 
 /// What local removal knows about the server's record (`PR-185.7`, `F589`).

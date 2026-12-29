@@ -163,15 +163,18 @@ $actions = @(
     # After InstallValidate, which turns the removal of the only feature into REMOVE="ALL".
     , @('SetRemovalProgram', 51, 'RemovalProgram', "$program\removal\ownrmm-agent.exe", $removal, 1420)
     , @('SetCommandProgram', 51, 'CommandProgram', '[System64Folder]cmd.exe', $removal, 1430)
-    # After a cancelled removal, upgrade or repair, when the service and the program are back. Windows restores neither
-    # the protection of the folder nor the restart rules.
-    , @('UndoRemoval', $rollback, 'agent', 'msi undo-removal', 'Installed', 1850)
+    # After a cancelled removal, upgrade or repair, when the service and the program are back. Sequenced after
+    # StopServices and before PrepareRemoval and DeleteServices so on rollback it runs after files and service
+    # registration are restored and before StopServices starts the service (PK-17, PK-18, Q-246).
+    , @('UndoRemoval', $rollback, 'agent', 'msi undo-removal --before-stop 1', 'Installed', 1950)
     # 64: a package whose program is gone can still be removed (PK-19).
-    , @('PrepareRemoval', ($inPlace + 64), 'agent', 'msi prepare-removal', $removal, 1860)
+    , @('PrepareRemoval', ($inPlace + 64), 'agent', 'msi prepare-removal', $removal, 1960)
     # Before Windows puts the old program back: something may have the new one open. Without an old package nothing would
     # delete what this moves aside. An upgrade also has it before its files, for one that is stopped while it writes them.
-    # The old package puts its program back after both. A repair does that together with its files (PK-18).
+    # A repair instead drops any package-owned pending rename right after InstallFiles rolls back without moving the program
+    # away, and UndoRemoval then restores the waiting pre-repair program in place or via ownrmm-agent.rollback.exe (PK-18).
     , @('MakeRoomEarly', $rollback, 'agent', "msi make-room --image $image", 'OLDERFOUND', 3990)
+    , @('DropRepairSchedule', $rollback, 'agent', "msi drop-repair-schedule --image $image", $repair, 3995)
     , @('MakeRoom', $rollback, 'agent', "msi make-room --image $image", "OLDERFOUND OR ($repair)", 4005)
     , @('UndoConfigure', $rollback, 'agent', "msi undo --stop 1 --older ""[OLDERFOUND]"" --image $image", $first, 5810)
     , @('UndoRepair', $rollback, 'agent', "msi undo --stop 0 --older """" --image $image", $repair, 5815)

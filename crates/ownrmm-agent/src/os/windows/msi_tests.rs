@@ -1,7 +1,7 @@
 //! Native tests of what the package's actions accept and delete (`P4.4b1`). They work in folders of their own under
 //! `C:\ProgramData`, where a standard user may make folders too.
 
-use std::os::windows::fs::{OpenOptionsExt as _, symlink_dir, symlink_file};
+use std::os::windows::fs::{symlink_dir, symlink_file};
 use std::os::windows::io::AsRawHandle as _;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -692,4 +692,51 @@ fn q266_pk_13_pk_21_hklm_fallback_removal_marker_write_check_and_clear() {
     removal_mark::clear_in(&test_key, &second).expect("clear second");
     assert_eq!(removal_mark::has_in(&test_key, &second), Ok(false));
     assert_eq!(hklm_key_exists(&test_key), Ok(false));
+}
+
+#[test]
+fn q246_pk_18_windows_immediate_rollback_staging_held_fallback_and_way_back_validation() {
+    let _shared = handle_activity_shared();
+    let folder = Folder::new();
+    let exe = folder.file("ownrmm-agent.exe", "new-replacement-bytes", SDDL_PROGRAM_FILE);
+    let way_back = folder.file("TB9999.tmp", "previous-agent-bytes", SDDL_PROGRAM_FILE);
+    let aside = exe.with_extension(UNDONE_EXTENSION);
+    let rollback_exe = exe.with_file_name(ROLLBACK_PROGRAM_FILE);
+
+    // 1. Write and validate `.back` record (including rejecting traversal/separators).
+    write_way_back_record(&exe, "TB9999.tmp").expect("write valid .back");
+    assert_eq!(recorded(&exe), Some(way_back.clone()));
+    assert!(write_way_back_record(&exe, r"..\escape.exe").is_err());
+    fs::write(exe.with_extension(WAY_BACK_EXTENSION), r"..\escape.exe").expect("corrupt .back");
+    assert_eq!(recorded(&exe), None, "malicious .back content must be ignored");
+    write_way_back_record(&exe, "TB9999.tmp").expect("restore valid .back");
+
+    // 2. While `ownrmm-agent.exe` is held open against deletion/rename (`FILE_SHARE_READ` only),
+    //    `restore_waiting_program` stages a custody-verified `ownrmm-agent.rollback.exe` and keeps `way_back` intact.
+    let held = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&exe).expect("hold exe");
+    let mut ops = WindowsRollbackOps;
+    let outcome = msi_setup::restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, false, &mut ops);
+    assert_eq!(
+        outcome,
+        RollbackRestore::RunningRollbackCopy { way_back: way_back.clone(), rollback_exe: rollback_exe.clone() }
+    );
+    assert_eq!(fs::read_to_string(&rollback_exe).expect("read rollback copy"), "previous-agent-bytes");
+    assert_eq!(fs::read_to_string(&way_back).expect("way_back stays intact"), "previous-agent-bytes");
+    assert!(verify_path_custody(&rollback_exe, AclPolicy::ProgramBinary, true).is_ok());
+    // `.held` fresh check round-trips the image hash and clears cleanly.
+    let img = Sha256Hex::of(b"new-replacement-bytes");
+    write_held(&exe, img);
+    assert!(fresh_held(&exe, Some(img)));
+    assert!(!fresh_held(&exe, Some(Sha256Hex::of(b"other"))));
+    clear_held(&exe);
+    assert!(!fresh_held(&exe, None));
+    drop(held);
+
+    // 3. Once the hold releases, `restore_waiting_program` copies `way_back` onto `exe` in place while keeping
+    //    `way_back` intact until the caller clears `PendingFileRenameOperations` and calls `settle`.
+    let outcome = msi_setup::restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, false, &mut ops);
+    assert_eq!(outcome, RollbackRestore::RestoredInPlace);
+    assert_eq!(fs::read_to_string(&exe).expect("restored exe"), "previous-agent-bytes");
+    assert_eq!(fs::read_to_string(&way_back).expect("way_back survives until settle"), "previous-agent-bytes");
+    assert!(verify_path_custody(&exe, AclPolicy::ProgramBinary, true).is_ok());
 }
