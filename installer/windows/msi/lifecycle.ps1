@@ -621,6 +621,7 @@ function Test-Updated($Which, [string]$Ended, [string]$Reason, [int]$Seconds) {
     Want (Get-Service OwnRMMAgent).Status 'Running' "$Ended, service"; Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $Which.Image "$Ended, program"
     Want (@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$program*" }).Count) 1 "$Ended, processes"; Want (Get-Settings) $script:settings "$Ended, settings"
     Want ((Get-Acl -LiteralPath $exe).Sddl -match ';;;BU\)') $true "$Ended, users may read the program again"; Want (Get-Scheduled) '' "$Ended, nothing is scheduled"
+    Want (Test-Path -LiteralPath "$program\THIRD-PARTY-NOTICES.txt") $true "$Ended, THIRD-PARTY-NOTICES.txt"
     $null = & $exe verify-custody 2>&1; Want $LASTEXITCODE 0 "$Ended, verify-custody"
     $said = @(& $exe updates show 2>&1 | ForEach-Object { "$_" }) -join '; '; Want ($said -match "Last update +$([regex]::Escape($two.Version)): $Ended \($Reason\)") $true "$Ended, what the PC remembers ($said)"
     Want ($said -match "Barred up to +$(if ($Ended -eq 'rolled back') { [regex]::Escape($two.Version) } else { 'none' })") $true "$Ended, the bar ($said)"; Want ($said -match '0123456789abcdef') $true "$Ended, the retired key"
@@ -1288,7 +1289,7 @@ $cases = [ordered]@{
         # Windows had scheduled the exchange for its next restart, which would undo the next try.
         Want (Get-Scheduled) '' 'nothing is scheduled'
         Want (Invoke-Msi "/i ""$second"" /qn") 0 'the next try'; Test-Agent $two 'the next try'
-        Want ((Get-ChildItem $program -Force).Name -join ' ') 'ownrmm-agent.exe' 'what is in the folder'
+        Want ((@(Get-ChildItem -LiteralPath $program -Force | Select-Object -ExpandProperty Name) | Sort-Object) -join ' ') 'ownrmm-agent.exe THIRD-PARTY-NOTICES.txt' 'what is in the folder'
     }
     'busy-refused-while-held' = {
         # A scanner has the new program open while a refused install takes it back. Windows renames it and deletes it at the
@@ -1304,7 +1305,7 @@ $cases = [ordered]@{
             } finally { $held.Dispose() }
             if ($code -ne 0) { Want $code 1603 "$share, a clean refusal"; Want (Invoke-Msi "/i ""$second"" /qn SERVERHOST=$serverHost") 0 "$share, the next try" }
             Test-Agent $two "$share, afterwards"; Want (Get-Scheduled) '' "$share, nothing is scheduled"
-            Want ((Get-ChildItem -LiteralPath $program -Force).Name -join ' ') 'ownrmm-agent.exe' "$share, what is in the folder"
+            Want ((@(Get-ChildItem -LiteralPath $program -Force | Select-Object -ExpandProperty Name) | Sort-Object) -join ' ') 'ownrmm-agent.exe THIRD-PARTY-NOTICES.txt' "$share, what is in the folder"
             Invoke-Removal "/x ""$second"" /qn" "$share, the removal"; Test-Gone "$share, removed"
         }
     }

@@ -99,7 +99,7 @@ const HELD_MAX_AGE: Duration = Duration::from_secs(60);
 /// The copy of the program that finishes a removal, in [`REMOVAL_DIR`]. The package's last action deletes it by this name.
 const REMOVAL_PROGRAM: &str = "ownrmm-agent.exe";
 /// Third-party software notices shipped beside `ownrmm-agent.exe` (`P5.6`, `PK-1`).
-const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.txt";
+pub(super) const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.txt";
 
 /// Where Windows keeps what it renames and deletes at its next restart.
 const SESSION_MANAGER: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
@@ -759,7 +759,7 @@ fn waiting_for(exe: &Path, image: Sha256Hex) -> (Vec<PathBuf>, Vec<PathBuf>) {
 }
 
 /// Whether `path` exists as a regular non-reparse file.
-fn is_regular_file_no_follow(path: &Path) -> bool {
+pub(super) fn is_regular_file_no_follow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 

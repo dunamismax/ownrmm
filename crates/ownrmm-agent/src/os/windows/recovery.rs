@@ -64,7 +64,9 @@ use super::acl::{AclPolicy, CustodyError, OwnedSecurityDescriptor, apply_protect
 use super::deleting;
 use super::driver::ServiceSignal;
 use super::handle::{OwnedHandle, OwnedScHandle, path_to_wide_null, to_wide_null, wide_ptr_to_string};
-use super::msi::{SDDL_PROGRAM_FILE, clear_folder, forget_scheduled, log_event};
+use super::msi::{
+    NOTICES_FILE, SDDL_PROGRAM_FILE, clear_folder, forget_scheduled, is_regular_file_no_follow, log_event,
+};
 use super::registry::{OwnedHkey, read_hklm_string};
 use super::service::{retarget_service_preserving_state_dir, wake_service};
 use super::state_value;
@@ -681,12 +683,17 @@ impl Place for WindowsPlace {
         let Some(folder) = self.program.parent() else { return false };
         let is_dropped = forget_scheduled(folder, &[]).is_ok();
         // What a failed installation left beside the program is worth nothing without its entry. An installation that still
-        // goes on needs its own.
+        // goes on needs its own. Keep a regular non-reparse `THIRD-PARTY-NOTICES.txt` (`P5.6`, `PK-1`).
         if is_dropped
             && !installer_at_work()
             && let Some(name) = self.program.file_name().and_then(|name| name.to_str())
         {
-            let _ = clear_folder(folder, &[name]);
+            let notices = folder.join(NOTICES_FILE);
+            let mut keep = vec![name];
+            if is_regular_file_no_follow(&notices) {
+                keep.push(NOTICES_FILE);
+            }
+            let _ = clear_folder(folder, &keep);
         }
         is_dropped
     }
@@ -1434,5 +1441,39 @@ mod tests {
         let (alive, starts) = read_life(&key, awake_ms().expect("awake")).expect("readable");
         assert_eq!(alive, None, "early rest must never write a sign of life");
         assert_eq!(starts.len(), MANY_STARTS as usize);
+    }
+
+    #[test]
+    fn p5_6_pk_1_drop_scheduled_preserves_regular_notices_and_removes_stray_or_symlink_notices() {
+        use std::os::windows::fs::symlink_file;
+
+        let _guard = handle_activity_shared();
+        let mut pc = Pc::new();
+        let notices = pc.folder.join(NOTICES_FILE);
+        let stray = pc.folder.join("TB9999.tmp");
+        fs::write(&notices, b"OwnRMM third-party notices\n").expect("write notices");
+        apply_protected_dacl(&notices, SDDL_PROGRAM_FILE).expect("protect notices");
+        fs::write(&stray, b"stray").expect("write stray");
+
+        assert!(pc.place.drop_scheduled());
+        assert!(pc.place.program.is_file(), "program must survive drop_scheduled");
+        assert_eq!(
+            fs::read_to_string(&notices).expect("regular notices must survive drop_scheduled"),
+            "OwnRMM third-party notices\n"
+        );
+        assert!(!stray.exists(), "stray leftover must be removed by drop_scheduled");
+
+        // Replace `THIRD-PARTY-NOTICES.txt` with a symlink to an external file: `drop_scheduled` must remove the
+        // symlink itself without following it or touching the target.
+        fs::remove_file(&notices).expect("remove regular notices");
+        let outside = Pc::new();
+        let target = outside.folder.join("keep.txt");
+        fs::write(&target, b"untouched").expect("write target");
+        symlink_file(&target, &notices).expect("symlink notices");
+
+        assert!(pc.place.drop_scheduled());
+        assert!(pc.place.program.is_file(), "program must survive symlink cleanup");
+        assert!(fs::symlink_metadata(&notices).is_err(), "symlink notices must be removed");
+        assert_eq!(fs::read_to_string(&target).expect("target untouched"), "untouched");
     }
 }
