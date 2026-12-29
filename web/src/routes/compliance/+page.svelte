@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
 	import type {
+		BackupDeviceHealth,
 		ComplianceDeviceSummary,
 		ComplianceState,
 		ComplianceStatus,
@@ -29,6 +30,8 @@
 		staleReasonLabel,
 		unknownReasonLabel
 	} from '#lib/console/compliance.ts';
+	import { BACKUP_DEVICE_HEALTHS } from '#lib/console/backups.ts';
+	import BackupsPanel from '#lib/console/backups/BackupsPanel.svelte';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
 	import ExportButtons from '#lib/console/ExportButtons.svelte';
 	import {
@@ -47,12 +50,13 @@
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 	import { RINGS } from '#lib/console/update-policy.ts';
 
-	type ComplianceTab = 'defender' | 'patching' | 'reboots';
+	type ComplianceTab = 'defender' | 'patching' | 'reboots' | 'backups';
 
 	const COMPLIANCE_TABS: readonly { id: ComplianceTab; label: string }[] = [
 		{ id: 'defender', label: 'Defender compliance' },
 		{ id: 'patching', label: 'Patch compliance' },
-		{ id: 'reboots', label: 'Pending reboots' }
+		{ id: 'reboots', label: 'Pending reboots' },
+		{ id: 'backups', label: 'Backups' }
 	];
 
 	const PAGE_LIMIT = 100;
@@ -62,6 +66,7 @@
 	let initialPatchRing = $state<DeviceRing | ''>('');
 	let initialPatchState = $state<PatchDeviceState | ''>('');
 	let initialPatchServicing = $state<PatchServicingStatus | ''>('');
+	let initialBackupStatus = $state<BackupDeviceHealth | ''>('');
 	let tenantFilter = $state<string>('');
 	let siteFilter = $state<string>('');
 	let statusFilter = $state<ComplianceStatus | ''>('');
@@ -128,7 +133,12 @@
 	onMount(() => {
 		const params = new URLSearchParams(window.location.search);
 		const urlTab = params.get('tab');
-		if (urlTab === 'patching' || urlTab === 'reboots' || urlTab === 'defender') {
+		if (
+			urlTab === 'patching' ||
+			urlTab === 'reboots' ||
+			urlTab === 'backups' ||
+			urlTab === 'defender'
+		) {
 			activeTab = urlTab;
 		}
 		const urlTenant = params.get('tenant_id') ?? '';
@@ -144,6 +154,9 @@
 		if (urlSite !== '') siteFilter = urlSite;
 		if (COMPLIANCE_STATUSES.some((s) => s.status === urlStatus)) {
 			statusFilter = urlStatus as ComplianceStatus;
+		}
+		if (BACKUP_DEVICE_HEALTHS.some((s) => s.status === urlStatus)) {
+			initialBackupStatus = urlStatus as BackupDeviceHealth;
 		}
 		if (DF56_STATES.some((s) => s.state === urlDf56)) {
 			df56Filter = urlDf56 as ComplianceState;
@@ -474,7 +487,9 @@
 			? 'Patch compliance — OwnRMM'
 			: activeTab === 'reboots'
 				? 'Pending reboots — OwnRMM'
-				: 'Defender compliance — OwnRMM'}
+				: activeTab === 'backups'
+					? 'Backups — OwnRMM'
+					: 'Defender compliance — OwnRMM'}
 	</title>
 </svelte:head>
 
@@ -535,6 +550,22 @@
 					initialTenantId={tenantFilter}
 					initialSiteId={siteFilter}
 					initialRing={initialPatchRing}
+					initialQuery={appliedQuery}
+				/>
+			</div>
+		{:else if activeTab === 'backups'}
+			<div
+				id="compliance-tabpanel-backups"
+				role="tabpanel"
+				aria-labelledby="compliance-tab-backups"
+			>
+				<div class="page-head">
+					<h1>Backups</h1>
+				</div>
+				<BackupsPanel
+					initialTenantId={tenantFilter}
+					initialSiteId={siteFilter}
+					initialStatus={initialBackupStatus}
 					initialQuery={appliedQuery}
 				/>
 			</div>

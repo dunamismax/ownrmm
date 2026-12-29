@@ -721,6 +721,73 @@ export class SimulatedAgent {
 		return await this.waitForFrame((f) => f.t === 'patch.report_ack' && f.re === seq);
 	}
 
+	/**
+	 * Sends a real `backup.report` (`backup.v2`, `PR-261`) frame and waits for `backup.report_ack`.
+	 * Requires `'backup.v2'` in the `features` announced during `connect()`.
+	 */
+	async sendBackupReport(report: {
+		report_id?: string;
+		sequence: number;
+		collected_at_ms: number;
+		time_source?: 'server_estimate' | 'device_wall_clock';
+		device_now_ms: number;
+		state: 'found' | 'not_found' | 'unavailable';
+		program_present?: boolean;
+		incomplete?: boolean;
+		installations: Array<{
+			source_id: string;
+			place: 'program_data' | 'system_profile' | 'user_local' | 'user_roaming';
+			unreadable?: string;
+			database_version?: number;
+			jobs_omitted?: number;
+			jobs: Array<{
+				job_id: number;
+				last_run: {
+					outcome: 'success' | 'warning' | 'error' | 'failed' | 'interrupted' | 'never' | 'unknown';
+					reason?: string;
+					started_ms?: number;
+					ended_ms?: number;
+					duration_ms?: number;
+				};
+				last_completed_ms?: number;
+				last_error?: {
+					at_ms: number;
+					category:
+						| 'encryption'
+						| 'storage_space'
+						| 'authentication'
+						| 'locked_or_busy'
+						| 'remote_missing_or_corrupt'
+						| 'local_database'
+						| 'cancelled_or_timeout'
+						| 'network'
+						| 'source_or_permission'
+						| 'configuration'
+						| 'other';
+				};
+			}>;
+		}>;
+	}): Promise<Record<string, unknown>> {
+		this.#seq += 1;
+		const seq = this.#seq;
+		this.#sendText(
+			JSON.stringify({
+				t: 'backup.report',
+				seq,
+				report_id: report.report_id ?? randomUUID(),
+				sequence: report.sequence,
+				collected_at_ms: report.collected_at_ms,
+				time_source: report.time_source ?? 'server_estimate',
+				device_now_ms: report.device_now_ms,
+				state: report.state,
+				...(report.program_present ? { program_present: true } : {}),
+				...(report.incomplete ? { incomplete: true } : {}),
+				installations: report.installations
+			})
+		);
+		return await this.waitForFrame((f) => f.t === 'backup.report_ack' && f.re === seq);
+	}
+
 	async sendPolicyReport(report: {
 		sequence: number;
 		policy_sha256: string | null;

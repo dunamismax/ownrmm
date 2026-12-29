@@ -13,6 +13,10 @@ import type {
 	ArchivedTenant,
 	AssignPolicyRequest,
 	AuditEvent,
+	BackupDeviceHealth,
+	BackupDevicesResponse,
+	BackupMonitorSettingsResponse,
+	BackupSummaryResponse,
 	CancelJobResponse,
 	ChangeOperatorRequest,
 	ChangePasswordRequest,
@@ -37,6 +41,7 @@ import type {
 	DecideGlobalUpdateRequest,
 	DecideUpdateRequest,
 	DefenderComplianceMatrixResponse,
+	DeviceBackupResponse,
 	DeviceDefenderComplianceDetail,
 	DeviceEffectivePolicy,
 	DeviceInfo,
@@ -155,6 +160,7 @@ import type {
 	UninstallSource,
 	UpdateAlertRouteRequest,
 	UpdateAgentsResponse,
+	UpdateBackupMonitorSettingsRequest,
 	UpdateDecisionInfo,
 	UpdateDecisionPreviewResponse,
 	UpdateDecisionResponse,
@@ -3081,6 +3087,141 @@ export class ApiClient {
 			fallbackFilename: `ownrmm-inventory.${options.format}`,
 			tenantScoped: isTenant,
 			signal
+		});
+	}
+
+	// ---- Duplicati backup monitors (P4.2, BK-18 to BK-28, MT-305 to MT-307) ----
+
+	/** Per-device evaluated Duplicati backup detail (`MT-305`, `Action::SeeDevices`). */
+	getDeviceBackup(
+		tenantId: string,
+		deviceId: string,
+		signal?: AbortSignal
+	): Promise<DeviceBackupResponse> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/backup`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	/** Tenant-scoped backup monitor summary (`MT-306`, `Action::SeeDevices`). */
+	getTenantBackupSummary(
+		tenantId: string,
+		options: { siteId?: string } = {},
+		signal?: AbortSignal
+	): Promise<BackupSummaryResponse> {
+		const query = buildQuery({ site_id: options.siteId });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/backups/summary${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	/** Tenant-scoped paginated backup devices drilldown (`MT-306`, `Action::SeeDevices`). */
+	listTenantBackupDevices(
+		tenantId: string,
+		options: {
+			siteId?: string;
+			status?: BackupDeviceHealth;
+			q?: string;
+			cursor?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<BackupDevicesResponse> {
+		const query = buildQuery({
+			site_id: options.siteId,
+			status: options.status,
+			q: options.q,
+			cursor: options.cursor,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/backups/devices${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	/** Fleet-wide backup monitor summary (`MT-306`, `Access::Session`). */
+	getFleetBackupSummary(
+		options: { tenantId?: string; siteId?: string } = {},
+		signal?: AbortSignal
+	): Promise<BackupSummaryResponse> {
+		const query = buildQuery({
+			tenant_id: options.tenantId,
+			site_id: options.siteId
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/backups/summary${query}`,
+			authenticated: true,
+			signal
+		});
+	}
+
+	/** Fleet-wide paginated backup devices drilldown (`MT-306`, `Access::Session`). */
+	listFleetBackupDevices(
+		options: {
+			tenantId?: string;
+			siteId?: string;
+			status?: BackupDeviceHealth;
+			q?: string;
+			cursor?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<BackupDevicesResponse> {
+		const query = buildQuery({
+			tenant_id: options.tenantId,
+			site_id: options.siteId,
+			status: options.status,
+			q: options.q,
+			cursor: options.cursor,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/backups/devices${query}`,
+			authenticated: true,
+			signal
+		});
+	}
+
+	/** Reads a tenant's backup monitor settings (`MT-307.1`, `Action::SeeDevices`). */
+	getTenantBackupSettings(
+		tenantId: string,
+		signal?: AbortSignal
+	): Promise<BackupMonitorSettingsResponse> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/backups/settings`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	/** Updates a tenant's backup monitor settings (`MT-307.2`, `Action::ManageTenantObjects`). */
+	updateTenantBackupSettings(
+		tenantId: string,
+		body: UpdateBackupMonitorSettingsRequest
+	): Promise<BackupMonitorSettingsResponse> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/backups/settings`,
+			body,
+			authenticated: true,
+			submissionKey: `update-backup-settings:${tenantId}`,
+			tenantScoped: true
 		});
 	}
 }

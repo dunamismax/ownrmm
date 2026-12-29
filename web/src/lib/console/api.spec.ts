@@ -1250,4 +1250,66 @@ describe('ApiClient invariants (P1.8b)', () => {
 			'GET /api/v1/tenants/t1/patch-compliance/export?format=pdf&q=huge'
 		]);
 	});
+
+	it('wires all 7 backup monitor API routes with exact paths, queries, and write tracking (MT-305 to MT-307)', async () => {
+		const calls: Array<{ method: string; url: string; body?: string }> = [];
+		const onWrite = vi.fn();
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			calls.push({
+				method: init?.method ?? 'GET',
+				url: String(input),
+				body: typeof init?.body === 'string' ? init.body : undefined
+			});
+			return jsonResponse(200, {});
+		});
+
+		const client = new ApiClient({ fetchFn, onWrite });
+
+		await client.getDeviceBackup('t1', 'd1');
+		await client.getTenantBackupSummary('t1', { siteId: 's1' });
+		await client.listTenantBackupDevices('t1', {
+			siteId: 's1',
+			status: 'overdue',
+			q: 'clinic',
+			cursor: '1.00000000-0000-4000-8000-000000000001',
+			limit: 50
+		});
+		await client.getFleetBackupSummary({ tenantId: 't1', siteId: 's1' });
+		await client.listFleetBackupDevices({
+			tenantId: 't1',
+			siteId: 's1',
+			status: 'failed',
+			q: 'ws',
+			cursor: '0.00000000-0000-4000-8000-000000000002',
+			limit: 25
+		});
+		await client.getTenantBackupSettings('t1');
+		expect(onWrite).not.toHaveBeenCalled();
+
+		await client.updateTenantBackupSettings('t1', {
+			mode: 'required',
+			overdue_after_hours: 24,
+			report_stale_after_hours: 4,
+			transient_after_hours: 8,
+			no_report_grace_hours: 2
+		});
+		expect(onWrite).toHaveBeenCalledTimes(1);
+
+		expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+			'GET /api/v1/tenants/t1/devices/d1/backup',
+			'GET /api/v1/tenants/t1/backups/summary?site_id=s1',
+			'GET /api/v1/tenants/t1/backups/devices?site_id=s1&status=overdue&q=clinic&cursor=1.00000000-0000-4000-8000-000000000001&limit=50',
+			'GET /api/v1/backups/summary?tenant_id=t1&site_id=s1',
+			'GET /api/v1/backups/devices?tenant_id=t1&site_id=s1&status=failed&q=ws&cursor=0.00000000-0000-4000-8000-000000000002&limit=25',
+			'GET /api/v1/tenants/t1/backups/settings',
+			'PUT /api/v1/tenants/t1/backups/settings'
+		]);
+		expect(JSON.parse(calls[6]!.body!)).toEqual({
+			mode: 'required',
+			overdue_after_hours: 24,
+			report_stale_after_hours: 4,
+			transient_after_hours: 8,
+			no_report_grace_hours: 2
+		});
+	});
 });

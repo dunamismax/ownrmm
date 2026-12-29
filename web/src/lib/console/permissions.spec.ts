@@ -12,6 +12,7 @@ import {
 	canEditTenantLibrary,
 	canExportReports,
 	canManageAlertRoutes,
+	canManageBackupSettings,
 	canManageEnrollmentTokens,
 	canManageOperators,
 	canManagePatchTargets,
@@ -514,6 +515,25 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(canManagePatchTargets(sa, null, false)).toBe(false);
 		expect(canManagePatchTargets(sa, 't-admin', true)).toBe(false);
 		expect(canManagePatchTargets(multi, 't-admin', true)).toBe(false);
+	});
+
+	it('lets only super_admin and tenant_admin edit backup monitor settings on active tenants (MT-307, Q-32)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		expect(canManageBackupSettings(sa, 't-admin', false)).toBe(true);
+		expect(canManageBackupSettings(multi, 't-admin', false)).toBe(true);
+		expect(canManageBackupSettings(multi, 't-tech', false)).toBe(false);
+		expect(canManageBackupSettings(multi, 't-audit', false)).toBe(false);
+		expect(canManageBackupSettings(multi, 't-foreign', false)).toBe(false);
+		expect(canManageBackupSettings(null, 't-admin', false)).toBe(false);
+		expect(canManageBackupSettings(sa, null, false)).toBe(false);
+		expect(canManageBackupSettings(sa, 't-admin', true)).toBe(false);
+		expect(canManageBackupSettings(multi, 't-admin', true)).toBe(false);
 	});
 
 	it('grants CSV/PDF report exports to all four roles on active tenants, fleet for any signed-in user, and archived tenants for super_admin only (MT-80, MT-298, Q-32)', () => {

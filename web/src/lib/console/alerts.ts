@@ -11,6 +11,20 @@ import type {
 } from '#lib/api/types.ts';
 import { formatDateTime, formatKib, shortId, type BadgeTone } from './format.ts';
 import {
+	backupDeviceHealthMeta,
+	backupErrorCategoryLabel,
+	backupJobHealthMeta,
+	backupPlaceLabel,
+	backupRecoveryBadge,
+	backupUnknownReasonLabel,
+	parseBackupDeviceHealth,
+	parseBackupErrorCategory,
+	parseBackupJobHealth,
+	parseBackupPlace,
+	parseBackupRecoveryStatus,
+	parseBackupUnknown
+} from './backups.ts';
+import {
 	evidenceSourceLabel,
 	parseRustDeskObservationStatus,
 	parseRustDeskVerdictCode,
@@ -106,8 +120,9 @@ export type AlertKindOption = {
 	label: string;
 };
 
-/** Built-in monitor kinds, direct kinds, agent removal, unapproved remote access and stopped rules. */
+/** Built-in monitor kinds, direct kinds, agent removal, unapproved remote access, backup status and stopped rules. */
 export const ALERT_KINDS: readonly AlertKindOption[] = [
+	{ kind: 'backup_status', label: 'Backup status' },
 	{ kind: 'agent_removed', label: 'Agent removed' },
 	{ kind: 'unapproved_remote_access', label: 'Unapproved remote access' },
 	{ kind: 'rule_stopped', label: 'Automation rule stopped' },
@@ -358,7 +373,18 @@ const DETAIL_LABELS: Record<string, string> = {
 	created_by: 'Created by operator ID',
 	occurrence_id: 'Occurrence ID',
 	stopped_at_ms: 'Stopped at',
-	device_id: 'Device ID'
+	device_id: 'Device ID',
+	device_status: 'Backup status',
+	recovery_status: 'Recovery verification',
+	report_stale: 'Report stale',
+	coverage_incomplete: 'Incomplete coverage',
+	program_present: 'Duplicati program present',
+	overdue_after_hours: 'Overdue threshold',
+	report_received_ms: 'Last report received',
+	report_age_ms: 'Report age',
+	failing_jobs: 'Failing backup jobs',
+	unreadable_installations: 'Unreadable installations',
+	missing_jobs: 'Jobs missing from incomplete report'
 };
 
 /** Why the server stopped a rule. A reason this console does not know is shown as it came. */
@@ -416,8 +442,9 @@ export function formatDetailValue(key: string, value: unknown): string {
 	if (typeof value === 'boolean') return value ? 'Yes' : 'No';
 	if (typeof value === 'number') {
 		if (key.endsWith('_kib')) return formatKib(value);
-		if (key.endsWith('_at_ms')) return formatDateTime(value);
+		if (key.endsWith('_at_ms') || key === 'report_received_ms') return formatDateTime(value);
 		if (key.endsWith('_ms')) return formatDurationMs(value);
+		if (key === 'overdue_after_hours') return value === 1 ? '1 hour' : `${value} hours`;
 		if (key === 'free_permille') return `${(value / 10).toFixed(1)}%`;
 		return value.toLocaleString();
 	}
@@ -470,10 +497,84 @@ export function formatDetailValue(key: string, value: unknown): string {
 			const status = parseRustDeskObservationStatus(value);
 			if (status) return rustDeskStatusBadge(status).label;
 		}
+		if (key === 'device_status') {
+			const status = parseBackupDeviceHealth(value);
+			if (status) return backupDeviceHealthMeta(status).label;
+		}
+		if (key === 'recovery_status') {
+			const status = parseBackupRecoveryStatus(value);
+			if (status) return backupRecoveryBadge(status).label;
+		}
 		return value === '' ? '""' : value;
 	}
 	if (Array.isArray(value)) {
 		if (value.length === 0) return 'None';
+		if (key === 'failing_jobs') {
+			return value
+				.map((item) => {
+					if (!item || typeof item !== 'object') return String(item);
+					const rec = item as Record<string, unknown>;
+					const place = parseBackupPlace(rec.place);
+					const source = typeof rec.source_id === 'string' ? rec.source_id : '';
+					const jobId = typeof rec.job_id === 'number' ? `Job #${rec.job_id}` : 'Job';
+					const health = parseBackupJobHealth(rec.status);
+					const category = parseBackupErrorCategory(rec.error_category);
+					const reason = parseBackupUnknown(rec.reason);
+					const parts = [
+						place ? backupPlaceLabel(place) : 'Unknown source',
+						source,
+						jobId,
+						health ? backupJobHealthMeta(health).label : String(rec.status ?? '')
+					].filter((p) => p !== '');
+					if (category) parts.push(backupErrorCategoryLabel(category));
+					if (reason) parts.push(backupUnknownReasonLabel(reason));
+					return parts.join(' · ');
+				})
+				.join('; ');
+		}
+		if (key === 'unreadable_installations') {
+			return value
+				.map((item) => {
+					if (!item || typeof item !== 'object') return String(item);
+					const rec = item as Record<string, unknown>;
+					const place = parseBackupPlace(rec.place);
+					const source = typeof rec.source_id === 'string' ? rec.source_id : '';
+					const reason = parseBackupUnknown(rec.reason);
+					return [
+						place ? backupPlaceLabel(place) : 'Unknown source',
+						source,
+						reason ? backupUnknownReasonLabel(reason) : 'Unreadable'
+					]
+						.filter((p) => p !== '')
+						.join(' · ');
+				})
+				.join('; ');
+		}
+		if (key === 'missing_jobs') {
+			return value
+				.map((item) => {
+					if (!item || typeof item !== 'object') return String(item);
+					const rec = item as Record<string, unknown>;
+					const place = parseBackupPlace(rec.place);
+					const source = typeof rec.source_id === 'string' ? rec.source_id : '';
+					const jobId = typeof rec.job_id === 'number' ? `Job #${rec.job_id}` : 'Job';
+					const lastHealth = parseBackupJobHealth(rec.last_health);
+					const lastSeen =
+						typeof rec.last_seen_ms === 'number'
+							? `last seen ${formatDateTime(rec.last_seen_ms)}`
+							: '';
+					return [
+						place ? backupPlaceLabel(place) : 'Unknown source',
+						source,
+						jobId,
+						lastHealth ? backupJobHealthMeta(lastHealth).label : '',
+						lastSeen
+					]
+						.filter((p) => p !== '')
+						.join(' · ');
+				})
+				.join('; ');
+		}
 		if (
 			(key === 'evidence_sources' || key === 'tracked_sources') &&
 			value.every((item) => typeof item === 'string')
@@ -540,7 +641,12 @@ export function formatDetailEntries(
 					.map((part) => part.charAt(0).toUpperCase() + part.slice(1))
 					.join(' ');
 			const isPlainFormattedArray =
-				(key === 'evidence_sources' || key === 'tracked_sources' || key === 'products') &&
+				(key === 'evidence_sources' ||
+					key === 'tracked_sources' ||
+					key === 'products' ||
+					key === 'failing_jobs' ||
+					key === 'unreadable_installations' ||
+					key === 'missing_jobs') &&
 				Array.isArray(rawValue);
 			const isComplex = typeof rawValue === 'object' && rawValue !== null && !isPlainFormattedArray;
 			return {

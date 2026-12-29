@@ -488,4 +488,67 @@ describe('alert formatting, filtering, and validation helpers (AL-1 to AL-20)', 
 			expect(entry.value).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
 		}
 	});
+
+	it('includes backup_status in ALERT_KINDS and formats AL-47 detail fields with Recovery: Untested and zero secrets', () => {
+		expect(ALERT_KINDS.some((k) => k.kind === 'backup_status')).toBe(true);
+		expect(alertKindLabel('backup_status')).toBe('Backup status');
+
+		const entries = formatDetailEntries({
+			device_status: 'failed',
+			recovery_status: 'untested',
+			report_stale: false,
+			coverage_incomplete: true,
+			program_present: true,
+			overdue_after_hours: 36,
+			report_received_ms: 1_800_000_000_000,
+			report_age_ms: 90_000,
+			failing_jobs: [
+				{
+					place: 'program_data',
+					source_id: '0123456789abcdef',
+					job_id: 1,
+					status: 'failed',
+					outcome: 'failed',
+					is_overdue: false,
+					error_category: 'authentication'
+				}
+			],
+			unreadable_installations: [
+				{
+					place: 'user_local',
+					source_id: 'fedcba9876543210',
+					reason: 'access_denied'
+				}
+			],
+			missing_jobs: [
+				{
+					place: 'program_data',
+					source_id: '0123456789abcdef',
+					job_id: 4,
+					last_seen_ms: 1_799_999_000_000,
+					last_health: 'overdue'
+				}
+			]
+		});
+		const byKey = new Map(entries.map((entry) => [entry.key, entry]));
+		expect(byKey.get('device_status')?.value).toBe('Failed');
+		expect(byKey.get('recovery_status')?.value).toBe('Recovery: Untested');
+		expect(byKey.get('overdue_after_hours')?.value).toBe('36 hours');
+		expect(byKey.get('report_received_ms')?.value).toBe(formatDateTime(1_800_000_000_000));
+		expect(byKey.get('failing_jobs')?.value).toBe(
+			'Machine (ProgramData) · 0123456789abcdef · Job #1 · Failed · Authentication'
+		);
+		expect(byKey.get('failing_jobs')?.monospace).toBe(false);
+		expect(byKey.get('unreadable_installations')?.value).toBe(
+			'A user (Local) · fedcba9876543210 · Access denied'
+		);
+		expect(byKey.get('missing_jobs')?.value).toContain(
+			'Machine (ProgramData) · 0123456789abcdef · Job #4 · Overdue'
+		);
+
+		for (const entry of entries) {
+			expect(entry.label).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN|BK)-\d+/);
+			expect(entry.value).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN|BK)-\d+/);
+		}
+	});
 });

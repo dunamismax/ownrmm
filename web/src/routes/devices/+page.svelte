@@ -451,6 +451,7 @@
 				</p>
 			</div>
 			<div class="row-actions">
+				<a href="{resolve('/compliance')}?tab=backups" class="button">Backup status</a>
 				{#if allowInventoryExport}
 					<ExportButtons
 						scopeTag="inventory"

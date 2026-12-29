@@ -330,6 +330,21 @@ export function canManagePatchTargets(
 	return role === 'super_admin' || role === 'tenant_admin';
 }
 
+/**
+ * MT-307, Q-32: updating a tenant's backup monitor mode and thresholds requires
+ * Action::ManageTenantObjects (`super_admin` and `tenant_admin` on an active tenant; never
+ * `technician` or `auditor`, never archived).
+ */
+export function canManageBackupSettings(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
 /** MT-116: creating, editing, or deleting tags requires admin role on an active tenant. */
 export function canManageTags(
 	session: SessionInfo | null,

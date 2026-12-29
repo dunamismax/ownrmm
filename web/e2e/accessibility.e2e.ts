@@ -1761,7 +1761,7 @@ test.describe('P1.8 keyboard-only operation, focus visibility, and inline error 
 			'true'
 		);
 		await page.keyboard.press('End');
-		await expect(page.getByRole('tab', { name: 'Updates' })).toHaveAttribute(
+		await expect(page.getByRole('tab', { name: 'Backups' })).toHaveAttribute(
 			'aria-selected',
 			'true'
 		);

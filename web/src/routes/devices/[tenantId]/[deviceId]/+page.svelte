@@ -40,6 +40,14 @@
 		staleReasonLabel,
 		unknownReasonLabel
 	} from '#lib/console/compliance.ts';
+	import {
+		backupDeviceHealthMeta,
+		backupRecoveryBadge,
+		formatBackupAgeMs,
+		formatBackupPlaces,
+		MOVED_DATA_FOLDER_GUIDANCE
+	} from '#lib/console/backups.ts';
+	import DeviceBackupsPanel from '#lib/console/backups/DeviceBackupsPanel.svelte';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
 	import {
 		activationLabel,
@@ -141,7 +149,8 @@
 		| 'accounts'
 		| 'capabilities'
 		| 'policy'
-		| 'updates';
+		| 'updates'
+		| 'backups';
 
 	const TABS: ReadonlyArray<{ id: TabId; label: string }> = [
 		{ id: 'hardware', label: 'Hardware' },
@@ -152,7 +161,8 @@
 		{ id: 'accounts', label: 'Accounts' },
 		{ id: 'capabilities', label: 'Capabilities' },
 		{ id: 'policy', label: 'Policy' },
-		{ id: 'updates', label: 'Updates' }
+		{ id: 'updates', label: 'Updates' },
+		{ id: 'backups', label: 'Backups' }
 	];
 
 	let ready = $state(false);
@@ -310,6 +320,7 @@
 			canStartRustDesk(session, routeTenantId, tenantInfo?.archived ?? false)
 	);
 	const remoteAccess = $derived(device?.remote_access ?? null);
+	const deviceBackupSummary = $derived(device?.backup ?? null);
 	const remoteAccessStale = $derived(
 		remoteAccess !== null && isRemoteAccessObservationStale(remoteAccess.received_at_ms)
 	);
@@ -413,7 +424,8 @@
 			tabParam === 'accounts' ||
 			tabParam === 'capabilities' ||
 			tabParam === 'policy' ||
-			tabParam === 'updates'
+			tabParam === 'updates' ||
+			tabParam === 'backups'
 		) {
 			activeTab = tabParam;
 		}
@@ -1457,6 +1469,148 @@
 					</p>
 				{/if}
 			</section>
+
+			<!-- Device Duplicati backup summary beside Defender, patching, and remote access (`MT-305.4`, `BK-18`–`BK-28`) -->
+			{#if deviceBackupSummary}
+				{const bk = $derived(deviceBackupSummary)}
+				{const bkMeta = $derived(backupDeviceHealthMeta(bk.status))}
+				{const bkRec = $derived(backupRecoveryBadge(bk.recovery_status))}
+				<section
+					class="panel section-grid"
+					aria-labelledby="device-backup-summary-heading"
+					data-device-backup-summary="true"
+				>
+					<div class="heading-row">
+						<div>
+							<h2 id="device-backup-summary-heading">Backup status (Duplicati)</h2>
+							<p class="field-hint">
+								Latest evaluated Duplicati backup state alongside Defender policy and Windows Update
+								patching.
+							</p>
+						</div>
+						<div class="row-actions">
+							<button
+								type="button"
+								class="button button-primary"
+								data-open-device-backups-tab="true"
+								onclick={() => {
+									activeTab = 'backups';
+									document.getElementById('device-tab-backups')?.focus();
+								}}
+							>
+								Backup details
+							</button>
+							<button
+								type="button"
+								class="button"
+								onclick={() => {
+									activeTab = 'policy';
+									document.getElementById('device-tab-policy')?.focus();
+								}}
+							>
+								Defender policy
+							</button>
+							<button
+								type="button"
+								class="button"
+								onclick={() => {
+									activeTab = 'updates';
+									document.getElementById('device-tab-updates')?.focus();
+								}}
+							>
+								Patching
+							</button>
+							{#if bk.active_alert_id}
+								<a
+									href="{resolve('/alerts')}?scope=tenant&tenant_id={encodeURIComponent(
+										routeTenantId
+									)}&alert_id={encodeURIComponent(bk.active_alert_id)}"
+									class="button"
+								>
+									View backup alert
+								</a>
+							{:else}
+								<a
+									href="{resolve('/alerts')}?scope=tenant&device_id={encodeURIComponent(
+										device.id
+									)}&kind=backup_status"
+									class="button"
+								>
+									Backup alerts
+								</a>
+							{/if}
+						</div>
+					</div>
+
+					<div class="row-actions" data-device-backup-summary-badges="true">
+						<span class={badgeClass(bkMeta.tone)} data-device-backup-summary-status={bk.status}>
+							{bkMeta.label}
+						</span>
+						<span
+							class={badgeClass(bkRec.tone)}
+							data-device-backup-summary-recovery={bk.recovery_status}
+						>
+							{bkRec.label}
+						</span>
+						{#if bk.report_stale}
+							<span class="badge badge-warn">Report stale</span>
+						{/if}
+						{#if bk.coverage_incomplete}
+							<span class="badge badge-warn">Incomplete coverage</span>
+						{/if}
+						{#if bk.status === 'not_found' && bk.program_present}
+							<span class="badge badge-warn">Program present</span>
+						{/if}
+					</div>
+
+					{#if bk.status === 'not_found' && bk.program_present}
+						<div class="notice notice-warn" role="status">{MOVED_DATA_FOLDER_GUIDANCE}</div>
+					{/if}
+
+					<dl class="kv-grid">
+						<div class="kv-item">
+							<dt class="kv-label">Backup sources</dt>
+							<dd class="kv-value">{formatBackupPlaces(bk.places)}</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Last Duplicati report</dt>
+							<dd class="kv-value numeric">
+								{#if bk.report_received_ms !== null}
+									{formatDateTime(bk.report_received_ms)}
+									{#if bk.report_age_ms !== null}
+										({formatBackupAgeMs(bk.report_age_ms)} ago)
+									{/if}
+								{:else}
+									Never received
+								{/if}
+							</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Last completed backup</dt>
+							<dd class="kv-value numeric">
+								{#if bk.estimated_last_completed_ms !== null}
+									{formatDateTime(bk.estimated_last_completed_ms)}
+									{#if bk.last_completed_age_ms !== null}
+										({formatBackupAgeMs(bk.last_completed_age_ms)} ago)
+									{/if}
+								{:else}
+									Never
+								{/if}
+							</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Jobs observed</dt>
+							<dd class="kv-value numeric">
+								{bk.job_count}
+								{bk.job_count === 1 ? 'job' : 'jobs'} ({bk.healthy_job_count} healthy{#if bk.failing_job_count > 0},
+									{bk.failing_job_count} failed{/if}{#if bk.overdue_job_count > 0},
+									{bk.overdue_job_count} overdue{/if}{#if bk.warning_job_count > 0},
+									{bk.warning_job_count} warning/other{/if})
+							</dd>
+						</div>
+					</dl>
+				</section>
+			{/if}
 
 			<section class="section-grid" aria-label="Device inventory">
 				<div class="tabs" role="tablist" aria-label="Inventory sections">
@@ -2706,6 +2860,17 @@
 									canDecideUpdates(session, routeTenantId, tenantInfo?.archived ?? false)}
 								canLock={canManagePolicies(session, routeTenantId, tenantInfo?.archived ?? false)}
 							/>
+						{/if}
+					</div>
+				{:else if activeTab === 'backups'}
+					<div
+						id="device-tabpanel-backups"
+						role="tabpanel"
+						aria-labelledby="device-tab-backups"
+						class="panel"
+					>
+						{#if addressedTenant.ready(routeTenantId)}
+							<DeviceBackupsPanel tenantId={routeTenantId} deviceId={routeDeviceId} />
 						{/if}
 					</div>
 				{/if}

@@ -38,6 +38,19 @@
 		DuplicateSubmissionError,
 		RequestCancelledError
 	} from '#lib/console/api.ts';
+	import {
+		backupDeviceHealthMeta,
+		backupErrorCategoryLabel,
+		backupJobHealthMeta,
+		backupOutcomeLabel,
+		backupPlaceLabel,
+		backupRecoveryBadge,
+		backupUnknownReasonLabel,
+		formatBackupAgeMs,
+		MOVED_DATA_FOLDER_GUIDANCE,
+		parseBackupAlertDetail,
+		RECOVERY_UNTESTED_NOTE
+	} from '#lib/console/backups.ts';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
 	import { badgeClass, formatDateTime, shortId } from '#lib/console/format.ts';
 	import {
@@ -230,6 +243,9 @@
 		detail && detail.alert.kind === 'unapproved_remote_access'
 			? parseUnapprovedRemoteAccessDetail(detail.detail)
 			: null
+	);
+	const backupStatusDetail = $derived(
+		detail && detail.alert.kind === 'backup_status' ? parseBackupAlertDetail(detail.detail) : null
 	);
 	const rawDetailJson = $derived.by(() => {
 		if (!detail) return '';
@@ -1490,6 +1506,159 @@
 											</li>
 										{/each}
 									</ul>
+								{/if}
+							</div>
+						{/if}
+
+						<!-- Backup status detail summary (`kind === 'backup_status'`, AL-47, BK-27, BK-28) -->
+						{#if backupStatusDetail}
+							{const bkDetail = $derived(backupStatusDetail)}
+							{const bkRec = $derived(backupRecoveryBadge(bkDetail.recoveryStatus))}
+							<div
+								class="sub-panel"
+								aria-labelledby="alert-backup-status-heading"
+								data-backup-status-alert-detail="true"
+							>
+								<div class="section-head">
+									<div>
+										<h3 id="alert-backup-status-heading">Backup monitor details</h3>
+										<p class="field-hint">{RECOVERY_UNTESTED_NOTE}</p>
+									</div>
+									{#if detail.alert.device_id}
+										<a
+											href="{resolve('/devices/[tenantId]/[deviceId]', {
+												tenantId: detail.alert.tenant_id,
+												deviceId: detail.alert.device_id
+											})}?tab=backups"
+											class="button button-compact"
+										>
+											Open device backups
+										</a>
+									{/if}
+								</div>
+
+								<div class="badge-row">
+									{#if bkDetail.deviceStatus}
+										{const stMeta = $derived(backupDeviceHealthMeta(bkDetail.deviceStatus))}
+										<span class={badgeClass(stMeta.tone)}>{stMeta.label}</span>
+									{/if}
+									<span
+										class={badgeClass(bkRec.tone)}
+										data-backup-alert-recovery={bkDetail.recoveryStatus}
+									>
+										{bkRec.label}
+									</span>
+									{#if bkDetail.reportStale}
+										<span class="badge badge-warn">Report stale</span>
+									{/if}
+									{#if bkDetail.coverageIncomplete}
+										<span class="badge badge-warn">Incomplete coverage</span>
+									{/if}
+									{#if bkDetail.programPresent && bkDetail.deviceStatus === 'not_found'}
+										<span class="badge badge-warn">Program present</span>
+									{/if}
+								</div>
+
+								{#if bkDetail.deviceStatus === 'not_found' && bkDetail.programPresent}
+									<div class="notice notice-warn" role="status">{MOVED_DATA_FOLDER_GUIDANCE}</div>
+								{/if}
+
+								<dl class="kv-grid">
+									<div class="kv-item">
+										<dt class="kv-label">Last Duplicati report</dt>
+										<dd class="kv-value">
+											{#if bkDetail.reportReceivedMs !== null}
+												{formatDateTime(bkDetail.reportReceivedMs)}
+												{#if bkDetail.reportAgeMs !== null}
+													<span class="field-hint">
+														({formatBackupAgeMs(bkDetail.reportAgeMs)} ago)
+													</span>
+												{/if}
+											{:else}
+												Never received
+											{/if}
+										</dd>
+									</div>
+									{#if bkDetail.overdueAfterHours !== null}
+										<div class="kv-item">
+											<dt class="kv-label">Overdue threshold</dt>
+											<dd class="kv-value numeric">
+												{bkDetail.overdueAfterHours}
+												{bkDetail.overdueAfterHours === 1 ? 'hour' : 'hours'}
+											</dd>
+										</div>
+									{/if}
+								</dl>
+
+								{#if bkDetail.failingJobs.length > 0}
+									<ul class="ra-product-list" aria-label="Affected backup jobs">
+										{#each bkDetail.failingJobs as job (`${job.place ?? 'unknown'}:${job.sourceId}:${job.jobId}`)}
+											<li class="ra-product-item">
+												<div class="ra-product-head">
+													<div>
+														<strong>Job #{job.jobId}</strong>
+														<span class="field-hint">
+															· {job.place ? backupPlaceLabel(job.place) : 'Unknown source'}
+														</span>
+														{#if job.sourceId}
+															<code class="ra-product-id">{job.sourceId}</code>
+														{/if}
+													</div>
+													<div class="badge-row">
+														{#if job.status}
+															{const jMeta = $derived(backupJobHealthMeta(job.status))}
+															<span class={badgeClass(jMeta.tone)}>{jMeta.label}</span>
+														{/if}
+														{#if job.isOverdue}
+															<span class="badge badge-critical">Overdue</span>
+														{/if}
+														{#if job.errorCategory}
+															<span class="badge badge-warn">
+																{backupErrorCategoryLabel(job.errorCategory)}
+															</span>
+														{/if}
+													</div>
+												</div>
+												<p class="field-hint">
+													{#if job.outcome}
+														Outcome: {backupOutcomeLabel(job.outcome)}
+													{/if}
+													{#if job.reason}
+														· {backupUnknownReasonLabel(job.reason)}
+													{/if}
+													{#if job.lastCompletedAgeMs !== null}
+														· Last completed {formatBackupAgeMs(job.lastCompletedAgeMs)} ago
+													{/if}
+												</p>
+											</li>
+										{/each}
+									</ul>
+								{/if}
+
+								{#if bkDetail.unreadableInstallations.length > 0}
+									<ul class="ra-product-list" aria-label="Unreadable Duplicati installations">
+										{#each bkDetail.unreadableInstallations as inst (`${inst.place ?? 'unknown'}:${inst.sourceId}`)}
+											<li class="ra-product-item">
+												<strong>
+													{inst.place ? backupPlaceLabel(inst.place) : 'Unknown source'}
+												</strong>
+												{#if inst.sourceId}
+													<code class="ra-product-id">{inst.sourceId}</code>
+												{/if}
+												<span class="field-hint">
+													— {inst.reason ? backupUnknownReasonLabel(inst.reason) : 'Unreadable'}
+												</span>
+											</li>
+										{/each}
+									</ul>
+								{/if}
+
+								{#if bkDetail.missingJobs.length > 0}
+									<div class="notice notice-warn" role="status">
+										{bkDetail.missingJobs.length} previously seen
+										{bkDetail.missingJobs.length === 1 ? 'job was' : 'jobs were'} omitted from an incomplete
+										report and kept active until a complete report confirms status.
+									</div>
 								{/if}
 							</div>
 						{/if}

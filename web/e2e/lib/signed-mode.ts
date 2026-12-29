@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test';
 import type {
+	DeviceBackupResponse,
 	DeviceSignedModeInfo,
 	SignatureWithdrawalsPage,
 	TenantProtectionStatus,
@@ -68,6 +69,37 @@ export const NO_PROTECTION_EXCEPTIONS: TenantProtectionStatus = {
 	awaiting_signature_device_count: 0
 };
 
+/** Default backup detail response for tests that are about something else (`MT-305`). */
+export const NO_BACKUP_REPORT: DeviceBackupResponse = {
+	device_id: '00000000-0000-4000-8000-000000000000',
+	site_id: '00000000-0000-4000-8000-000000000000',
+	hostname: null,
+	evaluated_at_ms: 0,
+	monitor_mode: 'detected',
+	settings: {
+		mode: 'detected',
+		overdue_after_hours: 36,
+		report_stale_after_hours: 3,
+		transient_after_hours: 6,
+		no_report_grace_hours: 3,
+		updated_ms: null
+	},
+	status: 'no_report',
+	recovery_status: 'untested',
+	report_received_ms: null,
+	report_collected_ms: null,
+	time_source: null,
+	report_age_ms: null,
+	report_stale: false,
+	report_state: null,
+	program_present: false,
+	incomplete: false,
+	coverage_incomplete: false,
+	installations: [],
+	missing_jobs: [],
+	active_alert: null
+};
+
 /**
  * Answers how a tenant signs (MT-163, MT-165), and what is known of the updates of a PC's agent (MT-194), on pages that
  * are about something else. A later route wins over it.
@@ -93,6 +125,9 @@ export async function seedSignedMode(page: Page) {
 	);
 	await page.route('**/api/v1/tenants/*/devices/*/agent-update', (route) =>
 		route.fulfill(answer(NOTHING_KNOWN))
+	);
+	await page.route('**/api/v1/tenants/*/devices/*/backup', (route) =>
+		route.fulfill(answer(NO_BACKUP_REPORT))
 	);
 	await page.route('**/api/v1/tenants/*/terminal-policy', (route) =>
 		route.fulfill(answer(NO_TERMINALS))
