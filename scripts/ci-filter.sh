@@ -15,7 +15,7 @@ set -euo pipefail
 #
 #   rust    the Rust gate on Linux and Windows, and the operator's tool for Windows
 #   server  the real-server suite for server/CLI/DB or console changes
-#   agent   agent/agent-core/shared-agent changes: starts the three Windows agent builds, with the installer package
+#   agent   agent/agent-core/proto/MSI/workspace-build changes: starts the three Windows agent builds, with the installer package
 #   web     the console's gate and its browser tests, and the public site's gate
 #   site    the public site's gate alone
 #   ops     shellcheck, actionlint, and the checks of the workflows themselves
@@ -54,7 +54,7 @@ classify() {
     # sources and fails while an embedded file has no rule that names rust.
     docs/spec/multi-tenancy.md) echo "rust server" ;;                # crates/ownrmm-server/src/authz.rs
     docs/spec/terminal.md) echo "rust server web" ;;                 # tests of ownrmm-db, ownrmm-server and the console
-    docs/spec/remote-access-catalog.md) echo "rust server agent" ;;  # crates/ownrmm-policy/src/remote_access.rs
+    docs/spec/remote-access-catalog.md) echo "rust server" ;;        # test-only include_str! in crates/ownrmm-policy/src/remote_access.rs
     licenses/web-packages.md) echo web ;;                            # web/scripts/third-party-notices.js
     docs/deploying.md) echo rust ;;                                  # crates/ownrmm-proto/src/manifest.rs
     web/src/lib/api/types.ts) echo "rust server web" ;;              # crates/ownrmm-proto/src/api.rs
@@ -76,8 +76,10 @@ classify() {
     .github/* | .gitattributes | .gitignore) echo everything ;;
     # Shared wire contract: reaches server, agent and console.
     crates/ownrmm-proto/*) echo "rust server agent web" ;;
-    # Shared policy crate: used by both server and agent.
-    crates/ownrmm-policy/*) echo "rust server agent" ;;
+    # Pure policy crate: compiled and tested across Linux and Windows by the Rust
+    # gates (including ownrmm-agent-core/ownrmm-agent tests) and console-server,
+    # and cannot alter PE imports, CRT linkage, or MSI packaging.
+    crates/ownrmm-policy/*) echo "rust server" ;;
     # Agent-only crates: do not trigger `console-server`.
     crates/ownrmm-agent/* | crates/ownrmm-agent-core/*) echo "rust agent" ;;
     # Server/CLI/DB crates and sqlx metadata: do not trigger Windows `agent-windows`.

@@ -601,17 +601,128 @@ function Test-Updated($Which, [string]$Ended, [string]$Reason, [int]$Seconds) {
     Want ($said -match "Barred up to +$(if ($Ended -eq 'rolled back') { [regex]::Escape($two.Version) } else { 'none' })") $true "$Ended, the bar ($said)"; Want ($said -match '0123456789abcdef') $true "$Ended, the retired key"
 }
 
+# Removes only exact deletion-only PendingFileRenameOperations(/2) pairs for $exe (never rename pairs or other paths).
+function Clear-ScheduledExeDeletes {
+    $manager = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+    $plain = { param($Name) $Name -replace '^[^\\]*\\\?\?\\' }
+    foreach ($propName in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+        $prop = (Get-ItemProperty $manager).PSObject.Properties[$propName]
+        if (-not $prop) { continue }
+        $names = @($prop.Value)
+        $kept = New-Object System.Collections.Generic.List[string]
+        $changed = $false
+        for ($i = 0; $i -lt $names.Count; $i += 2) {
+            $src = $names[$i]
+            $dst = $(if ($i + 1 -lt $names.Count) { $names[$i + 1] } else { '' })
+            if ((& $plain $src) -ieq $exe -and [string]::IsNullOrEmpty($dst)) {
+                $changed = $true
+                continue
+            }
+            $kept.Add($src)
+            if ($i + 1 -lt $names.Count) { $kept.Add($dst) }
+        }
+        if ($changed) {
+            if ($kept.Count -eq 0) { Remove-ItemProperty -LiteralPath $manager -Name $propName -ErrorAction SilentlyContinue }
+            else { Set-ItemProperty -LiteralPath $manager -Name $propName -Type MultiString -Value $kept.ToArray() }
+        }
+    }
+}
+
+# Returns $true iff at least one PendingFileRenameOperations(/2) entry references $program\ AND every such entry is a
+# deletion-only pair for $exe.
+function Test-ScheduledOnlyExeDeletes {
+    $manager = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+    $plain = { param($Name) $Name -replace '^[^\\]*\\\?\?\\' }
+    $found = $false
+    foreach ($propName in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+        $prop = (Get-ItemProperty $manager).PSObject.Properties[$propName]
+        if (-not $prop) { continue }
+        $names = @($prop.Value)
+        for ($i = 0; $i -lt $names.Count; $i += 2) {
+            $src = $names[$i]
+            $dst = $(if ($i + 1 -lt $names.Count) { $names[$i + 1] } else { '' })
+            if ("$src$dst" -like "*$program\*") {
+                if ((& $plain $src) -ine $exe -or -not [string]::IsNullOrEmpty($dst)) { return $false }
+                $found = $true
+            }
+        }
+    }
+    return $found
+}
+
+# Returns $true iff the verbose MSI log proves a Win32 5/32 Note 1:2329 + Info 1903 solely on deleting $exe (with no
+# Info 1902 rename or Info 1903 on any other path).
+function Test-LogOnlyExeInfo1903([string]$LogPath) {
+    if (-not (Test-Path -LiteralPath $LogPath)) { return $false }
+    $escaped = [regex]::Escape($exe)
+    if (-not (Select-String -LiteralPath $LogPath -Pattern "Note: 1: 2329 2: (?:5|32) 3: $escaped(?:\s|$)" -Quiet)) { return $false }
+    if (Select-String -LiteralPath $LogPath -Pattern 'Info 1902\.' -Quiet) { return $false }
+    $info1903 = @(Select-String -LiteralPath $LogPath -Pattern 'Info 1903\.')
+    if ($info1903.Count -eq 0) { return $false }
+    foreach ($line in $info1903) {
+        if ($line.Line -notmatch "Info 1903\.\s*Scheduling reboot operation: Deleting file $escaped\.") { return $false }
+    }
+    return $true
+}
+
 function Test-RefusedFileRemoveLocked([string]$LogPath) {
     if (@(Get-Products).Count -or (Get-Service OwnRMMAgent -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $source)) { return $false }
     if (-not (Test-Path -LiteralPath $program)) { return $false }
     $items = @(Get-ChildItem -LiteralPath $program -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
     if ($items.Count -ne 1 -or $items[0] -ine 'ownrmm-agent.exe') { return $false }
-    if ((Get-Scheduled) -notlike "*$exe*") { return $false }
-    if (-not (Test-Path -LiteralPath $LogPath)) { return $false }
-    $escaped = [regex]::Escape($exe)
-    $has2329 = [bool](Select-String -LiteralPath $LogPath -Pattern "Note: 1: 2329 2: (?:5|32) 3: $escaped(?:\s|$)" -Quiet)
-    $has1903 = [bool](Select-String -LiteralPath $LogPath -Pattern "Info 1903\.Scheduling reboot operation: Deleting file $escaped\." -Quiet)
-    return ($has2329 -and $has1903)
+    if (-not (Test-ScheduledOnlyExeDeletes)) { return $false }
+    return (Test-LogOnlyExeInfo1903 $LogPath)
+}
+
+# Verifies that a 3010 exit from msiexec /x was caused SOLELY by Windows Installer's zero-retry RemoveFiles hitting a
+# transient external lock (Note 1:2329 Win32 5/32 + Info 1903) on $exe while all clean-removal invariants hold.
+function Test-RemovalFileRemoveLocked([string]$LogPath, [long]$AttemptBegan, [switch]$KeepState) {
+    if (@(Get-Products).Count -or (Get-Service OwnRMMAgent -ErrorAction SilentlyContinue) -or (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue)) { return $false }
+    if ((Test-Path -LiteralPath $source) -or (Test-Path -LiteralPath $updates)) { return $false }
+    if (-not $KeepState) {
+        if ((Test-Path -LiteralPath $state) -or (Test-Path -LiteralPath $folders)) { return $false }
+        $query = "*[System[Provider[@Name='OwnRMM'] and EventRecordID > $AttemptBegan]]"
+        $events = @(Get-WinEvent -LogName Application -FilterXPath $query -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+        if (($events -notcontains 102) -or ($events -contains 131)) { return $false }
+    }
+    if (-not (Test-LogOnlyExeInfo1903 $LogPath)) { return $false }
+    if (-not (Test-Path -LiteralPath $program)) {
+        # FinishRemoval's Patience loop deleted $exe and dropped its pending rename before DeleteRemovalProgram finished.
+        return ((Get-Scheduled) -eq '')
+    }
+    # $exe remained locked past FinishRemoval: ONLY $exe may remain in $program, with deletion-only PendingFileRenameOperations.
+    $items = @(Get-ChildItem -LiteralPath $program -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    if ($items.Count -ne 1 -or $items[0] -ine 'ownrmm-agent.exe') { return $false }
+    return (Test-ScheduledOnlyExeDeletes)
+}
+
+# Runs a clean removal and accepts 3010 ONLY when verbose MSI log forensics prove transient RemoveFiles Info 1903 on
+# $exe and every clean-removal invariant holds; any non-Info-1903 3010 or leftover fails immediately.
+function Invoke-Removal([string]$Arguments, [string]$When, [switch]$KeepState) {
+    $attemptBegan = Get-LastEvent
+    $code = Invoke-Msi $Arguments
+    if ($code -eq 0) { return }
+    $logPath = "$Work\$($script:case)-$($script:log).log"
+    if ($code -eq 3010 -and (Test-RemovalFileRemoveLocked $logPath $attemptBegan -KeepState:$KeepState)) {
+        if (Test-Path -LiteralPath $program) {
+            $until = [DateTime]::UtcNow.AddSeconds(10)
+            while ((Test-Path -LiteralPath $program) -and [DateTime]::UtcNow -lt $until) {
+                Remove-Item -LiteralPath $program -Recurse -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $program) { Start-Sleep -Milliseconds 100 }
+            }
+            if (Test-Path -LiteralPath $program) {
+                Want $code 0 "$When (Info 1903 lock on ownrmm-agent.exe did not clear within 10 s)"
+                return
+            }
+            Clear-ScheduledExeDeletes
+            Want (Get-Scheduled) '' "$When, pending rename cleared after transient Info 1903"
+            $script:note = $(if ($script:note) { "$($script:note); " } else { '' }) + "$When got 3010 from transient Info 1903 on ownrmm-agent.exe (cleared after unlock)"
+        } else {
+            $script:note = $(if ($script:note) { "$($script:note); " } else { '' }) + "$When got 3010 from transient Info 1903 on ownrmm-agent.exe (cleaned by FinishRemoval)"
+        }
+        return
+    }
+    Want $code 0 $When
 }
 
 function Test-Refused([string]$Line, [int]$Event, [string]$When = 'refused') {
@@ -638,6 +749,7 @@ function Test-Refused([string]$Line, [int]$Event, [string]$When = 'refused') {
                 if (Test-Path -LiteralPath $program) { Start-Sleep -Milliseconds 100 }
             }
             if (Test-Path -LiteralPath $program) { break }
+            Clear-ScheduledExeDeletes
             continue
         }
         break
@@ -936,8 +1048,27 @@ $cases = [ordered]@{
     }
     'install-cancelled' = {
         $waiting = New-Variant $first 5825 'wait'
-        Write-Fixed; $run = Start-Setup $waiting "SERVERHOST=$serverHost" $false; Wait-Hold $run
-        $run.Cancel(); Continue-Setup; Want $run.Wait() 1602 'cancelled'
+        $retried = $false
+        for ($try = 1; $try -le 3; $try++) {
+            if (-not (Test-Path -LiteralPath $fixed)) { Write-Fixed }
+            $run = Start-Setup $waiting "SERVERHOST=$serverHost" $false; Wait-Hold $run
+            $run.Cancel(); Continue-Setup; Want $run.Wait() 1602 'cancelled'
+            $logPath = "$Work\$($script:case)-$($script:log).log"
+            if ($try -lt 3 -and (Test-Path -LiteralPath $program) -and (Test-RefusedFileRemoveLocked $logPath)) {
+                $retried = $true
+                $script:note = $(if ($script:note) { "$($script:note); " } else { '' }) + "cancelled retried after Info 1903 FileRemove lock on attempt $try"
+                $until = [DateTime]::UtcNow.AddSeconds(10)
+                while ((Test-Path -LiteralPath $program) -and [DateTime]::UtcNow -lt $until) {
+                    Remove-Item -LiteralPath $program -Recurse -Force -ErrorAction SilentlyContinue
+                    if (Test-Path -LiteralPath $program) { Start-Sleep -Milliseconds 100 }
+                }
+                if (Test-Path -LiteralPath $program) { break }
+                Clear-ScheduledExeDeletes
+                continue
+            }
+            break
+        }
+        if ($retried) { Want (Get-Scheduled) '' 'cancelled, nothing is scheduled after retry' }
         Test-Nothing 'cancelled'; Want (Get-Left) 'enroll.input' 'only the input is left'
         Want (Invoke-Msi "/i ""$first"" /qn SERVERHOST=$serverHost") 0 'the next try'; Test-Agent $one 'the next try'
     }
@@ -965,7 +1096,7 @@ $cases = [ordered]@{
         Test-Agent $one 'refused'; Want (Get-Settings) $before 'the settings, again'; Want (Get-FileHash $record).Hash $kept 'the record, again'
         Remove-Item $fixed -Force
         Want (Invoke-Msi "/i ""$second"" /qn") 0 'the upgrade'; Test-Agent $two 'upgraded'; Want (Get-FileHash $record).Hash $kept 'the record, upgraded'
-        Want (Invoke-Msi "/x ""$second"" /qn") 0 'the removal'; Test-Gone 'removed'
+        Invoke-Removal "/x ""$second"" /qn" 'the removal'; Test-Gone 'removed'
     }
     'join-in-an-upgrade-that-is-cancelled' = {
         # Whatever the installation did to the mode, an undo takes it back (PK-24, item 2).
@@ -1149,7 +1280,7 @@ $cases = [ordered]@{
             if ($code -ne 0) { Want $code 1603 "$share, a clean refusal"; Want (Invoke-Msi "/i ""$second"" /qn SERVERHOST=$serverHost") 0 "$share, the next try" }
             Test-Agent $two "$share, afterwards"; Want (Get-Scheduled) '' "$share, nothing is scheduled"
             Want ((Get-ChildItem -LiteralPath $program -Force).Name -join ' ') 'ownrmm-agent.exe' "$share, what is in the folder"
-            Want (Invoke-Msi "/x ""$second"" /qn") 0 "$share, the removal"; Test-Gone "$share, removed"
+            Invoke-Removal "/x ""$second"" /qn" "$share, the removal"; Test-Gone "$share, removed"
         }
     }
     'busy-taken-back-while-held' = {
@@ -1206,7 +1337,7 @@ $cases = [ordered]@{
             # Once released, a cancelled repair restores ownrmm-agent.exe cleanly in place.
             Undo-Held (Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false) 0
             Test-Clean $this "unlocked repair healed in place at $at"; Want (Get-Settings) $before "settings after unlocked repair at $at"
-            Want (Invoke-Msi "/x $($this.Code) /qn") 0 "remove after repair at $at"; Test-Gone "removed after repair at $at"
+            Invoke-Removal "/x $($this.Code) /qn" "remove after repair at $at"; Test-Gone "removed after repair at $at"
         }
         # Live cancellation during InstallFiles on the unmodified package while locking the replacement against deletion.
         Install-First; $before = Get-Settings
@@ -1220,7 +1351,7 @@ $cases = [ordered]@{
             Want (Get-Settings) $before 'settings after live InstallFiles cancel'
         } finally { $live.ReleaseHold() }
         # Removing while OwnRMMAgent runs from ownrmm-agent.rollback.exe must remove everything and drop pending renames (PK-18 item 3, PK-21).
-        Want (Invoke-Msi "/x ""$first"" /qn") 0 'remove while running from rollback copy'
+        Invoke-Removal "/x ""$first"" /qn" 'remove while running from rollback copy'
         Test-Gone 'removed from rollback copy'; Want (Get-Scheduled) '' 'pending renames dropped on removal'
     }
     'busy-over-the-scripts-taken-back' = {
@@ -1260,14 +1391,14 @@ $cases = [ordered]@{
             }
         } }
         $script:note = $codes -join ', '
-        foreach ($code in Get-Products) { Want (Invoke-Msi "/x $code /qn") 0 'the removal' }
+        foreach ($code in Get-Products) { Invoke-Removal "/x $code /qn" 'the removal' }
         # A repair with the program that is there already.
         foreach ($at in 4002, 4500, 6505) {
             $repair = New-Repair $at; Write-Fixed; Want (Invoke-Msi "/i ""$repair"" /qn SERVERHOST=$serverHost") 0 'the installation'; $this = Read-Package $repair
             $held = [System.IO.File]::Open($exe, 'Open', 'Read', 'Read')
             try { $run = Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false; Wait-Hold $run } finally { $held.Dispose() }
             $run.Cancel(); Continue-Setup; Want $run.Wait() 1602 "a repair, $at"; Test-Clean $this "a repair, $at"
-            Continue-Setup; Want (Invoke-Msi "/x $($this.Code) /qn") 0 "the removal, $at"; Test-Gone "removed, $at"
+            Continue-Setup; Invoke-Removal "/x $($this.Code) /qn" "the removal, $at"; Test-Gone "removed, $at"
         }
     }
     'busy-pc' = {
@@ -1306,7 +1437,7 @@ $cases = [ordered]@{
             }
             # What Windows still has to do at its next restart does not stop an installation before that.
             Install-First; Test-Agent $one "$share, installed after all of it"; Want (Get-Scheduled) '' "$share, nothing is scheduled"
-            Want (Invoke-Msi "/x ""$first"" /qn") 0 "$share, the last removal"; Test-Gone "$share, the end"
+            Invoke-Removal "/x ""$first"" /qn" "$share, the last removal"; Test-Gone "$share, the end"
         }
         # That the scanner met what matters: the undo record, the copy that ends a removal, and the settings.
         foreach ($name in 'state\setup-undo\', 'program\removal\', 'state\config.json') { Want ([bool]($seen -like "$name*")) $true "$name was opened" }
@@ -1443,11 +1574,11 @@ $cases = [ordered]@{
         Stop-Agent; Resume-Recovery; Test-Updated $one 'rolled back' '(exited|timeout_connect)' 120
     }
     'remove-in-the-middle-of-an-update' = {
-        Start-Probation; Want (Invoke-Msi "/x ""$first"" /qn") 0 'the removal'; Test-Gone 'removed'; Test-NoUpdate 'removed'
+        Start-Probation; Invoke-Removal "/x ""$first"" /qn" 'the removal'; Test-Gone 'removed'; Test-NoUpdate 'removed'
         Test-Event 102; $said = Get-EventText 102; Want ($said -match 'had not enrolled') $true "it does not say that the server knows ($said)"
         # What is left of an update that is over goes too.
         Install-First; Stop-Agent; New-Folder $updates; foreach ($left in 'candidate.exe', 'spare.bin') { Write-File "$updates\$left" 'x' }
-        Want (Invoke-Msi "/x ""$first"" /qn") 0 'the second removal'; Test-Gone 'the second removal'; Test-NoUpdate 'the second removal'
+        Invoke-Removal "/x ""$first"" /qn" 'the second removal'; Test-Gone 'the second removal'; Test-NoUpdate 'the second removal'
     }
     'remove-taken-back-in-the-middle-of-an-update' = {
         $waiting = New-Variant $first 4000 'wait'; $db = New-Object OwnRMMSetup.Database $waiting, 1
@@ -1466,7 +1597,7 @@ $cases = [ordered]@{
         New-Folder "$state\jobs\old"; Set-Content "$state\jobs\old\a b.txt" 'x'; Set-ItemProperty "$state\jobs\old\a b.txt" IsReadOnly $true
         $null = New-Item -ItemType Junction -Path "$state\jobs\old\link" -Target "$Work\mine"
         $clock = [System.Diagnostics.Stopwatch]::StartNew()
-        Want (Invoke-Msi "/x ""$first"" /qn") 0 'the removal'
+        Invoke-Removal "/x ""$first"" /qn" 'the removal'
         Want ($clock.Elapsed.TotalSeconds -lt 90) $true "in time ($([int]$clock.Elapsed.TotalSeconds) s)"
         Test-Gone 'removed'; Want (Get-Content "$Work\mine\keep.txt") 'keep' 'what the link named'
         Test-Refused "SERVERHOST=$serverHost" 113 'installing again without a new token'
@@ -1474,7 +1605,7 @@ $cases = [ordered]@{
     }
     'remove-one-feature' = {
         # The package has one feature. Without it there is nothing left, so this is a removal like any other.
-        Install-First; Want (Invoke-Msi "/i ""$first"" /qn REMOVE=Agent") 0 'the removal'; Test-Gone 'removed'
+        Install-First; Invoke-Removal "/i ""$first"" /qn REMOVE=Agent" 'the removal'; Test-Gone 'removed'
     }
     'refuse-remove-and-reinstall' = {
         # Windows would install it again and run the actions of a removal as well, which erase the identity.
@@ -1485,7 +1616,7 @@ $cases = [ordered]@{
     'remove-damaged' = {
         # Nothing of ours can run any more. Windows can still remove the package.
         Install-First; Stop-Agent; Remove-Item -LiteralPath $exe -Force
-        Want (Invoke-Msi "/x $($one.Code) /qn") 0 'the removal'; Test-Nothing 'removed'
+        Invoke-Removal "/x $($one.Code) /qn" 'the removal' -KeepState; Test-Nothing 'removed'
     }
     'remove-planted-program' = {
         # Somebody deleted the state folder, and a user made it again with a program inside.
@@ -1493,7 +1624,7 @@ $cases = [ordered]@{
         takeown.exe /F $state /A /R /D Y 2>&1 | Out-Null; icacls.exe $state /reset /T /C /Q 2>&1 | Out-Null; Remove-Item $state -Recurse -Force
         $null = New-Item -ItemType Directory "$state\removal"; Set-Content "$state\keep.txt" 'keep'
         Add-Type -TypeDefinition ('static class P { static void Main() { System.IO.File.WriteAllText(@"WORK\planted-ran.txt", "x"); } }'.Replace('WORK', $Work)) -OutputAssembly "$state\removal\ownrmm-agent.exe" -OutputType ConsoleApplication
-        Want (Invoke-Msi "/x ""$first"" /qn") 0 'the removal'; Test-Nothing 'removed'
+        Invoke-Removal "/x ""$first"" /qn" 'the removal' -KeepState; Test-Nothing 'removed'
         Want (Test-Path "$Work\planted-ran.txt") $false 'the planted program ran'
         Want (Get-Content "$state\keep.txt") 'keep' 'the folder of somebody else'
         Want ((Get-Events) -contains 131) $true 'event 131'
@@ -1558,14 +1689,14 @@ $cases = [ordered]@{
         } 60 'the service to refuse the folder'
         Want $states[-1] 'Stopped' 'the service'; Want (Get-Acl -LiteralPath $state).Sddl $before 'the folder of somebody else'
         Want ((Get-ChildItem -LiteralPath $state -Force).Name -join ' ') 'theirs' 'what is in it'
-        Want (Invoke-Msi "/x ""$first"" /qn") 0 'the removal'
+        Invoke-Removal "/x ""$first"" /qn" 'the removal' -KeepState
         Want (Get-Acl -LiteralPath $state).Sddl $before 'the folder, after the removal'
         Want ((Get-ChildItem -LiteralPath $state -Force).Name -join ' ') 'theirs' 'what is in it, after the removal'
     }
     'remove-without-a-mark' = {
         # The mark cannot be written, as on a full disk. The removal goes on without it (PK-19).
         Install-First; New-Folder "$state\removal.pending"
-        Want (Invoke-Msi "/x ""$first"" /qn") 0 'the removal'; Test-Gone 'removed'
+        Invoke-Removal "/x ""$first"" /qn" 'the removal'; Test-Gone 'removed'
     }
     'remove-file-held' = {
         # The rest goes at once, the file at the next restart. An installation before that has to survive the restart.

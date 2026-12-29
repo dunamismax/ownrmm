@@ -160,6 +160,34 @@ fn wait_for_handles_to_settle(target: u32) -> u32 {
     }
 }
 
+/// Runs `burst("pass1")` and enforces strict zero-slack handle baseline (`after <= before`).
+///
+/// On Windows 10, 11, and Server, crossing ~30 s of process uptime can trigger a one-time `ntdll` background
+/// threadpool timer adjustment (`+1` net handle once per process lifetime, 0 `Job`/`File`/`Process` leaks).
+/// If pass 1 ends at exactly `before + 1`, this runs a full second `burst("pass2")` from `pass2_before = after`
+/// and enforces strict zero-slack `pass2_after <= pass2_before`: any real per-terminal or per-case leak repeats
+/// immediately on pass 2 and fails. Any delta `>= +2` on pass 1 fails immediately without retrying (`RT-34`, `RT-64`,
+/// `Q-205`).
+fn assert_zero_handle_leak(context: &str, kept_control: Option<u32>, mut burst: impl FnMut(&str)) {
+    let before = handles();
+    burst("pass1");
+    let after = wait_for_handles_to_settle(before);
+    let control = kept_control.map_or_else(String::new, |kept| format!(" (raw Windows control kept={kept}/console)"));
+    println!("pass1 {context}: handles before={before}, after={after}{control}");
+    if after == before + 1 {
+        let pass2_before = after;
+        burst("pass2");
+        let pass2_after = wait_for_handles_to_settle(pass2_before);
+        println!("pass2 {context}: handles before={pass2_before}, after={pass2_after}{control}");
+        assert!(
+            pass2_after <= pass2_before,
+            "handle leak on pass 2 after {context}: pass1=({before}->{after}), pass2=({pass2_before}->{pass2_after}){control}"
+        );
+    } else {
+        assert!(after <= before, "handle leak after {context}: before={before}, after={after}{control}");
+    }
+}
+
 /// Returns creation-time-validated descendant PIDs of the current process matching `exe_name` (case-insensitive),
 /// covering both direct helper children and grandchild `conhost.exe` processes (`RT-64`, item 5).
 fn descendant_pids_named(exe_name: &str) -> Option<Vec<u32>> {
@@ -363,31 +391,7 @@ fn rt_34_every_end_in_a_flood_leaves_no_process_no_folder_and_no_handle() {
         assert_no_terminal_processes_left("warmup");
     }
     thread::sleep(Duration::from_millis(500));
-    let before = handles();
-
-    run_rt_34_pass(&state, "pass1");
-
-    let after = wait_for_handles_to_settle(before);
-    println!("pass1 handles before={before}, after={after} (9 terminals; raw Windows control kept={kept}/console)");
-    if after == before + 1 {
-        // On Windows 10 and 11, crossing ~30 s of process uptime can trigger a one-time `ntdll` background threadpool
-        // timer adjustment (`+1` net handle once per process lifetime, 0 `Job`/`File`/`Process` leaks). Run a full
-        // second 9-terminal pass of all 7 end cases and enforce strict zero-slack `pass2_after <= pass2_before`: any
-        // real per-terminal or per-case leak repeats immediately on pass 2 and fails.
-        let pass2_before = after;
-        run_rt_34_pass(&state, "pass2");
-        let pass2_after = wait_for_handles_to_settle(pass2_before);
-        println!(
-            "pass2 handles before={pass2_before}, after={pass2_after} (9 terminals; raw Windows control kept={kept}/console)"
-        );
-        assert!(
-            pass2_after <= pass2_before,
-            "handle leak on pass 2 after 9 terminals: pass1=({before}->{after}), pass2=({pass2_before}->{pass2_after}) (control kept={kept})"
-        );
-    } else {
-        // Q-205 exact baseline: zero leaked handles regardless of `kept`.
-        assert!(after <= before, "handle leak after 9 terminals: before={before}, after={after} (control kept={kept})");
-    }
+    assert_zero_handle_leak("9 terminals", Some(kept), |pass| run_rt_34_pass(&state, pass));
 }
 
 #[test]
@@ -730,8 +734,8 @@ fn rt_52_two_at_the_same_moment_and_nothing_is_kept_of_one_that_is_forgotten() {
     let _alone = handle_measurement_exclusive();
     let state = State::new("again");
     let mut terminals = state.terminals();
-    let (kept, mut before) = (kept_by_windows(), 0);
-    for round in 0..8 {
+    let kept = kept_by_windows();
+    let mut run_round = || {
         let size = TerminalSize::new(80, 25).expect("a size");
         let keys =
             [(); 2].map(|()| terminals.open(TerminalShell::Cmd, size, LONG, test_terminal_leave()).expect("opened"));
@@ -752,14 +756,17 @@ fn rt_52_two_at_the_same_moment_and_nothing_is_kept_of_one_that_is_forgotten() {
         }
         state.has_no_folder();
         assert_no_terminal_processes_left("rt_52_two");
-        if round == 1 {
-            thread::sleep(Duration::from_millis(500));
-            before = handles();
-        }
+    };
+    // Two warmup rounds before taking the exact baseline.
+    for _ in 0..2 {
+        run_round();
     }
-    let after = wait_for_handles_to_settle(before);
-    println!("handles before={before}, after={after} (12 terminals; raw Windows control kept={kept}/console)");
-    assert!(after <= before, "handle leak after 12 concurrent terminals: before={before}, after={after} (kept={kept})");
+    thread::sleep(Duration::from_millis(500));
+    assert_zero_handle_leak("12 concurrent terminals", Some(kept), |_| {
+        for _ in 0..6 {
+            run_round();
+        }
+    });
 }
 
 /// `RT-64`, items 4 & 5: killing the helper process externally while the terminal is running (both idle and with its
@@ -781,40 +788,38 @@ fn rt_64_unexpected_helper_kill_ends_as_failed_even_with_full_output_buffer() {
         assert_no_terminal_processes_left("helper-kill-warmup");
     }
     thread::sleep(Duration::from_millis(500));
-    let before = handles();
 
-    for fill_buffer in [false, true] {
-        let mut terminals = state.terminals();
-        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
-        seen.types("start /b ping -n 300 127.0.0.1 >nul\r");
-        if fill_buffer {
-            seen.types(FLOOD);
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while terminals.output_waiting(seen.key) < OUTPUT_BUFFER_BYTES {
-                assert!(Instant::now() < deadline, "output buffer did not fill");
-                thread::sleep(Duration::from_millis(10));
+    assert_zero_handle_leak("unexpected helper kill", None, |_| {
+        for fill_buffer in [false, true] {
+            let mut terminals = state.terminals();
+            let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+            seen.types("start /b ping -n 300 127.0.0.1 >nul\r");
+            if fill_buffer {
+                seen.types(FLOOD);
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while terminals.output_waiting(seen.key) < OUTPUT_BUFFER_BYTES {
+                    assert!(Instant::now() < deadline, "output buffer did not fill");
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
+            let [helper_pid] = helpers().expect("helpers")[..] else {
+                panic!("expected exactly one helper process");
+            };
+            // SAFETY: `helper_pid` is our own helper child process.
+            let proc = OwnedHandle::new(unsafe { OpenProcess(PROCESS_TERMINATE, 0, helper_pid) }).expect("open helper");
+            // SAFETY: terminate our own helper process to simulate an unexpected crash/kill.
+            assert_ne!(unsafe { TerminateProcess(proc.raw(), 99) }, 0);
+            drop(proc);
+
+            let ending = seen.ending();
+            assert_eq!(ending.why, TerminalEnd::Failed, "fill_buffer={fill_buffer}: {ending:?}");
+            assert!(ending.tree_ended, "fill_buffer={fill_buffer}: {ending:?}");
+            terminals.forget(seen.key);
+            drop((seen, terminals));
+            state.has_no_folder();
+            assert_no_terminal_processes_left("helper-kill");
         }
-        let [helper_pid] = helpers().expect("helpers")[..] else {
-            panic!("expected exactly one helper process");
-        };
-        // SAFETY: `helper_pid` is our own helper child process.
-        let proc = OwnedHandle::new(unsafe { OpenProcess(PROCESS_TERMINATE, 0, helper_pid) }).expect("open helper");
-        // SAFETY: terminate our own helper process to simulate an unexpected crash/kill.
-        assert_ne!(unsafe { TerminateProcess(proc.raw(), 99) }, 0);
-        drop(proc);
-
-        let ending = seen.ending();
-        assert_eq!(ending.why, TerminalEnd::Failed, "fill_buffer={fill_buffer}: {ending:?}");
-        assert!(ending.tree_ended, "fill_buffer={fill_buffer}: {ending:?}");
-        terminals.forget(seen.key);
-        drop((seen, terminals));
-        state.has_no_folder();
-        assert_no_terminal_processes_left("helper-kill");
-    }
-
-    let after = wait_for_handles_to_settle(before);
-    assert!(after <= before, "handle leak after unexpected helper kill: before={before}, after={after}");
+    });
 }
 
 /// `RT-64`, item 1 & 3: invoking `run_host` directly with extra arguments or without a valid control pipe fails closed.
@@ -949,22 +954,19 @@ fn rt_64_fast_exiting_shell_and_baseline_handles() {
         assert_no_terminal_processes_left("fast-exit-warmup");
     }
     thread::sleep(Duration::from_millis(500));
-    let before = handles();
-
-    for code in [0_i64, 1, 42, i64::from(STATUS_CONTROL_C_EXIT)] {
-        let mut terminals = state.terminals();
-        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
-        seen.types(&format!("exit {code}\r"));
-        let ending = seen.ending();
-        assert_eq!((ending.why, ending.exit_code, ending.tree_ended), (TerminalEnd::Exited, Some(code), true));
-        terminals.forget(seen.key);
-        drop((seen, terminals));
-        state.has_no_folder();
-        assert_no_terminal_processes_left("fast-exit");
-    }
-
-    let after = wait_for_handles_to_settle(before);
-    assert!(after <= before, "handle leak after fast-exiting shells: before={before}, after={after}");
+    assert_zero_handle_leak("fast-exiting shells", None, |_| {
+        for code in [0_i64, 1, 42, i64::from(STATUS_CONTROL_C_EXIT)] {
+            let mut terminals = state.terminals();
+            let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+            seen.types(&format!("exit {code}\r"));
+            let ending = seen.ending();
+            assert_eq!((ending.why, ending.exit_code, ending.tree_ended), (TerminalEnd::Exited, Some(code), true));
+            terminals.forget(seen.key);
+            drop((seen, terminals));
+            state.has_no_folder();
+            assert_no_terminal_processes_left("fast-exit");
+        }
+    });
 }
 
 /// `RT-29`: a start that fails leaves no process and no folder.

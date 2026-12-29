@@ -56,22 +56,24 @@ expect_jobs "docs, specs, decisions, roadmap and the license ledger" "$nothing" 
 expect_jobs "scoped manuals inside crates and web" "$nothing" crates/ownrmm-db/AGENTS.md crates/ownrmm-server/AGENTS.md crates/ownrmm-agent/AGENTS.md web/AGENTS.md
 expect_jobs "no path at all" "$nothing" ""
 
-# Server/CLI/DB only: rust + server, never agent-windows.
+# Server/CLI/DB/Policy only: rust + server, never agent-windows.
 expect_jobs "a server source file does not start agent-windows" "true true false false false" crates/ownrmm-server/src/main.rs
 expect_jobs "a cli source file does not start agent-windows" "true true false false false" crates/ownrmm-cli/src/main.rs
 expect_jobs "a db crate manifest does not start agent-windows" "true true false false false" crates/ownrmm-db/Cargo.toml
 expect_jobs "a migration does not start agent-windows" "true true false false false" crates/ownrmm-db/migrations/0001_tenants.sql
 expect_jobs "sqlx offline metadata does not start agent-windows" "true true false false false" .sqlx/query-abc.json
 expect_jobs "the provisioning templates do not start agent-windows" "true true false false false" crates/ownrmm-db/provision/cluster.sql
+expect_jobs "the pure policy crate runs Rust gates and server tests without starting agent-windows" "true true false false false" crates/ownrmm-policy/src/lib.rs
+expect_jobs "policy backup and export modules do not start agent-windows" "true true false false false" crates/ownrmm-policy/src/backup.rs crates/ownrmm-policy/src/export_csv.rs
+expect_jobs "the policy crate manifest does not start agent-windows" "true true false false false" crates/ownrmm-policy/Cargo.toml
+expect_jobs "a pure policy crate's clippy settings do not start agent-windows" "true true false false false" crates/ownrmm-policy/clippy.toml
 
 # Agent-only: rust + agent, never console-server.
 expect_jobs "an agent source file does not start console-server" "true false true false false" crates/ownrmm-agent/src/main.rs
 expect_jobs "an agent-core source file does not start console-server" "true false true false false" crates/ownrmm-agent-core/src/lib.rs
 expect_jobs "an agent manifest does not start console-server" "true false true false false" crates/ownrmm-agent/Cargo.toml
 
-# Shared Rust crates and workspace-wide Rust configuration: rust + server + agent.
-expect_jobs "the policy crate reaches both server and agent" "true true true false false" crates/ownrmm-policy/src/lib.rs
-expect_jobs "a pure crate's clippy settings" "true true true false false" crates/ownrmm-policy/clippy.toml
+# Workspace-wide Rust configuration: rust + server + agent.
 expect_jobs "the root manifest" "true true true false false" Cargo.toml
 expect_jobs "the lockfile" "true true true false false" Cargo.lock
 expect_jobs "the toolchain pin, which the workflow check reads too" "true true true false true" rust-toolchain.toml
@@ -93,10 +95,14 @@ expect_jobs "a deploy script" "false false false false true" deploy/update.sh
 expect_jobs "an installer file" "false false false false true" installer/windows/README.md
 expect_jobs "the installer proof, which its own job and the agent builds run" "false false true false false true" installer/windows/provisioning-proof/prove.ps1
 expect_jobs "the installer package, which the agent builds make" "false false true false false" installer/windows/msi/build.ps1
+expect_jobs "the installer lifecycle suite, which the agent builds run" "false false true false false" installer/windows/msi/lifecycle.ps1
 expect_jobs "the old scripts, which only the package's tests use" "false false true false false" installer/windows/msi/old-scripts/install.ps1
 
 # More than one area.
 expect_jobs "the wire types reach rust, server, agent and web" "true true true true false" crates/ownrmm-proto/src/lib.rs
+expect_jobs "an API wire contract file starts agent-windows too" "true true true true false" crates/ownrmm-proto/src/api.rs
+expect_jobs "the agent build script starts rust, agent and ops" "true false true false true" scripts/agent-build.ps1
+expect_jobs "the update-installer absence check starts agent and ops" "false false true false true" scripts/agent-cannot-install.sh
 expect_jobs "the workspace check is run by the Rust gate" "true false false false true" scripts/check-workspace.sh
 expect_jobs "the workspace check's own test" "true false false false true" scripts/test-check-workspace.sh
 expect_jobs "the sqlx metadata check is run by the Rust gate and console-server" "true true false false true" scripts/sqlx-prepare.sh
@@ -117,7 +123,9 @@ expect_jobs "that check's own test, which only the ops job runs" "false false fa
 # each with the code, so the Rust gate answers for them too.
 expect_jobs "the tenancy spec, whose permission table authz.rs embeds" "true true false false false" docs/spec/multi-tenancy.md
 expect_jobs "the terminal spec, whose tables two crates and the console compare with their code" "true true false true false" docs/spec/terminal.md
-expect_jobs "the generated API types, which api.rs embeds" "true true false true false" web/src/lib/api/types.ts
+expect_jobs "the remote-access catalog spec, embedded only in ownrmm-policy tests, does not start agent-windows" "true true false false false" docs/spec/remote-access-catalog.md
+expect_jobs "the deploying guide, embedded only in ownrmm-proto tests, runs Rust gates without starting agent-windows" "true false false false false" docs/deploying.md
+expect_jobs "the generated API types, which api.rs embeds in tests only, do not start agent-windows" "true true false true false" web/src/lib/api/types.ts
 expect_jobs "the console's header list, which headers.rs embeds" "true true false true false" web/scripts/lib/security-headers.js
 expect_jobs "a spec no Rust code embeds is still prose" "$nothing" docs/spec/protocol.md
 expect_jobs "the ledger that the build of the console compares with its bundle" "false false false true false" licenses/web-packages.md
@@ -699,6 +707,49 @@ else
   failures=$((failures + 1))
   echo "FAIL  every file Rust code embeds starts the Rust jobs; give each a rule in scripts/ci-filter.sh:"
   printf '      %s\n' "${missing//$'\n'/$'\n'      }"
+fi
+
+# Every file embedded by ownrmm-proto, ownrmm-agent-core, or ownrmm-agent must
+# also start `agent` (or `everything`), except explicitly audited test-only
+# inputs that are never compiled into ownrmm-agent.exe (`docs/deploying.md` in
+# ownrmm-proto/src/manifest.rs tests and `web/src/lib/api/types.ts` in
+# ownrmm-proto/src/api.rs tests).
+embedded_agent_gaps() {
+  local root="$1" kind path where candidates candidate rule
+  while IFS=$'\t' read -r kind path where; do
+    case "$where" in
+      crates/ownrmm-proto/* | crates/ownrmm-agent-core/* | crates/ownrmm-agent/*) ;;
+      *) continue ;;
+    esac
+    case "$kind" in
+      unreadable)
+        echo "$where: cannot tell what this embeds: $path"
+        continue
+        ;;
+      file) candidates="$path" ;;
+      dir) candidates="$(git -C "$root" ls-files -- "$path")"$'\n'"$path/a-new-file" ;;
+      *) continue ;;
+    esac
+    while IFS=$'\t' read -r rule candidate; do
+      case "$candidate" in
+        docs/deploying.md | web/src/lib/api/types.ts) continue ;;
+      esac
+      case " $rule " in
+        *" agent "* | " everything ") ;;
+        *) echo "$where embeds $candidate, which does not start agent ('$rule')" ;;
+      esac
+    done < <(printf '%s\n' "$candidates" | "$FILTER" --explain 2> /dev/null)
+  done < <(embedded_in "$root")
+}
+
+cases=$((cases + 1))
+agent_embed_missing="$(embedded_agent_gaps "$ROOT")"
+if [[ -z "$agent_embed_missing" ]]; then
+  echo "ok    every non-test-only file embedded by agent/proto crates starts agent"
+else
+  failures=$((failures + 1))
+  echo "FAIL  every non-test-only file embedded by agent/proto crates starts agent:"
+  printf '      %s\n' "${agent_embed_missing//$'\n'/$'\n'      }"
 fi
 
 # The scan itself, in a scratch workspace: it must see each way of embedding,
