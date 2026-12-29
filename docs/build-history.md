@@ -15,6 +15,12 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Track O · CI fix: build fresh ownrmm-server and ownrmm-cli before excluded workspace tests in rust-linux.**
+
+- Diagnosed the only failure in CI run `52380503317` (`5c994d4`, 17/18 jobs green including `Rust gate (Linux, server)` in 13m45s and `Rust gate (Windows)`): `cargo test --workspace --exclude ownrmm-server --locked` skipped rebuilding `ownrmm-server`, so `ownrmm-agent-core`'s `tests::real_server::*` spawned a stale `target/debug/ownrmm-server` restored from `actions/cache`.
+- Added `cargo build --bin ownrmm-server --bin ownrmm-cli --locked` to `rust-linux` in `.github/workflows/ci.yml` immediately before `cargo test --workspace --exclude ownrmm-server --locked`, and updated `want_linux_gate` in `scripts/test-ci-filter.sh` and the CI table in `AGENTS.md` §7 to enforce and document it.
+- Passed `cargo build --bin ownrmm-server --bin ownrmm-cli --locked` and the full §4 Deploy & CI gate (`shellcheck`, `actionlint`, `check-workflows.sh`, `test-check-workflows.sh` 51/51, `test-ci-filter.sh` 160/160, `test-ci-postgres-version.sh` 12/12, `test-lab-windows.sh`, `test-compare-release.sh`, `test-trim-target.sh`, `test-pe-machine.sh` 9/9, `test-pe-imports.sh` 38/38, `test-ci-install-browsers.sh` 8/8).
+
 **2026-12-28 · Tracks P, D, S · `P4.7` Part 1: protection-floor status, weakening preview, honest-server gating, and `ownrmm-cli` signing commands.**
 
 - Added `MT-286`–`MT-288` (`docs/spec/multi-tenancy.md`), `SI-118`–`SI-120` (`docs/spec/signed-intent.md`), and §9 updates (`docs/spec/protection-floor.md`), incorporating all 18 findings from the `Q-87` fresh-context second reading before coding.

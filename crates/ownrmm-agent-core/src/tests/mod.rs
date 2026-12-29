@@ -13,6 +13,7 @@ mod defender_enforce_exclusions;
 mod defender_integration;
 mod defender_observe;
 mod event_log_delivery;
+mod hostile_server_proof;
 mod install_jobs;
 mod inventory_delivery;
 mod journal_and_grant;
