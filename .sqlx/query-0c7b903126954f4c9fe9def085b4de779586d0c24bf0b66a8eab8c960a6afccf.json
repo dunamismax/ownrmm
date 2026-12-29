@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.device_patch_evidence\n                         SET state = 'superseded',\n                             closed_at = coalesce(\n                                 closed_at,\n                                 'epoch'::timestamptz + $5::bigint * interval '1 millisecond'\n                             ),\n                             updated_at = greatest(\n                                 updated_at,\n                                 'epoch'::timestamptz + $5::bigint * interval '1 millisecond'\n                             )\n                         WHERE tenant_id = $1 AND device_id = $2 AND update_id = $3 AND revision = $4\n                           AND state = 'missing' AND currently_offered = false\n                           AND ($6 OR reopened_at IS NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0c7b903126954f4c9fe9def085b4de779586d0c24bf0b66a8eab8c960a6afccf"
+}

@@ -520,7 +520,8 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 			target_id: body.target.site_id ?? body.target.device_id ?? null,
 			reason: body.reason,
 			recorded_by: OPERATOR,
-			recorded_ms: RELEASED_MS + 100_000_000
+			recorded_ms: RELEASED_MS + 100_000_000,
+			closes_missing: Boolean(body.close_missing)
 		};
 		mock.exceptions = [exception, ...mock.exceptions];
 		return json(route, exception, 201);

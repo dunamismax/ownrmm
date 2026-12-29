@@ -17,8 +17,10 @@ pub mod diff;
 pub mod floor;
 pub mod fold;
 pub mod monitor;
+pub mod patch_compliance;
 pub mod remote_access;
 pub mod request;
+pub mod servicing;
 pub mod updates;
 pub mod weaken;
 pub mod windows;
@@ -75,6 +77,13 @@ pub use monitor::{
     evaluate_pending_reboot, evaluate_secure_boot_2023, evaluate_service_state, evaluate_site_offline,
     evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
 };
+pub use patch_compliance::{
+    BEHIND_FALLBACK_TARGET_DAYS, DEFAULT_CRITICAL_TARGET_DAYS, DEFAULT_IMPORTANT_TARGET_DAYS, DevicePatchState,
+    DevicePatchStateInput, LatencyBucket, LatencySummary, MAX_PATCH_TARGET_DAYS, MIN_PATCH_TARGET_DAYS,
+    MissingUpdateFact, OutsideReason, PATCH_DAY_MS, PATCH_LATENCY_WINDOW_DAYS, PatchEvidenceState, PatchLatencyTargets,
+    StoredReleaseEvidence, StoredReleaseEvidenceKind, UpdateLatencyInput, classify_patch_device_state,
+    classify_update_latency, effective_release_ms, latency_days_rounded_up, select_best_release_evidence,
+};
 pub use remote_access::{
     REMOTE_ACCESS_CATALOG, REMOTE_ACCESS_CATALOG_VERSION, RUSTDESK_PRODUCT_ID, RemoteAccessEvidenceHit,
     RemoteAccessEvidenceSource, RemoteAccessMonitorInput, RemoteAccessProductSpec, RustDeskRelayVerdict,
@@ -85,6 +94,13 @@ pub use remote_access::{
     validate_allowed_remote_access_products,
 };
 pub use request::{NameVerdict, RequestFacts, judge_names};
+pub use servicing::{
+    CalendarDate, EditionGroup, EsuYearRow, LIFECYCLE_TABLE_VERSION, LIFECYCLE_VERIFIED_DATE, LifecycleRow,
+    OutOfServicingReason, ServicingAssessment, ServicingInput, ServicingStatus, UnknownServicingReason,
+    WINDOWS_10_ESU_YEARS, WINDOWS_LIFECYCLE_ROWS, WindowsProduct, active_windows_10_esu_year,
+    end_of_day_pacific_exclusive_ms, evaluate_servicing, is_pacific_midnight_dst, parse_build_number,
+    start_of_day_pacific_ms,
+};
 pub use updates::{
     Cause, Decided, DecisionLayer, Evidence, NoticeRules, Offer, OuterEffect, RestartRules, RingRule,
     UpdatePolicyWarning, UpdateSettings, WindowsUpdateInput, WindowsUpdateLayer, compile_windows_update, decide,

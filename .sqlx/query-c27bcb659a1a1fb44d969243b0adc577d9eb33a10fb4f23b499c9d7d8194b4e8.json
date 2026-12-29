@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, level, target, update_key, reason, recorded_by,\n                      round(extract(epoch FROM recorded_at) * 1000)::bigint AS \"recorded_ms!\"\n               FROM app.update_exceptions\n               WHERE tenant_id = $1\n                 AND ($2::bigint IS NULL\n                      OR (recorded_at, id) < ('epoch'::timestamptz + $2::bigint * interval '1 millisecond', $3::uuid))\n               ORDER BY recorded_at DESC, id DESC\n               LIMIT $4",
+  "query": "SELECT id, level, target, update_key, reason, recorded_by, closes_missing,\n                      round(extract(epoch FROM recorded_at) * 1000)::bigint AS \"recorded_ms!\"\n               FROM app.update_exceptions\n               WHERE tenant_id = $1\n                 AND ($2::bigint IS NULL\n                      OR (recorded_at, id) < ('epoch'::timestamptz + $2::bigint * interval '1 millisecond', $3::uuid))\n               ORDER BY recorded_at DESC, id DESC\n               LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 6,
+        "name": "closes_missing",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "update_exceptions",
+            "name": "closes_missing"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "recorded_ms!",
         "type_info": "Int8",
         "origin": "Expression"
@@ -91,8 +102,9 @@
       false,
       false,
       false,
+      false,
       null
     ]
   },
-  "hash": "f049fef3f17e791a1ed4289c18bd916cfed449d10bc0108a0b4bc98f2148f616"
+  "hash": "c27bcb659a1a1fb44d969243b0adc577d9eb33a10fb4f23b499c9d7d8194b4e8"
 }

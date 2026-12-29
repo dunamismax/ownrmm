@@ -624,6 +624,9 @@ pub(crate) async fn waiting_job_tenants_on(connection: &mut PgConnection, versio
     Ok(tenants)
 }
 
+/// Default batch size for `app.x_purge_expired_patch_evidence` (`WU-108`, `MT-292`).
+pub const PATCH_EVIDENCE_PURGE_BATCH: u32 = 10_000;
+
 /// MT-97, MT-111: deletes up to `limit` (at most [`OUTPUT_PURGE_BATCH`]) expired `job_output` rows across all
 /// tenants — active and archived alike — honoring each tenant's `output_retention_days` (default 90 days,
 /// Q-11) on the database's clock. Preserves `jobs` (including `output_sha256`) and both audit chains.
@@ -647,6 +650,32 @@ pub async fn purge_expired_job_output(db: &Db, limit: u32) -> Result<u64, Error>
 pub(crate) async fn purge_expired_job_output_on(connection: &mut PgConnection, limit: u32) -> Result<u64, Error> {
     let clamped = i32::try_from(limit.min(OUTPUT_PURGE_BATCH)).unwrap_or(10_000);
     let deleted = sqlx::query_scalar!(r#"SELECT app.x_purge_expired_job_output($1) AS "deleted!""#, clamped)
+        .fetch_one(&mut *connection)
+        .await?;
+    convert::unsigned(i64::from(deleted))
+}
+
+/// `WU-108`, `MT-292`: deletes up to `limit` (at most [`PATCH_EVIDENCE_PURGE_BATCH`]) expired (> 400 days)
+/// rows from `device_patch_evidence` (never `state = 'missing'` or rows with a missing sibling revision),
+/// `device_patch_outcomes` (never rows of a missing update), `update_exceptions` (never rows referenced by
+/// retained evidence), `update_decision_history`, and `global_update_decision_history` across active and
+/// archived tenants alike.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn purge_expired_patch_evidence(db: &Db, limit: u32) -> Result<u64, Error> {
+    let clamped = i32::try_from(limit.min(PATCH_EVIDENCE_PURGE_BATCH)).unwrap_or(10_000);
+    let deleted = sqlx::query_scalar!(r#"SELECT app.x_purge_expired_patch_evidence($1) AS "deleted!""#, clamped)
+        .fetch_one(&db.pool)
+        .await?;
+    convert::unsigned(i64::from(deleted))
+}
+
+/// Calls `app.x_purge_expired_patch_evidence($1)` on an existing connection (`MT-35`, `MT-292`, `TM-53`).
+pub(crate) async fn purge_expired_patch_evidence_on(connection: &mut PgConnection, limit: u32) -> Result<u64, Error> {
+    let clamped = i32::try_from(limit.min(PATCH_EVIDENCE_PURGE_BATCH)).unwrap_or(10_000);
+    let deleted = sqlx::query_scalar!(r#"SELECT app.x_purge_expired_patch_evidence($1) AS "deleted!""#, clamped)
         .fetch_one(&mut *connection)
         .await?;
     convert::unsigned(i64::from(deleted))

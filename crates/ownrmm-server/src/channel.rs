@@ -4573,8 +4573,8 @@ async fn handle_patch_report(state: &Arc<Shared>, ctx: &mut AuthenticatedCtx, re
             received_at_ms: state.wall.now_ms(),
         })
         .await;
-    let passed_over = match outcome {
-        Ok(CommitPatchReportOutcome::Accepted { passed_over }) => passed_over,
+    let (passed_over, missing_evicted) = match outcome {
+        Ok(CommitPatchReportOutcome::Accepted { passed_over, missing_evicted }) => (passed_over, missing_evicted),
         other => {
             let _ = tx.rollback().await;
             return match other {
@@ -4599,6 +4599,10 @@ async fn handle_patch_report(state: &Arc<Shared>, ctx: &mut AuthenticatedCtx, re
     if passed_over > 0 {
         let count = u64::try_from(passed_over).unwrap_or(u64::MAX);
         state.log.warn("patch_outcomes_passed_over", &[("count", Logged::Number(count))]);
+    }
+    if missing_evicted > 0 {
+        let count = u64::try_from(missing_evicted).unwrap_or(u64::MAX);
+        state.log.warn("patch_evidence_missing_evicted", &[("count", Logged::Number(count))]);
     }
     answer(PatchAckStatus::Accepted, Some((report.sequence, report.report_id.clone())), None)
 }

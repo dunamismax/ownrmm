@@ -1114,6 +1114,8 @@ pub struct RestoreDatabaseReport {
     pub partitions_changed: u32,
     /// Expired `job_output` rows purged by retention reconciliation.
     pub expired_output_rows_deleted: u64,
+    /// Expired (> 400 days) patch evidence, outcomes, exceptions and decision-history rows purged (`WU-108`, `MT-292`).
+    pub expired_patch_evidence_rows_deleted: u64,
 }
 
 /// Sanitizes a restored database before listeners reopen (TM-53, PR-148, Q-56, MT-111):
@@ -1261,6 +1263,14 @@ pub(crate) async fn restore_quarantine_db_with(
     tx.commit().await?;
 
     let retention = purge_expired_job_output_on_conn(&mut connection, output_batch_limit).await?;
+    let mut expired_patch_evidence_rows_deleted = 0u64;
+    loop {
+        let deleted = cross_tenant::purge_expired_patch_evidence_on(&mut connection, output_batch_limit).await?;
+        expired_patch_evidence_rows_deleted = expired_patch_evidence_rows_deleted.saturating_add(deleted);
+        if deleted == 0 {
+            break;
+        }
+    }
     connection.close().await?;
 
     Ok(RestoreDatabaseReport {
@@ -1275,6 +1285,7 @@ pub(crate) async fn restore_quarantine_db_with(
         terminals_ended,
         partitions_changed: retention.partitions_changed,
         expired_output_rows_deleted: retention.rows_deleted,
+        expired_patch_evidence_rows_deleted,
     })
 }
 

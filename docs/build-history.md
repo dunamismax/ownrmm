@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff rotated from `BUILD.md` on 2026-12-29
+
+**2026-12-29 · Track O · Deployed `ownrmm-server`, console, `ownrmm-cli`, migrations `0044`–`0046`, and `ownrmm.com` at `e4a6e39` to `ubuntu-vm`.**
+
+- Completed pre-deploy safety checks on `ubuntu-vm` after reading `ubuntu-vm-backup/docs/web-platform.md`: `0` total / `0` running agent rollouts, `0` `alert_routes` using port `8443` (`Q-111`), `269 GB` free disk, deploy lock free, and unchanged unit and Caddy fragments.
+- Prepared `ownrmm-server` + console + `ownrmm-cli` (`CARGO_BUILD_JOBS=4 deploy/update.sh prepare`, `5m 39s`) and `site/` (`deploy/site/prepare.sh`, `17s`, `check`/`lint`/`test` 32/32/`build`/Chromium E2E 10/10/smoke) outside the lock, then executed both locked cutovers at `02:39:55Z`–`02:39:56Z` (pre-migration snapshot + anchor `3 chains, 0 broken`, migrations `0044`–`0046` applied, candidate verified on `127.0.0.1:4400`/`4401`, graceful `drained: true` swap).
+- Verified live post-deploy state: `ownrmm-server.service` `active` on `epoch: 20` with `46/46` migrations, operator `/healthz` `200` (`revision: e4a6e39...`, `database: ok`), agent `/healthz` `404`, `ownrmm-cli audit verify` `3 chains, 0 broken`, `ownrmm-cli sealing verify` `3 rows checked, 0 failures`, both production release public keys (`f70ebc75df3fd617`, `e234d5bfdb6bf3f7`, no dev key) embedded, and signed `0.1.0` (`fad3bf4a...`) still indexed (`event: "releases", count: 1`, `0` offers active).
+- Verified external `https://ownrmm.com` via `node site/scripts/smoke.js --public --revision e4a6e39...` (`HTTP/2 200`, updated `D-29` / `64/64` hostile-server proof copy live, strict CSP, `0` `<script>` tags), `deploy/check-backup-separation.sh` (`Q-48` pass), `ubuntu-vm-backup/bin/coverage` (`0` gaps), `0` failed systemd units, and unchanged `caddy.service` / `postgresql@18-main.service` uptime (neither restarted).
+
 ## Finished steps moved from `BUILD.md` on 2026-12-29 (`P3.2d5`, `P3.2`, `P4.7b`)
 
 - [x] **P3.2d5 · Open the door** · Track P, S, A, W · Depends on: P3.2d2 (closed), P3.2d3 (closed), P3.2d4 (closed)

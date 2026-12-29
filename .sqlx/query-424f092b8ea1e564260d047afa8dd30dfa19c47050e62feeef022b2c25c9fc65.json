@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.device_patch_evidence\n                 SET currently_offered = false,\n                     updated_at = greatest(updated_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')\n                 WHERE tenant_id = $1 AND device_id = $2 AND id = ANY($4) AND currently_offered = true",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "424f092b8ea1e564260d047afa8dd30dfa19c47050e62feeef022b2c25c9fc65"
+}

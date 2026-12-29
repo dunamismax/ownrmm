@@ -128,7 +128,9 @@ pub use migrate::{
     migrate_with_lock_timeout, migration_versions,
 };
 pub use patch::{
-    CommitPatchReportInput, CommitPatchReportOutcome, PATCH_OUTCOMES_PER_DEVICE, StoredPatchOutcome, StoredPatchReport,
+    CommitPatchReportInput, CommitPatchReportOutcome, PATCH_EVIDENCE_PER_DEVICE, PATCH_OUTCOMES_PER_DEVICE,
+    SetPatchLatencyTargets, StoredEvidenceReleaseKind, StoredPatchEvidence, StoredPatchEvidenceState,
+    StoredPatchLatencyTargets, StoredPatchOutcome, StoredPatchReport,
 };
 pub use platform::PlatformTx;
 pub use policy::{
@@ -191,8 +193,8 @@ pub use uninstall::{
     UNINSTALL_HISTORY_PAGE_MAX, UninstallHistoryFilter,
 };
 pub use update_decisions::{
-    DecisionEnd, EndedDecision, GLOBAL_UPDATE_DECISIONS, NewDecision, PageAfter, SetDecision, StoredDecision,
-    TargetedDecision, UPDATE_DECISIONS_PAGE, UPDATE_DECISIONS_PER_TENANT, UPDATE_EXCEPTIONS_PER_TENANT,
+    DecisionEnd, EndedDecision, GLOBAL_UPDATE_DECISIONS, NewDecision, PageAfter, RecordClosingException, SetDecision,
+    StoredDecision, TargetedDecision, UPDATE_DECISIONS_PAGE, UPDATE_DECISIONS_PER_TENANT, UPDATE_EXCEPTIONS_PER_TENANT,
     UpdateException,
 };
 pub use update_offers::{DeviceContact, DeviceOffers, HoldRow, OfferCursor, OfferPage, Offers, TenantOffer};

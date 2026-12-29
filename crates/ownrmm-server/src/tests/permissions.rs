@@ -2086,7 +2086,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 173] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 175] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2157,6 +2157,8 @@ mod integration {
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/update-decisions/{decision_id}/withdraw"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/update-exceptions"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/update-exceptions"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/patch-targets"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/patch-targets"),
                 (Verb::Get, "/api/v1/update-decisions/global"),
                 (Verb::Post, "/api/v1/update-decisions/global/preview"),
                 (Verb::Post, "/api/v1/update-decisions/global"),
@@ -6643,6 +6645,7 @@ mod integration {
                     (true, "updates/agents"),
                     (true, "update-decisions"),
                     (true, "update-exceptions"),
+                    (true, "patch-targets"),
                     (false, "/api/v1/update-decisions/global"),
                 ] {
                     let path = if tenant_wide { format!("{T}/{path}") } else { path.to_owned() };
@@ -6828,6 +6831,38 @@ mod integration {
                             let cookie = world.session(admin_account).await;
                             assert_eq!(world.call("POST", &filled, Some(&cookie), Some(&end)).await.status, 200);
                             let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                    }
+                }
+
+                // --- Patch latency targets (`WU-106`, `MT-290`): `ChangeTenantSettings`, no step-up.
+                {
+                    let path = format!("{T}/patch-targets");
+                    walked_seen.insert((Verb::Put, template(Verb::Put, &path)));
+                    let filled = path.replace("{tenant_id}", cast.tenant_a.as_str());
+                    let days = 7 + (number % 30);
+                    let body = json!({
+                        "critical_days": days,
+                        "important_days": 30,
+                        "moderate_days": null,
+                        "low_days": null,
+                        "not_rated_days": null
+                    })
+                    .to_string();
+                    assert_eq!(world.call("PUT", &filled, None, Some(&body)).await.status, 401);
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let reply = world.call("PUT", &filled, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    let expected = gate_expect(access_of(Verb::Put, &path), m, proof);
+                    match expected {
+                        GateExpect::Allow => {
+                            assert_eq!(reply.status, 200, "patch-targets {who}: {}", reply.text());
+                            assert_eq!(actions(&t), ["tenant.patch_targets_update"]);
+                        }
+                        other => {
+                            assert_gate_refusal(&reply, other, &format!("patch-targets {who}"));
+                            assert!(t.is_empty());
                         }
                     }
                 }

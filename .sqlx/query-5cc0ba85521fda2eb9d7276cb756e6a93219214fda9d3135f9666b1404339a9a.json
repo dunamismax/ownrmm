@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT patch_target_critical_days,\n                    patch_target_important_days,\n                    patch_target_moderate_days,\n                    patch_target_low_days,\n                    patch_target_not_rated_days\n             FROM app.tenant_settings\n             WHERE tenant_id = $1 AND id = $1\n             FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "patch_target_critical_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "patch_target_critical_days"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "patch_target_important_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "patch_target_important_days"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "patch_target_moderate_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "patch_target_moderate_days"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "patch_target_low_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "patch_target_low_days"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "patch_target_not_rated_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "patch_target_not_rated_days"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "5cc0ba85521fda2eb9d7276cb756e6a93219214fda9d3135f9666b1404339a9a"
+}

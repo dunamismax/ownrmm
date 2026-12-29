@@ -20,6 +20,7 @@ mod metrics;
 mod operators;
 mod output_retention;
 mod patch;
+mod patch_evidence;
 mod paths;
 mod platform;
 mod policy;
@@ -66,6 +67,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "device_inventory_current",
     "device_inventory_history",
     "device_keys",
+    "device_patch_evidence",
     "device_patch_outcomes",
     "device_patch_reports",
     "device_policy_reports",
@@ -157,6 +159,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_operator_tenants",
     "x_presence_flush",
     "x_purge_expired_job_output",
+    "x_purge_expired_patch_evidence",
     "x_roll_partitions",
     "x_rollup_metrics",
     "x_sa_agent_rollout_connection_stop",
@@ -481,8 +484,15 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
              VALUES (gen_random_uuid(), '{tenant}', 'tenant', 'kb:5000001', 'hold', false, 'fixture', 1, '{ADMIN}', now(),
                      'withdrawn', '{ADMIN}', now(), 'fixture');
          INSERT INTO app.update_exceptions
-                 (id, tenant_id, level, update_key, reason, recorded_by, recorded_at)
-             VALUES (gen_random_uuid(), '{tenant}', 'tenant', 'kb:5000001', 'fixture', '{ADMIN}', now());
+                 (id, tenant_id, level, update_key, reason, recorded_by, recorded_at, closes_missing)
+             VALUES ('{update_exception}', '{tenant}', 'tenant', 'kb:5000001', 'fixture', '{ADMIN}', now(), true);
+         INSERT INTO app.device_patch_evidence
+                 (id, tenant_id, device_id, update_id, revision, kb_numbers, title, classification, in_scope,
+                  first_offered_at, last_offered_at, currently_offered, state, closed_at, closed_exception_id,
+                  updated_at)
+             VALUES ('{patch_evidence}', '{tenant}', '{device}', '{patch_update}', 200, ARRAY[5000001::bigint],
+                     'Fixture security update', 'security_updates', true, now(), now(), false,
+                     'closed_by_operator', now(), '{update_exception}', now());
          INSERT INTO app.rules
                  (id, tenant_id, name, tenant_script_version_id, trigger, weekdays, local_minute, time_zone, level,
                   site_id, cooldown_s, cutoff_runs, late_limit_s, job_life_s, enabled, created_by, created_at,
@@ -568,6 +578,8 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         backup_report_id = t(0x38),
         withdrawal = t(0x33),
         withdrawal_device = t(0x34),
+        update_exception = t(0x39),
+        patch_evidence = t(0x3a),
     );
     must(admin, &sql).await;
 }

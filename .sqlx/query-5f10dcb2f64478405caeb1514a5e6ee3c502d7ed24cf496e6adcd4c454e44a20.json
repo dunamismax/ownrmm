@@ -1,0 +1,361 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, device_id, update_id, revision, kb_numbers, kb_truncated, title, classification,\n                      severity, optional, beta, in_scope, supersedes, attention, last_decision,\n                      round(extract(epoch FROM first_offered_at) * 1000)::bigint AS first_offered_ms,\n                      round(extract(epoch FROM last_offered_at) * 1000)::bigint AS last_offered_ms,\n                      currently_offered, release_evidence_kind,\n                      round(extract(epoch FROM release_evidence_at) * 1000)::bigint AS release_evidence_ms,\n                      state,\n                      round(extract(epoch FROM verified_at) * 1000)::bigint AS verified_ms,\n                      verified_time_source,\n                      round(extract(epoch FROM verified_received_at) * 1000)::bigint AS verified_received_ms,\n                      verified_by_operation, verified_policy_sha256,\n                      round(extract(epoch FROM closed_at) * 1000)::bigint AS closed_ms,\n                      closed_by_update_id, closed_by_revision, closed_exception_id,\n                      round(extract(epoch FROM reopened_at) * 1000)::bigint AS reopened_ms,\n                      round(extract(epoch FROM updated_at) * 1000)::bigint AS \"updated_ms!\"\n               FROM app.device_patch_evidence\n               WHERE tenant_id = $1 AND device_id = $2\n               ORDER BY update_id, revision",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "update_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "update_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "revision",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "kb_numbers",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "kb_numbers"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "kb_truncated",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "kb_truncated"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "classification",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "classification"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "severity",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "severity"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "optional",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "optional"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "beta",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "beta"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "in_scope",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "in_scope"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "supersedes",
+        "type_info": "UuidArray",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "supersedes"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "attention",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "attention"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "last_decision",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "last_decision"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "first_offered_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "last_offered_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "currently_offered",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "currently_offered"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "release_evidence_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "release_evidence_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "release_evidence_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 20,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "verified_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 22,
+        "name": "verified_time_source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "verified_time_source"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "verified_received_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 24,
+        "name": "verified_by_operation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "verified_by_operation"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "verified_policy_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "verified_policy_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "closed_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 27,
+        "name": "closed_by_update_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "closed_by_update_id"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "closed_by_revision",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "closed_by_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "closed_exception_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "closed_exception_id"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "reopened_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 31,
+        "name": "updated_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      null,
+      null,
+      false,
+      true,
+      null,
+      false,
+      null,
+      true,
+      null,
+      true,
+      true,
+      null,
+      true,
+      true,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "5f10dcb2f64478405caeb1514a5e6ee3c502d7ed24cf496e6adcd4c454e44a20"
+}

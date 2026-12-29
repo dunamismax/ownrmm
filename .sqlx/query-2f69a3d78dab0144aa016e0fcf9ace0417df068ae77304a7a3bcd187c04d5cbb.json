@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state, currently_offered, reopened_at IS NOT NULL AS \"was_reopened!\"\n                         FROM app.device_patch_evidence\n                         WHERE tenant_id = $1 AND device_id = $2 AND update_id = $3 AND revision = $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "currently_offered",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "currently_offered"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "was_reopened!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "2f69a3d78dab0144aa016e0fcf9ace0417df068ae77304a7a3bcd187c04d5cbb"
+}

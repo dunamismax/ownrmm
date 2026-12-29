@@ -15,7 +15,7 @@ use crate::{
     StoredPatchOutcome, StoredPatchReport, TenantScope,
 };
 
-const ACCEPTED: CommitPatchReportOutcome = CommitPatchReportOutcome::Accepted { passed_over: 0 };
+const ACCEPTED: CommitPatchReportOutcome = CommitPatchReportOutcome::Accepted { passed_over: 0, missing_evicted: 0 };
 
 fn at(at_ms: u64) -> Moment {
     Moment { at_ms, time_source: InventoryTimeSource::ServerEstimate }
@@ -248,7 +248,10 @@ fn mt_158_pr_193_an_outcome_is_kept_once_and_a_verified_one_stays_verified() {
             ..outcome(2, OutcomeState::Verified)
         };
         let mixed = with(4, 4, vec![other, outcome(3, OutcomeState::Unknown)]);
-        assert_eq!(world.send(&mixed, T0 + 4).await, CommitPatchReportOutcome::Accepted { passed_over: 1 });
+        assert_eq!(
+            world.send(&mixed, T0 + 4).await,
+            CommitPatchReportOutcome::Accepted { passed_over: 1, missing_evicted: 0 }
+        );
         let states: Vec<_> = world.outcomes().await.iter().map(|row| row.outcome.state).collect();
         assert_eq!(states, [OutcomeState::Verified, OutcomeState::Failed, OutcomeState::Unknown]);
         assert_eq!(world.stored().await.expect("stored").report.sequence, 4);
@@ -401,7 +404,10 @@ fn wu_121_offers_are_read_by_key_and_limit_and_only_of_active_devices_of_the_ten
         let (device, foreign) = (world.device.clone(), id(&fixture_id(2, 6)));
         let mut told = report(1, 1);
         told.snapshot = Some(list(T0));
-        assert_eq!(world.send(&told, T0 + 5).await, CommitPatchReportOutcome::Accepted { passed_over: 0 });
+        assert_eq!(
+            world.send(&told, T0 + 5).await,
+            CommitPatchReportOutcome::Accepted { passed_over: 0, missing_evicted: 0 }
+        );
         let ids = [device.clone(), foreign.clone(), new_id(999)];
         let (kb, update) = (UpdateKey::Kb(5_071_959), UpdateKey::Update(new_id(500)));
         let read = async |scope: &TenantScope, key: &UpdateKey, limit: Option<ApprovalLimit>| {

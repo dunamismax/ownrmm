@@ -617,7 +617,8 @@ test.describe('P3.2b4 deciding about Windows updates', () => {
 				target_id: null,
 				reason: 'Harbour alone',
 				recorded_by: DECISION,
-				recorded_ms: NOW_MS
+				recorded_ms: NOW_MS,
+				closes_missing: false
 			}
 		];
 		await page.route(`**/api/v1/tenants/${OTHER_TENANT}/**`, (route) =>

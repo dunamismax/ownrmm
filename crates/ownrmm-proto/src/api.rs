@@ -4651,7 +4651,7 @@ pub struct GlobalUpdateDecisionWithdrawalResponse {
     pub global_version: u64,
 }
 
-/// Request body for `POST /api/v1/tenants/{tenant_id}/update-exceptions` (`WU-107`, `WU-128`).
+/// Request body for `POST /api/v1/tenants/{tenant_id}/update-exceptions` (`WU-107`, `WU-112`, `WU-128`, `MT-291`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
@@ -4662,9 +4662,13 @@ pub struct CreateUpdateExceptionRequest {
     pub target: ApiPolicyTarget,
     /// Why the update was late or is absent: 1 to 500 characters.
     pub reason: String,
+    /// When `true`, closes matching no-longer-offered missing update evidence rows in scope (`WU-112` item 3, `MT-291`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub close_missing: Option<bool>,
 }
 
-/// Why an update was late or absent (`WU-107`). Nobody changes or removes one.
+/// Why an update was late or absent (`WU-107`, `WU-112`, `MT-291`). Nobody changes or removes one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct UpdateExceptionInfo {
@@ -4685,6 +4689,61 @@ pub struct UpdateExceptionInfo {
     pub recorded_by: Id,
     /// When.
     pub recorded_ms: u64,
+    /// Whether this exception closed no-longer-offered missing updates (`WU-112` item 3, `MT-291`).
+    pub closes_missing: bool,
+}
+
+/// Tenant patch latency targets in days per MSRC severity (`WU-106`, `Q-125`, `MT-290`).
+///
+/// Built-in defaults: `critical_days = 14`, `important_days = 30`, and `null` (no target) for `moderate_days`,
+/// `low_days`, and `not_rated_days`. Unrated `security_updates` and `critical_updates` take `critical_days` (`Q-125`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PatchLatencyTargetsResponse {
+    /// Target in days (`1..=365`) for `critical` updates (and unrated `security_updates`/`critical_updates`, `Q-125`), or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number | null"))]
+    pub critical_days: Option<u16>,
+    /// Target in days (`1..=365`) for `important` updates, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number | null"))]
+    pub important_days: Option<u16>,
+    /// Target in days (`1..=365`) for `moderate` updates, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number | null"))]
+    pub moderate_days: Option<u16>,
+    /// Target in days (`1..=365`) for `low` updates, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number | null"))]
+    pub low_days: Option<u16>,
+    /// Target in days (`1..=365`) for other unrated updates, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number | null"))]
+    pub not_rated_days: Option<u16>,
+}
+
+/// Request body for `PUT /api/v1/tenants/{tenant_id}/patch-targets` (`WU-106`, `MT-290`).
+///
+/// Every field is required (explicit `null` clears that severity's target; omitting a field is refused with `400`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SetPatchLatencyTargetsRequest {
+    /// Target in days (`1..=365`) for `critical` updates (and unrated `security_updates`/`critical_updates`), or `null`.
+    #[serde(deserialize_with = "present")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number | null"))]
+    pub critical_days: Option<u16>,
+    /// Target in days (`1..=365`) for `important` updates, or `null`.
+    #[serde(deserialize_with = "present")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number | null"))]
+    pub important_days: Option<u16>,
+    /// Target in days (`1..=365`) for `moderate` updates, or `null`.
+    #[serde(deserialize_with = "present")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number | null"))]
+    pub moderate_days: Option<u16>,
+    /// Target in days (`1..=365`) for `low` updates, or `null`.
+    #[serde(deserialize_with = "present")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number | null"))]
+    pub low_days: Option<u16>,
+    /// Target in days (`1..=365`) for other unrated updates, or `null`.
+    #[serde(deserialize_with = "present")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number | null"))]
+    pub not_rated_days: Option<u16>,
 }
 
 /// One update that devices of a tenant were offered (`MT-188`).
@@ -6837,6 +6896,8 @@ pub fn typescript() -> String {
         GlobalUpdateDecisionWithdrawalResponse::decl(&config),
         CreateUpdateExceptionRequest::decl(&config),
         UpdateExceptionInfo::decl(&config),
+        PatchLatencyTargetsResponse::decl(&config),
+        SetPatchLatencyTargetsRequest::decl(&config),
         TenantUpdateInfo::decl(&config),
         UpdateCause::decl(&config),
         DeviceUpdateInfo::decl(&config),

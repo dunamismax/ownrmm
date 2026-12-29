@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT e.device_id\n               FROM app.device_patch_evidence AS e\n               JOIN app.devices AS d ON d.tenant_id = e.tenant_id AND d.id = e.device_id\n               WHERE e.tenant_id = $1\n                 AND e.state = 'missing'\n                 AND e.currently_offered = false\n                 AND (\n                     ($2::text = 'tenant')\n                     OR ($2::text = 'site' AND d.site_id = $3)\n                     OR ($2::text = 'device' AND d.id = $3)\n                 )\n                 AND (\n                     ($4::uuid IS NOT NULL AND e.update_id = $4)\n                     OR ($5::bigint IS NOT NULL AND $5 = ANY(e.kb_numbers))\n                 )\n               ORDER BY e.device_id ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "device_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "353ca995b6df0617fcd68de3f5568c9a76991455ca067c75b85034a39a2fdae9"
+}

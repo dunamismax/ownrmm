@@ -1,0 +1,146 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, update_id, revision, state, currently_offered, supersedes,\n                      round(extract(epoch FROM verified_at) * 1000)::bigint AS verified_at_ms,\n                      verified_time_source,\n                      round(extract(epoch FROM verified_received_at) * 1000)::bigint AS verified_received_at_ms,\n                      verified_by_operation,\n                      verified_policy_sha256,\n                      round(extract(epoch FROM reopened_at) * 1000)::bigint AS reopened_at_ms\n               FROM app.device_patch_evidence\n               WHERE tenant_id = $1 AND device_id = $2\n                 AND (\n                     (state = 'missing' AND currently_offered = false)\n                     OR state = 'verified'\n                     OR cardinality(supersedes) > 0\n                 )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "update_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "update_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "revision",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "currently_offered",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "currently_offered"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "supersedes",
+        "type_info": "UuidArray",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "supersedes"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "verified_at_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "verified_time_source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "verified_time_source"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "verified_received_at_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "verified_by_operation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "verified_by_operation"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "verified_policy_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_patch_evidence",
+            "name": "verified_policy_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "reopened_at_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      true,
+      null,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "8997cccffa535791c64bf4ee2ac235e3eb32d0de858e10cd872e14fc7acf9ed9"
+}

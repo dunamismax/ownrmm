@@ -400,6 +400,22 @@ impl Db {
                       AND attname = 'maintenance_silenced_until' AND NOT attnotnull
                       AND atttypid = 'timestamptz'::regtype
                 )
+                AND to_regclass('app.device_patch_evidence') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.tenant_settings') AND NOT attisdropped
+                      AND attname = 'patch_target_critical_days' AND NOT attnotnull
+                      AND atttypid = 'integer'::regtype
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.update_exceptions') AND NOT attisdropped
+                      AND attname = 'closes_missing' AND attnotnull
+                      AND atttypid = 'boolean'::regtype
+                )
+                AND has_function_privilege(
+                    to_regprocedure('app.x_purge_expired_patch_evidence(integer)'), 'EXECUTE'
+                ) IS TRUE
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

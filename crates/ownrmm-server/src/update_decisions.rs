@@ -14,15 +14,17 @@ use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::{
-    ActiveDevicePolicyInput, AuditRecord, EndedDecision, Hold, NewDecision, PolicyTarget, SetDecision, StoredDecision,
-    SuperAdminView, TargetedDecision, TenantPolicies, TenantTx, UpdateException,
+    ActiveDevicePolicyInput, AuditRecord, EndedDecision, Hold, NewDecision, PolicyTarget, RecordClosingException,
+    SetDecision, SetPatchLatencyTargets, StoredDecision, StoredPatchLatencyTargets, SuperAdminView, TargetedDecision,
+    TenantPolicies, TenantTx, UpdateException,
 };
 use ownrmm_policy::{DecisionEffect, DecisionLayer, OuterEffect, effect_of_deciding, effect_of_withdrawing};
 use ownrmm_proto::api::{
     ApiPolicyTarget, CreateUpdateExceptionRequest, DecideGlobalUpdateRequest, DecideUpdateRequest,
     EndedUpdateDecisionInfo, GlobalUpdateDecisionPreviewResponse, GlobalUpdateDecisionResponse,
-    GlobalUpdateDecisionWithdrawalResponse, Page, PolicyLevel, PreviewGlobalUpdateDecisionRequest,
-    PreviewUpdateDecisionRequest, SMALL_REQUEST_BYTES, UpdateDecisionEnd, UpdateDecisionInfo, UpdateDecisionKind,
+    GlobalUpdateDecisionWithdrawalResponse, Page, PatchLatencyTargetsResponse, PolicyLevel,
+    PreviewGlobalUpdateDecisionRequest, PreviewUpdateDecisionRequest, SMALL_REQUEST_BYTES,
+    SetPatchLatencyTargetsRequest, UpdateDecisionEnd, UpdateDecisionInfo, UpdateDecisionKind,
     UpdateDecisionPreviewResponse, UpdateDecisionResponse, UpdateDecisionWithdrawalResponse, UpdateExceptionInfo,
     UpdateOuterEffect, WithdrawGlobalUpdateDecisionRequest, WithdrawUpdateDecisionRequest, is_update_reason,
 };
@@ -910,6 +912,101 @@ fn exception_info(exception: UpdateException) -> UpdateExceptionInfo {
         reason: exception.reason,
         recorded_by: exception.recorded_by,
         recorded_ms: exception.recorded_ms,
+        closes_missing: exception.closes_missing,
+    }
+}
+
+fn targets_response(t: StoredPatchLatencyTargets) -> PatchLatencyTargetsResponse {
+    PatchLatencyTargetsResponse {
+        critical_days: t.critical_days,
+        important_days: t.important_days,
+        moderate_days: t.moderate_days,
+        low_days: t.low_days,
+        not_rated_days: t.not_rated_days,
+    }
+}
+
+fn targets_audit_value(t: StoredPatchLatencyTargets) -> Value {
+    let opt = |v: Option<u16>| v.map_or(Value::Null, |d| Value::Int(i64::from(d)));
+    Value::Object(BTreeMap::from([
+        ("critical_days".to_owned(), opt(t.critical_days)),
+        ("important_days".to_owned(), opt(t.important_days)),
+        ("low_days".to_owned(), opt(t.low_days)),
+        ("moderate_days".to_owned(), opt(t.moderate_days)),
+        ("not_rated_days".to_owned(), opt(t.not_rated_days)),
+    ]))
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/patch-targets` (`WU-106`, `Q-125`, `MT-290`).
+pub async fn get_patch_targets(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request: Request,
+) -> Response {
+    answer(try_get_patch_targets(&state.0, granted, request.uri().query()).await)
+}
+
+async fn try_get_patch_targets(state: &Shared, granted: Granted, query: Option<&str>) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    if query.is_some_and(|q| !q.is_empty()) {
+        return Err(Refusal::BadRequest);
+    }
+    let mut reading = cleared.tenant_read(state).await?;
+    let targets = reading.tx.patch_latency_targets().await.map_err(|error| database_refusal(state, &error))?;
+    Ok(respond::body(StatusCode::OK, &targets_response(targets)))
+}
+
+/// `PUT /api/v1/tenants/{tenant_id}/patch-targets` (`WU-106`, `Q-125`, `MT-290`).
+pub async fn set_patch_targets(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request: Request,
+) -> Response {
+    answer(try_set_patch_targets(&state.0, granted, request).await)
+}
+
+async fn try_set_patch_targets(state: &Shared, granted: Granted, request: Request) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none().rules_out(Condition::LoosensTenantSetting))?;
+    if request.uri().query().is_some_and(|q| !q.is_empty()) {
+        return Err(Refusal::BadRequest);
+    }
+    let body: SetPatchLatencyTargetsRequest = respond::read_json(request.into_body(), SMALL_REQUEST_BYTES).await?;
+    let desired = StoredPatchLatencyTargets {
+        critical_days: body.critical_days,
+        important_days: body.important_days,
+        moderate_days: body.moderate_days,
+        low_days: body.low_days,
+        not_rated_days: body.not_rated_days,
+    };
+    if !desired.is_valid() {
+        return Err(Refusal::BadRequest);
+    }
+    let actor = cleared.operator().id.clone();
+    let tenant_id = cleared.scope()?.tenant().clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+
+    let mut change = cleared.tenant_change(state, Hold::Shared).await?;
+    let now_ms = change.now_ms;
+    match change.tx.set_patch_latency_targets(desired, now_ms).await.map_err(failed)? {
+        SetPatchLatencyTargets::NotFound => Err(Refusal::NotFound),
+        SetPatchLatencyTargets::Unchanged(current) => {
+            change.commit(state).await?;
+            Ok(respond::body(StatusCode::OK, &targets_response(current)))
+        }
+        SetPatchLatencyTargets::Updated { before, after } => {
+            change.tx.audit(AuditRecord {
+                time_ms: now_ms,
+                actor: AuditActor::Operator(actor),
+                action: "tenant.patch_targets_update".to_owned(),
+                target: Some(("tenant".to_owned(), Some(tenant_id))),
+                detail: BTreeMap::from([
+                    ("before".to_owned(), targets_audit_value(before)),
+                    ("after".to_owned(), targets_audit_value(after)),
+                ]),
+            });
+            change.commit(state).await?;
+            Ok(respond::body(StatusCode::OK, &targets_response(after)))
+        }
     }
 }
 
@@ -955,6 +1052,7 @@ async fn try_create_exception(state: &Shared, granted: Granted, request_body: Bo
         Err(refusal) => return Err(refusal),
     }
     let (level, audited_target) = audit_target_fields(&target);
+    let close_missing = request.close_missing.unwrap_or(false);
     let exception = UpdateException {
         id: new_id().map_err(|_| Refusal::Internal)?,
         level: level.to_owned(),
@@ -963,9 +1061,28 @@ async fn try_create_exception(state: &Shared, granted: Granted, request_body: Bo
         reason,
         recorded_by: actor.clone(),
         recorded_ms: now_ms,
+        closes_missing: close_missing,
     };
     let most = state.bounds.update_exceptions_per_tenant;
-    if !change.tx.record_update_exception(&exception, most).await.map_err(failed)? {
+    let mut detail = BTreeMap::from([
+        ("key".to_owned(), Value::Str(exception.key.to_string())),
+        ("level".to_owned(), Value::Str(level.to_owned())),
+        ("target".to_owned(), audited_target),
+        ("reason".to_owned(), Value::Str(exception.reason.clone())),
+    ]);
+    if close_missing {
+        match change.tx.record_closing_update_exception(&exception, most).await.map_err(failed)? {
+            RecordClosingException::Closed { closed_count } => {
+                detail.insert("closes_missing".to_owned(), Value::Bool(true));
+                detail.insert(
+                    "closed_evidence_count".to_owned(),
+                    Value::Int(i64::try_from(closed_count).unwrap_or(i64::MAX)),
+                );
+            }
+            RecordClosingException::NothingToClose => return Err(Refusal::Conflict),
+            RecordClosingException::LimitReached => return Err(Refusal::Update(UpdateProblem::ExceptionsFull)),
+        }
+    } else if !change.tx.record_update_exception(&exception, most).await.map_err(failed)? {
         return Err(Refusal::Update(UpdateProblem::ExceptionsFull));
     }
     change.tx.audit(AuditRecord {
@@ -973,12 +1090,7 @@ async fn try_create_exception(state: &Shared, granted: Granted, request_body: Bo
         actor: AuditActor::Operator(actor),
         action: "update_exception.create".to_owned(),
         target: Some(("update_exception".to_owned(), Some(exception.id.clone()))),
-        detail: BTreeMap::from([
-            ("key".to_owned(), Value::Str(exception.key.to_string())),
-            ("level".to_owned(), Value::Str(level.to_owned())),
-            ("target".to_owned(), audited_target),
-            ("reason".to_owned(), Value::Str(exception.reason.clone())),
-        ]),
+        detail,
     });
     change.commit(state).await?;
     Ok(respond::body(StatusCode::CREATED, &exception_info(exception)))

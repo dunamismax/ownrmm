@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.device_patch_evidence\n             SET state = 'closed_by_operator',\n                 closed_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                 closed_exception_id = $4,\n                 updated_at = greatest(\n                     updated_at,\n                     'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n                 )\n             WHERE tenant_id = $1 AND id = ANY($2) AND state = 'missing' AND currently_offered = false",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a12667b047ded17dbea444df2a880ef0fe6c2449ab8f44e07b67b982d67eba24"
+}

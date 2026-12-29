@@ -55,6 +55,12 @@ pub const INSTALL_LIMIT_MS: u64 = 10_800_000;
 /// How long an operation has to end after its cancellation was requested (`WU-28`).
 pub const ABORT_GRACE_MS: u64 = 900_000;
 
+/// `2015-07-29T00:00:00Z`, the day Windows 10 was released: no release evidence can be older (`WU-48`, item 4).
+pub const OLDEST_EVIDENCE_MS: u64 = 1_438_128_000_000;
+
+/// How far ahead of the server's clock release evidence may lie (`WU-48`, item 4).
+pub const EVIDENCE_AHEAD_MS: u64 = 300_000;
+
 const MAX_INT_U64: u64 = MAX_INT.unsigned_abs();
 
 /// Whether both peers announced [`PATCH_FEATURE`] (`PR-191`).
@@ -1042,6 +1048,34 @@ pub const fn is_in_scope(
     let is_named =
         matches!(classification, CriticalUpdates | SecurityUpdates | UpdateRollups | Updates | ServicePacks | Unknown);
     !optional && !beta && !matches!(classification, Upgrades) && (is_named || severity.is_some())
+}
+
+/// Validates agent-reported release evidence against the snapshot's update source and server clock (`WU-48`, item 4).
+///
+/// - `published` is accepted only from `windows_update` or `microsoft_update`.
+/// - `server_deployed` is accepted only from `wsus`.
+/// - `other` and `unknown` sources yield `None`.
+/// - Timestamps before `2015-07-29T00:00:00Z` ([`OLDEST_EVIDENCE_MS`]) or more than 5 minutes ahead of `now_ms`
+///   ([`EVIDENCE_AHEAD_MS`]) are rejected (`None`).
+#[must_use]
+pub const fn validate_release_evidence(
+    source: SourceKind,
+    evidence: Option<ReleaseEvidence>,
+    now_ms: Option<u64>,
+) -> Option<ReleaseEvidence> {
+    let Some(ev) = evidence else {
+        return None;
+    };
+    let matches_source = match source {
+        SourceKind::WindowsUpdate | SourceKind::MicrosoftUpdate => matches!(ev.kind, EvidenceKind::Published),
+        SourceKind::Wsus => matches!(ev.kind, EvidenceKind::ServerDeployed),
+        SourceKind::Other | SourceKind::Unknown => false,
+    };
+    let too_far = match now_ms {
+        Some(now) => ev.at_ms > now.saturating_add(EVIDENCE_AHEAD_MS),
+        None => false,
+    };
+    if matches_source && ev.at_ms >= OLDEST_EVIDENCE_MS && !too_far { Some(ev) } else { None }
 }
 
 names! {

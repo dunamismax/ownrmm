@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.device_patch_evidence AS e\n                               (id, tenant_id, device_id, update_id, revision, classification, in_scope,\n                                currently_offered, release_evidence_kind, release_evidence_at, state,\n                                verified_at, verified_time_source, verified_received_at, verified_by_operation,\n                                verified_policy_sha256, closed_at, updated_at)\n                           VALUES ($1, $2, $3, $4, $5, 'unknown', true,\n                                   false, $6, 'epoch'::timestamptz + $7::bigint * interval '1 millisecond', 'verified',\n                                   timezone('UTC', 'epoch'::timestamp\n                                       + make_interval(days => ($8::bigint / 86400000)::integer)\n                                       + ($8::bigint % 86400000) * interval '1 millisecond'),\n                                   $9,\n                                   'epoch'::timestamptz + $10::bigint * interval '1 millisecond',\n                                   $11, $12,\n                                   'epoch'::timestamptz + $10::bigint * interval '1 millisecond',\n                                   'epoch'::timestamptz + $10::bigint * interval '1 millisecond')\n                           ON CONFLICT (tenant_id, device_id, update_id, revision) DO UPDATE\n                           SET currently_offered = false,\n                               state = 'verified',\n                               verified_at = CASE WHEN e.state = 'verified' THEN e.verified_at ELSE EXCLUDED.verified_at END,\n                               verified_time_source = CASE\n                                   WHEN e.state = 'verified' THEN e.verified_time_source\n                                   ELSE EXCLUDED.verified_time_source\n                               END,\n                               verified_received_at = CASE\n                                   WHEN e.state = 'verified' THEN e.verified_received_at\n                                   ELSE EXCLUDED.verified_received_at\n                               END,\n                               verified_by_operation = CASE\n                                   WHEN e.state = 'verified' THEN e.verified_by_operation\n                                   ELSE EXCLUDED.verified_by_operation\n                               END,\n                               verified_policy_sha256 = CASE\n                                   WHEN e.state = 'verified' AND e.verified_by_operation = 'install'\n                                       THEN coalesce(e.verified_policy_sha256, EXCLUDED.verified_policy_sha256)\n                                   WHEN e.state = 'verified' THEN NULL\n                                   ELSE EXCLUDED.verified_policy_sha256\n                               END,\n                               closed_at = CASE\n                                   WHEN e.state = 'verified' THEN e.closed_at\n                                   ELSE coalesce(e.closed_at, EXCLUDED.closed_at)\n                               END,\n                               closed_by_update_id = NULL,\n                               closed_by_revision = NULL,\n                               closed_exception_id = NULL,\n                               updated_at = greatest(e.updated_at, EXCLUDED.updated_at)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1b5c26a26cf2575b7d62259f03a901f4324f5f343cc89a5147acb2dfc6bb2e41"
+}

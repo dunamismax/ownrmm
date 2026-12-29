@@ -433,6 +433,18 @@ pub fn operator_routes() -> Vec<Route> {
         ),
         route(
             Verb::Get,
+            "/api/v1/tenants/{tenant_id}/patch-targets",
+            action(Action::SeeDevices),
+            update_decisions::get_patch_targets,
+        ),
+        route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/patch-targets",
+            action(Action::ChangeTenantSettings),
+            update_decisions::set_patch_targets,
+        ),
+        route(
+            Verb::Get,
             "/api/v1/update-decisions/global",
             action(Action::EditGlobalLibraryAndPolicy),
             update_decisions::list_global,

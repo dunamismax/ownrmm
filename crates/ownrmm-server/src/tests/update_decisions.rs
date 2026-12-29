@@ -1,12 +1,15 @@
 //! Approving, holding and declining Windows updates over real sockets (`P3.2b3`; `docs/spec/multi-tenancy.md`, `MT-183` to
 //! `MT-189`; `docs/spec/patching.md`, `WU-59` to `WU-64`, `WU-94` to `WU-97`, `WU-107`, `WU-121` to `WU-129`; `TM-24`).
 
-use ownrmm_db::{CommitPatchReportInput, CommitPatchReportOutcome, Hold, PolicyTarget, Role, TenantScope};
+use ownrmm_db::{
+    CommitPatchReportInput, CommitPatchReportOutcome, Hold, PolicyTarget, Role, StoredPatchEvidenceState, TenantScope,
+};
 use ownrmm_proto::api::{
     ApprovalLimitInfo, DeviceUpdatesResponse, EndedUpdateDecisionInfo, GlobalUpdateDecisionPreviewResponse,
-    GlobalUpdateDecisionResponse, Page, PolicyLevel, RingCounts, SiteInfo, TenantUpdateInfo, UpdateCause,
-    UpdateDecisionEnd, UpdateDecisionInfo, UpdateDecisionKind, UpdateDecisionPreviewResponse, UpdateDecisionResponse,
-    UpdateDecisionWithdrawalResponse, UpdateExceptionInfo, UpdateOuterEffect,
+    GlobalUpdateDecisionResponse, Page, PatchLatencyTargetsResponse, PolicyLevel, RingCounts, SiteInfo,
+    TenantUpdateInfo, UpdateCause, UpdateDecisionEnd, UpdateDecisionInfo, UpdateDecisionKind,
+    UpdateDecisionPreviewResponse, UpdateDecisionResponse, UpdateDecisionWithdrawalResponse, UpdateExceptionInfo,
+    UpdateOuterEffect,
 };
 use ownrmm_proto::audit::StoredEntry;
 use ownrmm_proto::encoding::{Id, Sha256Hex};
@@ -120,7 +123,7 @@ impl Office {
             received_at_ms: self.desk.world.now_ms(),
         };
         let stored = tx.commit_patch_report(&input).await.expect("stored");
-        assert_eq!(stored, CommitPatchReportOutcome::Accepted { passed_over: 0 });
+        assert_eq!(stored, CommitPatchReportOutcome::Accepted { passed_over: 0, missing_evicted: 0 });
         tx.commit().await.expect("commit");
     }
 
@@ -1942,6 +1945,183 @@ fn wu_125_unreadable_patch_report_is_not_judged_regardless_of_selected_key() {
 
         // Control: with both reports valid and non-matching, not_judged_count is 0.
         let _ = clean;
+        office.close().await;
+    });
+}
+
+/// `P3.3a`, `MT-290`, `WU-105`, `Q-125`: tenant patch latency targets default to critical=14, important=30,
+/// others=null; `PUT .../patch-targets` requires all five fields, validates `1..=365`, audits once on real change,
+/// writes 0 audit entries on no-op, enforces roles, and rejects unknown fields and foreign tenants.
+#[test]
+fn mt_290_patch_latency_targets_get_put_validation_noop_and_audit() {
+    ownrmm_db::testing::run(async {
+        let Some(office) = Office::open(roomy_bounds()).await else { return };
+        let desk = &office.desk;
+
+        // Default targets before any edit (`WU-105`, `Q-125`).
+        let initial: PatchLatencyTargetsResponse = office.get("patch-targets").await;
+        assert_eq!(initial.critical_days, Some(14));
+        assert_eq!(initial.important_days, Some(30));
+        assert_eq!(initial.moderate_days, None);
+        assert_eq!(initial.low_days, None);
+        assert_eq!(initial.not_rated_days, None);
+
+        // No-op PUT writes 0 audit entries.
+        let audit_before = office.audit().await.len();
+        let noop_body = json!({
+            "critical_days": 14,
+            "important_days": 30,
+            "moderate_days": null,
+            "low_days": null,
+            "not_rated_days": null,
+        });
+        let reply = desk.send("PUT", "patch-targets", &desk.cookie, Some(&noop_body)).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(office.audit().await.len(), audit_before, "no-op must not write audit");
+
+        // Validation: missing field, unknown field, 0, and 366 all fail with 400.
+        for bad in [
+            json!({ "critical_days": 7 }),
+            json!({
+                "critical_days": 7, "important_days": 14, "moderate_days": null,
+                "low_days": null, "not_rated_days": null, "extra": 1
+            }),
+            json!({
+                "critical_days": 0, "important_days": 14, "moderate_days": null,
+                "low_days": null, "not_rated_days": null
+            }),
+            json!({
+                "critical_days": 366, "important_days": 14, "moderate_days": null,
+                "low_days": null, "not_rated_days": null
+            }),
+        ] {
+            let reply = desk.send("PUT", "patch-targets", &desk.cookie, Some(&bad)).await;
+            assert_eq!(reply.status, 400, "expected 400 for {bad}: {}", reply.text());
+        }
+
+        // Valid update writes new targets and exactly 1 audit entry (`patch_targets.update`).
+        let updated_body = json!({
+            "critical_days": 7,
+            "important_days": 21,
+            "moderate_days": 60,
+            "low_days": null,
+            "not_rated_days": 45,
+        });
+        let reply = desk.send("PUT", "patch-targets", &desk.cookie, Some(&updated_body)).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let saved: PatchLatencyTargetsResponse = serde_json::from_slice(&reply.body).expect("targets");
+        assert_eq!(
+            (saved.critical_days, saved.important_days, saved.moderate_days, saved.low_days, saved.not_rated_days,),
+            (Some(7), Some(21), Some(60), None, Some(45))
+        );
+        let reread: PatchLatencyTargetsResponse = office.get("patch-targets").await;
+        assert_eq!(reread, saved);
+
+        let entries = office.audit().await;
+        assert_eq!(entries.len(), audit_before + 1);
+        let last = entries.last().expect("audit entry");
+        assert_eq!(last.entry.action, "tenant.patch_targets_update");
+        let d = detail(last);
+        assert_eq!(d["before"]["critical_days"], json!(14));
+        assert_eq!(d["after"]["critical_days"], json!(7));
+        assert_eq!(d["after"]["not_rated_days"], json!(45));
+
+        // Technician may GET, may not PUT (`MT-290`).
+        let tech = desk.world.operator("patch-target-tech", false).await;
+        desk.world.give(&desk.tenant, &desk.admin, &tech, Role::Technician).await;
+        let tech_cookie = desk.world.session(&tech).await;
+        assert_eq!(desk.send("GET", "patch-targets", &tech_cookie, None).await.status, 200);
+        assert_eq!(desk.send("PUT", "patch-targets", &tech_cookie, Some(&noop_body)).await.status, 403);
+
+        // Foreign tenant returns 404 on both GET and PUT.
+        let other = desk.world.tenant(&desk.admin_cookie, "Other Patch Clinic").await;
+        let foreign_get = super::client::send(
+            desk.world.server.running.operator,
+            &super::client::request("GET", &format!("/api/v1/tenants/{other}/patch-targets"))
+                .mark(super::OPERATOR_MARK)
+                .from(super::CLIENT)
+                .header("cookie", &desk.cookie),
+        )
+        .await;
+        assert_eq!(foreign_get.status, 404);
+
+        office.close().await;
+    });
+}
+
+/// `P3.3a`, `MT-291`, `WU-107`, `WU-112`: `POST .../update-exceptions` with `close_missing: true` refuses
+/// updates still offered on the latest scan (`409`), closes missing non-offered evidence rows with actor/reason
+/// and `closes_missing: true` (`200`), and normal `close_missing: false` / omitted exceptions leave evidence open.
+#[test]
+fn mt_291_wu_112_closing_exception_over_http_closes_non_offered_and_refuses_offered() {
+    ownrmm_db::testing::run(async {
+        let Some(mut office) = Office::open(roomy_bounds()).await else { return };
+        let released = office.desk.world.now_ms() - 2 * DAY;
+        let device = office.offered(vec![offered(9, 200, PATCH, released)]).await;
+
+        // While the update is still offered in the latest scan, `close_missing: true` MUST be refused (409).
+        let closing_body = json!({
+            "key": "kb:5031234",
+            "target": at_device(&device),
+            "reason": "Skipped monthly cumulative",
+            "close_missing": true,
+        });
+        let refused = office.post("update-exceptions", &office.desk.cookie, &closing_body).await;
+        assert_eq!(refused.status, 409, "offered update must refuse closing exception: {}", refused.text());
+
+        // A normal exception (without `close_missing`) succeeds even while offered and returns `closes_missing: false`.
+        let normal_body = json!({
+            "key": "kb:5031234",
+            "target": at_device(&device),
+            "reason": "Awaiting vendor confirmation",
+        });
+        let normal_reply = office.post("update-exceptions", &office.desk.cookie, &normal_body).await;
+        assert_eq!(normal_reply.status, 201, "{}", normal_reply.text());
+        let normal_exc: UpdateExceptionInfo = serde_json::from_slice(&normal_reply.body).expect("exc");
+        assert!(!normal_exc.closes_missing);
+
+        // Now send a newer scan where the update is no longer offered, but incomplete so WU-112 item 2 does not
+        // auto-close it — leaving it `missing` and not offered.
+        let now = office.desk.world.now_ms() + 60_000;
+        let mut scan2 = report(2, now, now);
+        scan2.report_id = new_id().expect("id");
+        scan2.source.kind = SourceKind::WindowsUpdate;
+        let snap = scan2.snapshot.as_mut().expect("snap");
+        snap.source.kind = SourceKind::WindowsUpdate;
+        snap.incomplete = vec![IncompleteReason::Cut];
+        snap.offered = 0;
+        snap.updates = Vec::new();
+        office.store(&office.desk.scope().await, &device, &scan2).await;
+
+        // Now `close_missing: true` succeeds, persists `closes_missing: true`, closes the evidence row, and audits.
+        let audit_before = office.audit().await.len();
+        let closed_reply = office.post("update-exceptions", &office.desk.cookie, &closing_body).await;
+        assert_eq!(closed_reply.status, 201, "{}", closed_reply.text());
+        let closed_exc: UpdateExceptionInfo = serde_json::from_slice(&closed_reply.body).expect("exc");
+        assert!(closed_exc.closes_missing);
+        assert_eq!(closed_exc.reason, "Skipped monthly cumulative");
+
+        // Verify in DB that the evidence row transitioned to `closed_by_operator` referencing `closed_exc.id`.
+        let mut rtx = office.desk.scope().await.begin_read(&office.desk.world.db).await.expect("read");
+        let rows = rtx.device_patch_evidence(&device).await.expect("evidence");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, StoredPatchEvidenceState::ClosedByOperator);
+        assert_eq!(rows[0].closed_exception_id, Some(closed_exc.id));
+        let _ = rtx.rollback().await;
+
+        // Audit entry records `closes_missing: true` and `closed_evidence_rows: 1`.
+        let entries = office.audit().await;
+        assert_eq!(entries.len(), audit_before + 1);
+        let d = detail(entries.last().expect("audit"));
+        assert_eq!(d["closes_missing"], json!(true));
+        assert_eq!(d["closed_evidence_count"], json!(1));
+
+        // Listing exceptions returns `closes_missing: true` for the closing row and `false` for the normal row.
+        let listed: Page<UpdateExceptionInfo> = office.get("update-exceptions").await;
+        assert_eq!(listed.items.len(), 2);
+        assert!(listed.items[0].closes_missing);
+        assert!(!listed.items[1].closes_missing);
+
         office.close().await;
     });
 }

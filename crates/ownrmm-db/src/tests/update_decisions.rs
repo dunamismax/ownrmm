@@ -47,7 +47,7 @@ impl World {
     /// Two tenants. Tenant 1 has decided nothing yet.
     async fn start() -> Option<Self> {
         let (database, mut admin) = two_tenants().await?;
-        for table in ["update_decisions", "update_decision_history", "update_exceptions"] {
+        for table in ["device_patch_evidence", "update_decisions", "update_decision_history", "update_exceptions"] {
             let sql = format!("DELETE FROM app.{table} WHERE tenant_id = '{}'", fixture_id(1, 1));
             must(&mut admin, &sql).await;
         }
@@ -264,6 +264,7 @@ fn wu_97_a_tenant_has_room_for_so_many_and_one_that_replaces_needs_none() {
             reason: "its owner was away".to_owned(),
             recorded_by: id(ADMIN),
             recorded_ms: T0 + u64::from(n / 2),
+            closes_missing: false,
         };
         let all = [exception(1, None), exception(2, Some(id(&fixture_id(1, 6)))), exception(3, None)];
         let mut tx = world.change().await;
@@ -388,6 +389,7 @@ fn mt_182_nothing_is_decided_without_the_row_that_guards_it() {
             reason: "x".to_owned(),
             recorded_by: by.clone(),
             recorded_ms: T0,
+            closes_missing: false,
         };
         let refused = [
             tx.set_update_decision(&PolicyTarget::Tenant, &new, 5).await.expect_err("shared").kind(),

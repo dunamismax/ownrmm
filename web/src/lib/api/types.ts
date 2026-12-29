@@ -4616,7 +4616,11 @@ target: ApiPolicyTarget,
 /**
  * Why the update was late or is absent: 1 to 500 characters.
  */
-reason: string, };
+reason: string, 
+/**
+ * When `true`, closes matching no-longer-offered missing update evidence rows in scope (`WU-112` item 3, `MT-291`).
+ */
+close_missing?: boolean, };
 
 export type UpdateExceptionInfo = { 
 /**
@@ -4646,7 +4650,55 @@ recorded_by: string,
 /**
  * When.
  */
-recorded_ms: number, };
+recorded_ms: number, 
+/**
+ * Whether this exception closed no-longer-offered missing updates (`WU-112` item 3, `MT-291`).
+ */
+closes_missing: boolean, };
+
+export type PatchLatencyTargetsResponse = { 
+/**
+ * Target in days (`1..=365`) for `critical` updates (and unrated `security_updates`/`critical_updates`, `Q-125`), or `null`.
+ */
+critical_days: number | null, 
+/**
+ * Target in days (`1..=365`) for `important` updates, or `null`.
+ */
+important_days: number | null, 
+/**
+ * Target in days (`1..=365`) for `moderate` updates, or `null`.
+ */
+moderate_days: number | null, 
+/**
+ * Target in days (`1..=365`) for `low` updates, or `null`.
+ */
+low_days: number | null, 
+/**
+ * Target in days (`1..=365`) for other unrated updates, or `null`.
+ */
+not_rated_days: number | null, };
+
+export type SetPatchLatencyTargetsRequest = { 
+/**
+ * Target in days (`1..=365`) for `critical` updates (and unrated `security_updates`/`critical_updates`), or `null`.
+ */
+critical_days: number | null, 
+/**
+ * Target in days (`1..=365`) for `important` updates, or `null`.
+ */
+important_days: number | null, 
+/**
+ * Target in days (`1..=365`) for `moderate` updates, or `null`.
+ */
+moderate_days: number | null, 
+/**
+ * Target in days (`1..=365`) for `low` updates, or `null`.
+ */
+low_days: number | null, 
+/**
+ * Target in days (`1..=365`) for other unrated updates, or `null`.
+ */
+not_rated_days: number | null, };
 
 export type TenantUpdateInfo = { 
 /**

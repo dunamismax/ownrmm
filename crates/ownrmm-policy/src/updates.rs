@@ -15,8 +15,8 @@ use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::Value;
 use ownrmm_proto::patch::{
-    AttentionReason, Classification, EvidenceKind, MAX_UNKNOWN_SETTINGS, Moment, OfferedUpdate, PatchDecision,
-    ReleaseEvidence, SourceKind, UpdateIdentity, is_setting_name, snapshot_stale_after_ms,
+    AttentionReason, Classification, MAX_UNKNOWN_SETTINGS, Moment, OfferedUpdate, PatchDecision, SourceKind,
+    UpdateIdentity, is_setting_name, snapshot_stale_after_ms, validate_release_evidence,
 };
 use ownrmm_proto::policy::{
     ApprovalLimit, AutomaticUpdating, AwaySessions, CascadePlaces, CompiledWindowsUpdateSettings, DecisionSource,
@@ -35,10 +35,6 @@ const DAY_MS: u64 = 86_400_000;
 /// The shortest time in which a machine can install, restart and install again (`WU-119`): the 40 minutes that settle
 /// nothing after a start, and the 30 that an install needs.
 const SECOND_INSTALL_MINUTES: u64 = 70;
-/// 2015-07-29, the day Windows 10 was released: no evidence can be older (`WU-48`).
-const OLDEST_EVIDENCE_MS: u64 = 1_438_128_000_000;
-/// How far ahead of the server's time evidence may be (`WU-48`).
-const EVIDENCE_AHEAD_MS: u64 = 300_000;
 const RING_WAIT_DAYS: &str = "ring_wait_days";
 const RING_APPROVAL: &str = "ring_approval";
 
@@ -664,14 +660,7 @@ pub const fn is_snapshot_current(observed: Moment, received_ms: u64, now_ms: u64
 
 /// The time of the release, if it can be believed (`WU-48`, item 4).
 pub(crate) fn released_at(update: &OfferedUpdate, source: SourceKind, now_ms: Option<u64>) -> Option<u64> {
-    let ReleaseEvidence { kind, at_ms } = update.evidence?;
-    let given = match source {
-        SourceKind::WindowsUpdate | SourceKind::MicrosoftUpdate => kind == EvidenceKind::Published,
-        SourceKind::Wsus => kind == EvidenceKind::ServerDeployed,
-        SourceKind::Other | SourceKind::Unknown => false,
-    };
-    let too_far = now_ms.is_some_and(|now| at_ms > now.saturating_add(EVIDENCE_AHEAD_MS));
-    (given && at_ms >= OLDEST_EVIDENCE_MS && !too_far).then_some(at_ms)
+    validate_release_evidence(source, update.evidence, now_ms).map(|ev| ev.at_ms)
 }
 
 impl UpdateSettings {

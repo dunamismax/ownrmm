@@ -288,6 +288,7 @@ pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool
     let mut next_daily = Instant::now();
     let mut next_rollup = Instant::now();
     let mut next_purge = Instant::now();
+    let mut next_patch_purge = Instant::now();
     let mut pending_post_catchup_drop = false;
 
     loop {
@@ -386,8 +387,9 @@ pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool
         }
 
         let mut next_tick = next_daily.min(next_rollup);
+        let mut yield_for_backlog = false;
         if shared.metrics_maintenance.is_initial_roll_done() {
-            // MT-111: give both backlogs a turn. A full batch makes only the purge due again.
+            // MT-111: give every backlog a turn without starving others.
             if Instant::now() >= next_purge {
                 let result = tokio::select! {
                     biased;
@@ -401,18 +403,53 @@ pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool
                 };
                 match result {
                     Ok(n) if n == u64::from(cross_tenant::OUTPUT_PURGE_BATCH) => {
-                        tokio::task::yield_now().await;
-                        continue;
+                        yield_for_backlog = true;
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        next_purge = Instant::now() + shared.bounds.metric_rollup_interval;
+                    }
                     Err(error) => {
                         let kind = format!("{:?}", error.kind());
                         shared.log.warn("job_output_purge_failed", &[("kind", Logged::Text(&kind))]);
+                        next_purge = Instant::now() + shared.bounds.metric_rollup_interval;
                     }
                 }
-                next_purge = Instant::now() + shared.bounds.metric_rollup_interval;
             }
             next_tick = next_tick.min(next_purge);
+        }
+        // MT-292 / WU-108: 400-day patch evidence retention purge on its own independent timer.
+        if Instant::now() >= next_patch_purge {
+            let result = tokio::select! {
+                biased;
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+                res = cross_tenant::purge_expired_patch_evidence(
+                    &shared.db,
+                    cross_tenant::PATCH_EVIDENCE_PURGE_BATCH,
+                ) => res,
+            };
+            match result {
+                Ok(n) if n == u64::from(cross_tenant::PATCH_EVIDENCE_PURGE_BATCH) => {
+                    yield_for_backlog = true;
+                }
+                Ok(_) => {
+                    next_patch_purge = Instant::now() + shared.bounds.metric_rollup_interval;
+                }
+                Err(error) => {
+                    let kind = format!("{:?}", error.kind());
+                    shared.log.warn("patch_evidence_purge_failed", &[("kind", Logged::Text(&kind))]);
+                    next_patch_purge = Instant::now() + shared.bounds.metric_rollup_interval;
+                }
+            }
+        }
+        next_tick = next_tick.min(next_patch_purge);
+        if yield_for_backlog {
+            tokio::task::yield_now().await;
+            continue;
         }
         let sleep = tokio::time::sleep_until(next_tick);
         tokio::pin!(sleep);

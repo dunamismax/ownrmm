@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM app.device_patch_outcomes\n             WHERE tenant_id = $1 AND device_id = $2 AND outcome_id IN (\n                 SELECT o.outcome_id\n                 FROM app.device_patch_outcomes AS o\n                 WHERE o.tenant_id = $1 AND o.device_id = $2\n                 ORDER BY\n                     CASE\n                         WHEN o.operation = 'install' THEN 3\n                         WHEN o.operation = 'observed' AND EXISTS (\n                             SELECT 1 FROM app.device_patch_evidence AS e\n                             WHERE e.tenant_id = o.tenant_id\n                               AND e.device_id = o.device_id\n                               AND e.update_id = o.update_id\n                               AND e.revision = o.revision\n                               AND e.in_scope = true\n                         ) THEN 2\n                         WHEN o.operation = 'download' THEN 1\n                         ELSE 0\n                     END DESC,\n                     o.first_received_at DESC,\n                     o.outcome_id DESC\n                 OFFSET $3\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c92039fd4612b727015e7fc9e52ce3f94000b17f3c36a9ba7e6ae388b819b6fc"
+}

@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.device_patch_evidence\n             SET release_evidence_kind = $4,\n                 release_evidence_at = 'epoch'::timestamptz + $5::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND device_id = $2 AND update_id = $3\n               AND (\n                   (CASE release_evidence_kind\n                        WHEN 'microsoft_dated' THEN 3\n                        WHEN 'published' THEN 2\n                        WHEN 'server_deployed' THEN 1\n                        ELSE 0\n                    END) < $6\n                   OR (\n                       release_evidence_kind = $4\n                       AND release_evidence_at > 'epoch'::timestamptz + $5::bigint * interval '1 millisecond'\n                   )\n               )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "426fcba8bb89481de67b0f6d99dc100fb127164cf49735961452ec44fb940f32"
+}

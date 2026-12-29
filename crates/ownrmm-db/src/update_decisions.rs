@@ -144,7 +144,7 @@ pub enum SetDecision {
     LimitReached,
 }
 
-/// Why an update was late or absent (`WU-107`).
+/// Why an update was late or absent (`WU-107`, `WU-112`, `MT-291`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateException {
     /// Its identifier.
@@ -161,6 +161,22 @@ pub struct UpdateException {
     pub recorded_by: Id,
     /// When.
     pub recorded_ms: u64,
+    /// Whether this exception closed matching no-longer-offered missing update evidence (`WU-112` item 3, `MT-291`).
+    pub closes_missing: bool,
+}
+
+/// Outcome of [`TenantTx::record_closing_update_exception`] (`WU-112` item 3, `MT-291`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordClosingException {
+    /// Exception recorded (`closes_missing = true`) and `closed_count >= 1` evidence rows moved to `closed_by_operator`.
+    Closed {
+        /// Number of `app.device_patch_evidence` rows closed in this transaction.
+        closed_count: u64,
+    },
+    /// Zero matching non-offered missing evidence rows existed in scope (`409 conflict`).
+    NothingToClose,
+    /// Tenant reached its per-tenant `update_exceptions` limit (`409 update_exceptions_full`).
+    LimitReached,
 }
 
 /// How a decision ends, who ends it and when.
@@ -613,9 +629,9 @@ impl TenantTx {
         self.held.check_before_heads()?;
         let made = sqlx::query!(
             r#"INSERT INTO app.update_exceptions
-                   (id, tenant_id, level, target, update_key, reason, recorded_by, recorded_at)
-               SELECT $1, $2, $3, $4, $5, $6, $7, 'epoch'::timestamptz + $8::bigint * interval '1 millisecond'
-               WHERE (SELECT count(*) FROM app.update_exceptions WHERE tenant_id = $2) < $9"#,
+                   (id, tenant_id, level, target, update_key, reason, recorded_by, recorded_at, closes_missing)
+               SELECT $1, $2, $3, $4, $5, $6, $7, 'epoch'::timestamptz + $8::bigint * interval '1 millisecond', $9
+               WHERE (SELECT count(*) FROM app.update_exceptions WHERE tenant_id = $2) < $10"#,
             convert::uuid(&exception.id)?,
             self.tenant,
             exception.level,
@@ -624,11 +640,158 @@ impl TenantTx {
             exception.reason,
             convert::uuid(&exception.recorded_by)?,
             convert::ms(exception.recorded_ms)?,
+            exception.closes_missing,
             i64::from(most),
         )
         .execute(&mut *self.tx)
         .await?;
         Ok(made.rows_affected() == 1)
+    }
+
+    /// Records a closing exception (`WU-112` item 3, `MT-291`) and transitions every matching non-offered
+    /// `state = 'missing'` row in `app.device_patch_evidence` within scope (`tenant`, `site`, or `device`,
+    /// including revoked and agent-removed devices) to `state = 'closed_by_operator'`.
+    ///
+    /// Acquires `Place::Device` Exclusive (batch in ascending UUID order) before `Place::DevicePatch` Exclusive
+    /// (batch) under the caller's exclusive `Place::Tenant` lock (`MT-95`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Invalid`] for an unsupported scope level, or a database error.
+    pub async fn record_closing_update_exception(
+        &mut self,
+        exception: &UpdateException,
+        most: u32,
+    ) -> Result<RecordClosingException, Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        if !exception.closes_missing {
+            return Err(invalid("record_closing_update_exception requires closes_missing = true"));
+        }
+        let target_uuid = exception.target.as_ref().map(convert::uuid).transpose()?;
+        let (key_update_id, key_kb_number): (Option<Uuid>, Option<i64>) = match &exception.key {
+            UpdateKey::Update(id) => (Some(convert::uuid(id)?), None),
+            UpdateKey::Kb(kb) => (None, Some(i64::from(*kb))),
+        };
+        if !matches!(exception.level.as_str(), "tenant" | "site" | "device") {
+            return Err(invalid("an exception level must be tenant, site or device"));
+        }
+
+        // Identify all devices in scope (active, revoked, and agent-removed alike) that hold a matching
+        // non-offered missing evidence row, then lock ALL devices at Place::Device (11) in ascending order
+        // before Place::DevicePatch (13) (`MT-95`, `MT-291`).
+        let candidate_devices: Vec<Uuid> = sqlx::query_scalar!(
+            r#"SELECT DISTINCT e.device_id
+               FROM app.device_patch_evidence AS e
+               JOIN app.devices AS d ON d.tenant_id = e.tenant_id AND d.id = e.device_id
+               WHERE e.tenant_id = $1
+                 AND e.state = 'missing'
+                 AND e.currently_offered = false
+                 AND (
+                     ($2::text = 'tenant')
+                     OR ($2::text = 'site' AND d.site_id = $3)
+                     OR ($2::text = 'device' AND d.id = $3)
+                 )
+                 AND (
+                     ($4::uuid IS NOT NULL AND e.update_id = $4)
+                     OR ($5::bigint IS NOT NULL AND $5 = ANY(e.kb_numbers))
+                 )
+               ORDER BY e.device_id ASC"#,
+            self.tenant,
+            exception.level,
+            target_uuid,
+            key_update_id,
+            key_kb_number,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        if candidate_devices.is_empty() {
+            return Ok(RecordClosingException::NothingToClose);
+        }
+
+        // Place 11: lock every candidate device in ascending UUID order.
+        self.held.take_batch(Place::Device, Hold::Exclusive)?;
+        let locked_devices: Vec<Uuid> = sqlx::query_scalar!(
+            "SELECT id
+             FROM app.devices
+             WHERE tenant_id = $1 AND id = ANY($2)
+             ORDER BY id ASC
+             FOR NO KEY UPDATE",
+            self.tenant,
+            &candidate_devices,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        // Place 13: lock all matching non-offered missing evidence rows across those devices.
+        self.held.take_batch(Place::DevicePatch, Hold::Exclusive)?;
+        let matching_ids: Vec<Uuid> = sqlx::query_scalar!(
+            "SELECT id
+             FROM app.device_patch_evidence
+             WHERE tenant_id = $1
+               AND device_id = ANY($2)
+               AND state = 'missing'
+               AND currently_offered = false
+               AND (
+                   ($3::uuid IS NOT NULL AND update_id = $3)
+                   OR ($4::bigint IS NOT NULL AND $4 = ANY(kb_numbers))
+               )
+             ORDER BY device_id ASC, id ASC
+             FOR NO KEY UPDATE",
+            self.tenant,
+            &locked_devices,
+            key_update_id,
+            key_kb_number,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        if matching_ids.is_empty() {
+            return Ok(RecordClosingException::NothingToClose);
+        }
+
+        let exception_uuid = convert::uuid(&exception.id)?;
+        let now = convert::ms(exception.recorded_ms)?;
+        let made = sqlx::query!(
+            r#"INSERT INTO app.update_exceptions
+                   (id, tenant_id, level, target, update_key, reason, recorded_by, recorded_at, closes_missing)
+               SELECT $1, $2, $3, $4, $5, $6, $7, 'epoch'::timestamptz + $8::bigint * interval '1 millisecond', true
+               WHERE (SELECT count(*) FROM app.update_exceptions WHERE tenant_id = $2) < $9"#,
+            exception_uuid,
+            self.tenant,
+            exception.level,
+            exception.target.as_ref().map(Id::as_str),
+            exception.key.to_string(),
+            exception.reason,
+            convert::uuid(&exception.recorded_by)?,
+            now,
+            i64::from(most),
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        if made.rows_affected() != 1 {
+            return Ok(RecordClosingException::LimitReached);
+        }
+
+        let updated = sqlx::query!(
+            "UPDATE app.device_patch_evidence
+             SET state = 'closed_by_operator',
+                 closed_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                 closed_exception_id = $4,
+                 updated_at = greatest(
+                     updated_at,
+                     'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+                 )
+             WHERE tenant_id = $1 AND id = ANY($2) AND state = 'missing' AND currently_offered = false",
+            self.tenant,
+            &matching_ids,
+            now,
+            exception_uuid,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+
+        Ok(RecordClosingException::Closed { closed_count: updated.rows_affected() })
     }
 
     /// The exceptions of this tenant, the last one first.
@@ -639,7 +802,7 @@ impl TenantTx {
     pub async fn update_exceptions(&mut self, after: PageAfter<'_>, limit: u32) -> Result<Vec<UpdateException>, Error> {
         let (after_ms, after_id) = page_after(after)?;
         let rows = sqlx::query!(
-            r#"SELECT id, level, target, update_key, reason, recorded_by,
+            r#"SELECT id, level, target, update_key, reason, recorded_by, closes_missing,
                       round(extract(epoch FROM recorded_at) * 1000)::bigint AS "recorded_ms!"
                FROM app.update_exceptions
                WHERE tenant_id = $1
@@ -665,6 +828,7 @@ impl TenantTx {
                     reason: row.reason,
                     recorded_by: convert::id(row.recorded_by),
                     recorded_ms: convert::unsigned(row.recorded_ms)?,
+                    closes_missing: row.closes_missing,
                 })
             })
             .collect()
