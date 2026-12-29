@@ -1082,4 +1082,101 @@ describe('ApiClient invariants (P1.8b)', () => {
 			'POST /api/v1/tenants/t1/devices/d1/uninstall/signing-requests/req-rm/apply'
 		]);
 	});
+
+	it('calls patch compliance summary/devices/pending-reboots/history, patch-targets, and close_missing exceptions (P3.3a, P3.3b, MT-290 to MT-296)', async () => {
+		const calls: Array<{ method: string; url: string; body: string | null }> = [];
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const body = typeof init?.body === 'string' ? init.body : null;
+			calls.push({ method, url, body });
+			return jsonResponse(method === 'POST' ? 201 : 200, { ok: true });
+		});
+
+		const client = new ApiClient({ fetchFn });
+
+		await client.getFleetPatchComplianceSummary({
+			tenantId: 't1',
+			siteId: 's1',
+			ring: 'standard',
+			state: 'behind',
+			servicing: 'esu_covered'
+		});
+		await client.getTenantPatchComplianceSummary('t1', {
+			siteId: 's1',
+			ring: 'critical',
+			state: 'unverified',
+			servicing: 'out_of_servicing'
+		});
+		await client.getFleetPatchComplianceDevices({
+			tenantId: 't1',
+			ring: 'canary',
+			q: 'desk',
+			after: 'd0',
+			limit: 50
+		});
+		await client.getTenantPatchComplianceDevices('t1', {
+			siteId: 's1',
+			state: 'stale',
+			q: 'laptop',
+			after: 'd1',
+			limit: 100
+		});
+		await client.getFleetPendingReboots({
+			tenantId: 't1',
+			siteId: 's1',
+			ring: 'standard',
+			q: 'srv',
+			after: '0.1000.d1',
+			limit: 25
+		});
+		await client.getTenantPendingReboots('t1', {
+			siteId: 's1',
+			ring: 'critical',
+			q: 'dc',
+			after: '1.none.d2',
+			limit: 50
+		});
+		await client.getDevicePatchHistory('t1', 'd1');
+		await client.getPatchLatencyTargets('t1');
+		await client.setPatchLatencyTargets('t1', {
+			critical_days: 7,
+			important_days: 21,
+			moderate_days: 45,
+			low_days: null,
+			not_rated_days: null
+		});
+		await client.createUpdateException('t1', {
+			key: 'kb:5031234',
+			target: { level: 'device', device_id: 'd1' },
+			reason: 'Withdrawn from WSUS',
+			close_missing: true
+		});
+
+		expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+			'GET /api/v1/patch-compliance/summary?tenant_id=t1&site_id=s1&ring=standard&state=behind&servicing=esu_covered',
+			'GET /api/v1/tenants/t1/patch-compliance/summary?site_id=s1&ring=critical&state=unverified&servicing=out_of_servicing',
+			'GET /api/v1/patch-compliance/devices?tenant_id=t1&ring=canary&q=desk&after=d0&limit=50',
+			'GET /api/v1/tenants/t1/patch-compliance/devices?site_id=s1&state=stale&q=laptop&after=d1&limit=100',
+			'GET /api/v1/patch-compliance/pending-reboots?tenant_id=t1&site_id=s1&ring=standard&q=srv&after=0.1000.d1&limit=25',
+			'GET /api/v1/tenants/t1/patch-compliance/pending-reboots?site_id=s1&ring=critical&q=dc&after=1.none.d2&limit=50',
+			'GET /api/v1/tenants/t1/devices/d1/patch-history',
+			'GET /api/v1/tenants/t1/patch-targets',
+			'PUT /api/v1/tenants/t1/patch-targets',
+			'POST /api/v1/tenants/t1/update-exceptions'
+		]);
+		expect(JSON.parse(calls[8]!.body!)).toEqual({
+			critical_days: 7,
+			important_days: 21,
+			moderate_days: 45,
+			low_days: null,
+			not_rated_days: null
+		});
+		expect(JSON.parse(calls[9]!.body!)).toEqual({
+			key: 'kb:5031234',
+			target: { level: 'device', device_id: 'd1' },
+			reason: 'Withdrawn from WSUS',
+			close_missing: true
+		});
+	});
 });

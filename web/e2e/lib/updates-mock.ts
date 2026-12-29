@@ -2,6 +2,7 @@ import type { Page, Route } from '@playwright/test';
 import type {
 	ApprovalLimitInfo,
 	DecideUpdateRequest,
+	DevicePatchHistoryResponse,
 	DeviceUpdatesResponse,
 	EndedUpdateDecisionInfo,
 	GlobalUpdateDecisionPreviewResponse,
@@ -239,6 +240,130 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 	);
 
 	await page.route(`${root}/updates/agents`, (route) => json(route, mock.agents));
+
+	await page.route(`${root}/devices/*/patch-history`, (route) => {
+		const deviceId = new URL(route.request().url()).pathname.split('/').at(-2) ?? '';
+		const emptyLatency = {
+			met: 0,
+			missed: 0,
+			not_due: 1,
+			outside: 1,
+			missed_with_exception: 0,
+			share_basis_points: null
+		};
+		return json(route, {
+			evaluated_at_ms: RELEASED_MS + 90_000_000,
+			lifecycle_table_version: '2026-12-29.1',
+			policy_revision: mock.revision,
+			global_policy_version: 2,
+			device: {
+				tenant_id: tenantId,
+				tenant_name: 'Harbour Clinic',
+				site_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+				site_name: 'Harbour North',
+				device_id: deviceId,
+				hostname: 'HARBOUR-DESK-01',
+				ring: 'standard',
+				connected: true,
+				last_seen_ms: RELEASED_MS + 90_000_000,
+				enrolled_ms: RELEASED_MS - 30 * 86_400_000,
+				revoked_ms: null,
+				agent_removed_ms: null,
+				state: 'stale',
+				servicing: {
+					status: 'serviced',
+					product: 'windows_11',
+					edition_group: 'pro',
+					version: '24H2',
+					build: '26100.2000',
+					servicing_end_date: '2026-10-13',
+					coverage_ends_exclusive_ms: null,
+					esu_year: null,
+					esu_current_program_year: null,
+					esu_observed_status: null,
+					esu_observed_year: null,
+					consumer_esu_caveat: false,
+					unknown_reason: null
+				},
+				unreadable_report: false,
+				last_complete_scan_observed_ms: RELEASED_MS + 80_000_000,
+				last_complete_scan_time_source: 'server_estimate',
+				last_complete_scan_received_ms: RELEASED_MS + 80_000_000,
+				last_snapshot_observed_ms: RELEASED_MS + 80_000_000,
+				last_snapshot_received_ms: RELEASED_MS + 80_000_000,
+				snapshot_current: false,
+				snapshot_incomplete: ['restart'],
+				latest_attempt: {
+					trigger: 'schedule',
+					finished_ms: RELEASED_MS + 90_000_000,
+					result: 'failed',
+					hresult: 0x8024_402c
+				},
+				source: 'microsoft_update',
+				manager: 'none',
+				control: 'observe',
+				control_held_reason: null,
+				restart_policy: null,
+				next_window: null,
+				missed_window: null,
+				last_restart: mock.lastRestart,
+				missing_count: 1,
+				missing_past_target_count: 0,
+				restart_pending: false,
+				restart_state: 'none',
+				restart_problem: null,
+				latency: emptyLatency
+			},
+			targets: {
+				critical_days: 14,
+				important_days: 30,
+				moderate_days: null,
+				low_days: null,
+				not_rated_days: null
+			},
+			latency_by_severity: {
+				overall: emptyLatency,
+				critical: emptyLatency,
+				important: {
+					met: 0,
+					missed: 0,
+					not_due: 0,
+					outside: 0,
+					missed_with_exception: 0,
+					share_basis_points: null
+				},
+				moderate: {
+					met: 0,
+					missed: 0,
+					not_due: 0,
+					outside: 0,
+					missed_with_exception: 0,
+					share_basis_points: null
+				},
+				low: {
+					met: 0,
+					missed: 0,
+					not_due: 0,
+					outside: 0,
+					missed_with_exception: 0,
+					share_basis_points: null
+				},
+				not_rated: {
+					met: 0,
+					missed: 0,
+					not_due: 0,
+					outside: 0,
+					missed_with_exception: 0,
+					share_basis_points: null
+				}
+			},
+			updates: [],
+			exceptions: [],
+			recent_outcomes: [],
+			outcomes_total: 0,
+			outcomes_truncated: false
+		} satisfies DevicePatchHistoryResponse);
+	});
 
 	await page.route(`${root}/devices/*/updates`, (route) =>
 		json(route, {

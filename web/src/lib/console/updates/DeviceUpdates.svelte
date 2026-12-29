@@ -34,6 +34,7 @@
 	import DecisionPanel from './DecisionPanel.svelte';
 	import InstallPanel from './InstallPanel.svelte';
 	import RestartSection from './RestartSection.svelte';
+	import DevicePatchHistorySection from '../patch-compliance/DevicePatchHistorySection.svelte';
 
 	let {
 		tenantId,
@@ -466,6 +467,8 @@
 			{/if}
 		{/if}
 	{/if}
+
+	<DevicePatchHistorySection {tenantId} {deviceId} canCloseMissing={canDecide} />
 </div>
 
 <style>

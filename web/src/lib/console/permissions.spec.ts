@@ -13,6 +13,7 @@ import {
 	canManageAlertRoutes,
 	canManageEnrollmentTokens,
 	canManageOperators,
+	canManagePatchTargets,
 	canManagePolicies,
 	canManageRemoteAccessPolicy,
 	canManageRules,
@@ -493,5 +494,24 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(canStartRustDesk(sa, 't-admin', true)).toBe(false);
 		expect(canStartRustDesk(multi, 't-admin', true)).toBe(false);
 		expect(canStartRustDesk(multi, 't-tech', true)).toBe(false);
+	});
+
+	it('lets only super_admin and tenant_admin edit patch latency targets on active tenants (MT-290)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		expect(canManagePatchTargets(sa, 't-admin', false)).toBe(true);
+		expect(canManagePatchTargets(multi, 't-admin', false)).toBe(true);
+		expect(canManagePatchTargets(multi, 't-tech', false)).toBe(false);
+		expect(canManagePatchTargets(multi, 't-audit', false)).toBe(false);
+		expect(canManagePatchTargets(multi, 't-foreign', false)).toBe(false);
+		expect(canManagePatchTargets(null, 't-admin', false)).toBe(false);
+		expect(canManagePatchTargets(sa, null, false)).toBe(false);
+		expect(canManagePatchTargets(sa, 't-admin', true)).toBe(false);
+		expect(canManagePatchTargets(multi, 't-admin', true)).toBe(false);
 	});
 });

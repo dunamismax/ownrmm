@@ -243,7 +243,11 @@ test.describe(
 				await page.goto(`${stack.origin}/devices/${tenantId}/${taking.deviceId}?tab=updates`, {
 					waitUntil: 'networkidle'
 				});
-				await expect(page.getByRole('rowheader', { name: TITLE })).toBeVisible();
+				await expect(
+					page
+						.getByRole('region', { name: 'Updates that this PC was offered' })
+						.getByRole('rowheader', { name: TITLE })
+				).toBeVisible();
 				await expect(page.getByText('Microsoft Update', { exact: true })).toBeVisible();
 
 				// What is held cannot be asked for. The other is asked for, tried, and shown as the PC tells it.

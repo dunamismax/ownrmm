@@ -47,6 +47,7 @@
 	let level = $state<TargetLevel>('tenant');
 	let targetId = $state('');
 	let reason = $state('');
+	let closeMissing = $state(false);
 	let errors = $state<{ key?: string; target?: string; reason?: string }>({});
 	let saving = $state(false);
 	let turn = 0;
@@ -99,12 +100,16 @@
 			await consoleStore.api.createUpdateException(forTenant, {
 				key,
 				target,
-				reason: reason.trim()
+				reason: reason.trim(),
+				...(closeMissing ? { close_missing: true } : {})
 			});
 			if (forTenant !== tenantId) return;
-			notice = `Recorded an exception about ${keyLabel(key)}.`;
+			notice = closeMissing
+				? `Recorded a closing exception about ${keyLabel(key)}.`
+				: `Recorded an exception about ${keyLabel(key)}.`;
 			typedKey = '';
 			reason = '';
+			closeMissing = false;
 			await tick();
 			noticeEl?.focus();
 			await load(forTenant);
@@ -197,6 +202,11 @@
 					</p>
 				{/if}
 			</div>
+			<label class="check">
+				<input type="checkbox" bind:checked={closeMissing} />
+				Close matching missing updates that Windows no longer offers (for example, an update withdrawn
+				from a WSUS server)
+			</label>
 			<div>
 				<button type="submit" class="button button-primary" disabled={saving}>
 					{saving ? 'Recording…' : 'Record it'}
@@ -231,7 +241,12 @@
 				<tbody>
 					{#each items as item (item.id)}
 						<tr>
-							<th scope="row">{keyLabel(item.key)}</th>
+							<th scope="row">
+								{keyLabel(item.key)}
+								{#if item.closes_missing}
+									<span class="badge">Closes missing</span>
+								{/if}
+							</th>
 							<td>{targetText(item)}</td>
 							<td class="reason-cell">{item.reason}</td>
 							<td>

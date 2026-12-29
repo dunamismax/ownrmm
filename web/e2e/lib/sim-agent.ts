@@ -706,6 +706,21 @@ export class SimulatedAgent {
 		return await this.waitForFrame((f) => f.t === 'patch.report_ack' && f.re === seq);
 	}
 
+	/** Sends a caller-specified `patch.report` body (`PR-192`) and waits for `patch.report_ack`. */
+	async sendRawPatchReport(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+		this.#seq += 1;
+		const seq = this.#seq;
+		this.#sendText(
+			JSON.stringify({
+				t: 'patch.report',
+				seq,
+				report_id: randomUUID(),
+				...body
+			})
+		);
+		return await this.waitForFrame((f) => f.t === 'patch.report_ack' && f.re === seq);
+	}
+
 	async sendPolicyReport(report: {
 		sequence: number;
 		policy_sha256: string | null;

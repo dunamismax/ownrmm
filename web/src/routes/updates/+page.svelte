@@ -403,7 +403,10 @@
 				<p class="text-muted">
 					See what Windows offers the PCs of a tenant, and approve, hold or decline single updates.
 					Rings, kinds and maintenance windows are set in the
-					<a href={resolve('/policies?family=windows_update')}>Windows Update policies</a>.
+					<a href={resolve('/policies?family=windows_update')}>Windows Update policies</a>. View
+					fleet-wide status on
+					<a href={resolve('/compliance?tab=patching')}>Patch compliance</a> and
+					<a href={resolve('/compliance?tab=reboots')}>Pending reboots</a>.
 				</p>
 			</div>
 			{#if tenantId && canView && tab !== 'global'}

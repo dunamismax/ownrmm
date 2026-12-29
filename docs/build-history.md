@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff rotated from `BUILD.md` on 2026-12-29
+
+**2026-12-29 · Tracks P, D, S · Completed `P3.3a · Store scan evidence` criteria on `main` (verified Microsoft lifecycle tables, 400-day patch evidence, latency targets, and closing exceptions; awaiting `ubuntu-vm` deploy).**
+
+- Fetched and verified 21 primary `learn.microsoft.com` lifecycle and Windows 10 Commercial ESU pages (`2026-12-29`, `S-24`, `S-34`–`S-38`, `S-66`–`S-77`) into `spec/patching-lifecycle-sources.md` and `../crates/ownrmm-policy/src/servicing.rs` (`LIFECYCLE_TABLE_VERSION = "2026-12-29.1"`), covering exact build-to-version matching (including Win11 `26H1` build `28000` vs `26H2` build `26300`), exact edition groups, Pacific Time end-of-day DST boundaries, and Windows 10 22H2 Commercial ESU Years 1–3 (`2026-10-13`, `2027-10-12`, `2028-10-10`).
+- Completed the mandatory `Q-87` fresh-context independent second reading across `spec/patching.md`, `spec/patching-lifecycle-sources.md`, and `spec/multi-tenancy.md` before coding (incorporating all 5 critical, 8 major, and 6 minor findings), recorded `Q-268` (conservative `WU-112` skipped-month cumulative update closure), and implemented pure `WU-103`–`WU-107`/`Q-125` latency & compliance classification in `../crates/ownrmm-policy/src/patch_compliance.rs` (keeping unknown-date updates outside verified targets yet visible).
+- Landed forward-only migration `0047_patch_scan_evidence.sql`, `app.device_patch_evidence`, `MT-158` 8,192-outcome 4-tier eviction (protecting rolling-year updates from daily Defender definition noise) and 4,096-evidence 5-tier eviction, iterative Tarjan SCC `WU-50` supersedence closure, `app.x_purge_expired_patch_evidence(integer)` wired into `metrics_maintenance.rs` and `restore_quarantine_db`, `GET`/`PUT /api/v1/tenants/{tenant_id}/patch-targets` (`MT-290`), and `close_missing` closing exceptions (`MT-291`), with regenerated `../web/src/lib/api/types.ts` and `.sqlx/`.
+- Verified the full §4 Rust + Contracts + SQLx + Web Chromium gate on disposable `UTF8`/`C` PostgreSQL 18.7: `cargo fmt --check`, workspace + `ownrmm-proto --all-features` clippy `-D warnings`, `cargo test --workspace --locked` (56 suites / 3,006 passed / 0 failed / 14 ignored), `ownrmm-proto --all-features` (26 suites / 388 passed), `check-workspace.sh`, `sqlx-prepare.sh --check`, `test-ci-filter.sh`, all 3 fixture checks, `web/` `pnpm check && pnpm lint && pnpm test` (37 files / 411 passed) + `pnpm build` + `pnpm e2e --project chromium` (204 passed, 22 `@server` skipped). `P3.3b · Browse compliance` is now unblocked on `main`; migration `0047` awaits deploy to `ubuntu-vm`.
+
 ## Finished steps moved from `BUILD.md` on 2026-12-29 (`P4.2a` Q-247, `P4.1b`)
 
 - [x] **Before 1.0 · Keep backup secrets on the PC (`P4.2a`, D-19, Q-247).** Verify the original requirement in `fd2c76e^`. No backup passphrase or storage key ever reaches the server. Keep reading each job's last run, result, duration and last error locally. Report fixed error categories and stable job IDs. Keep job names and free-form error text on the PC.

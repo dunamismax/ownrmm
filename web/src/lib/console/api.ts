@@ -42,8 +42,10 @@ import type {
 	DeviceInfo,
 	DeviceInventory,
 	DeviceInventorySection,
+	DevicePatchHistoryResponse,
 	DevicePlacementInfo,
 	DevicePlacementResponse,
+	DeviceRing,
 	DeviceSignedModeInfo,
 	DeviceSummary,
 	DeviceUninstallHistoryResponse,
@@ -75,6 +77,12 @@ import type {
 	PasskeyInfo,
 	PasskeyRegistrationCeremony,
 	PasskeyRegistrationRequest,
+	PatchComplianceDevicesResponse,
+	PatchComplianceSummaryResponse,
+	PatchDeviceState,
+	PatchLatencyTargetsResponse,
+	PatchServicingStatus,
+	PendingRebootsResponse,
 	PendingTotp,
 	PolicyAssignmentInfo,
 	PolicyAssignmentResponse,
@@ -97,6 +105,7 @@ import type {
 	RequireSignaturesRequest,
 	RestartDeviceRequest,
 	RestartDeviceResponse,
+	SetPatchLatencyTargetsRequest,
 	SetTerminalPolicyRequest,
 	RuleInfo,
 	RuleInput,
@@ -1832,6 +1841,215 @@ export class ApiClient {
 			authenticated: true,
 			submissionKey: `create-update-exception:${tenantId}`,
 			tenantScoped: true
+		});
+	}
+
+	// ---- Patch compliance, latency targets, pending reboots & device patch history (P3.3a, P3.3b, MT-290 to MT-296) ----
+
+	getPatchLatencyTargets(
+		tenantId: string,
+		signal?: AbortSignal
+	): Promise<PatchLatencyTargetsResponse> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/patch-targets`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	setPatchLatencyTargets(
+		tenantId: string,
+		body: SetPatchLatencyTargetsRequest
+	): Promise<PatchLatencyTargetsResponse> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/patch-targets`,
+			body,
+			authenticated: true,
+			submissionKey: `set-patch-targets:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	getFleetPatchComplianceSummary(
+		options: {
+			tenantId?: string;
+			siteId?: string;
+			ring?: DeviceRing;
+			state?: PatchDeviceState;
+			servicing?: PatchServicingStatus;
+		} = {},
+		signal?: AbortSignal
+	): Promise<PatchComplianceSummaryResponse> {
+		const query = buildQuery({
+			tenant_id: options.tenantId,
+			site_id: options.siteId,
+			ring: options.ring,
+			state: options.state,
+			servicing: options.servicing
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/patch-compliance/summary${query}`,
+			authenticated: true,
+			signal
+		});
+	}
+
+	getTenantPatchComplianceSummary(
+		tenantId: string,
+		options: {
+			siteId?: string;
+			ring?: DeviceRing;
+			state?: PatchDeviceState;
+			servicing?: PatchServicingStatus;
+		} = {},
+		signal?: AbortSignal
+	): Promise<PatchComplianceSummaryResponse> {
+		const query = buildQuery({
+			site_id: options.siteId,
+			ring: options.ring,
+			state: options.state,
+			servicing: options.servicing
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/patch-compliance/summary${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	getFleetPatchComplianceDevices(
+		options: {
+			tenantId?: string;
+			siteId?: string;
+			ring?: DeviceRing;
+			state?: PatchDeviceState;
+			servicing?: PatchServicingStatus;
+			q?: string;
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<PatchComplianceDevicesResponse> {
+		const query = buildQuery({
+			tenant_id: options.tenantId,
+			site_id: options.siteId,
+			ring: options.ring,
+			state: options.state,
+			servicing: options.servicing,
+			q: options.q,
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/patch-compliance/devices${query}`,
+			authenticated: true,
+			signal
+		});
+	}
+
+	getTenantPatchComplianceDevices(
+		tenantId: string,
+		options: {
+			siteId?: string;
+			ring?: DeviceRing;
+			state?: PatchDeviceState;
+			servicing?: PatchServicingStatus;
+			q?: string;
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<PatchComplianceDevicesResponse> {
+		const query = buildQuery({
+			site_id: options.siteId,
+			ring: options.ring,
+			state: options.state,
+			servicing: options.servicing,
+			q: options.q,
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/patch-compliance/devices${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	getFleetPendingReboots(
+		options: {
+			tenantId?: string;
+			siteId?: string;
+			ring?: DeviceRing;
+			q?: string;
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<PendingRebootsResponse> {
+		const query = buildQuery({
+			tenant_id: options.tenantId,
+			site_id: options.siteId,
+			ring: options.ring,
+			q: options.q,
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/patch-compliance/pending-reboots${query}`,
+			authenticated: true,
+			signal
+		});
+	}
+
+	getTenantPendingReboots(
+		tenantId: string,
+		options: {
+			siteId?: string;
+			ring?: DeviceRing;
+			q?: string;
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<PendingRebootsResponse> {
+		const query = buildQuery({
+			site_id: options.siteId,
+			ring: options.ring,
+			q: options.q,
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/patch-compliance/pending-reboots${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	getDevicePatchHistory(
+		tenantId: string,
+		deviceId: string,
+		signal?: AbortSignal
+	): Promise<DevicePatchHistoryResponse> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/patch-history`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
 		});
 	}
 

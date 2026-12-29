@@ -299,6 +299,20 @@ export function canDecideUpdates(
 	return role === 'super_admin' || role === 'tenant_admin' || role === 'technician';
 }
 
+/**
+ * MT-290: editing a tenant's patch latency targets requires Action::ChangeTenantSettings
+ * (`super_admin` and `tenant_admin` on an active tenant; never `technician` or `auditor`, never archived).
+ */
+export function canManagePatchTargets(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
 /** MT-116: creating, editing, or deleting tags requires admin role on an active tenant. */
 export function canManageTags(
 	session: SessionInfo | null,
