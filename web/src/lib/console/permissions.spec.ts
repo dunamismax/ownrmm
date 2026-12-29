@@ -10,6 +10,7 @@ import {
 	canEditGlobalLibrary,
 	canEditGlobalPolicy,
 	canEditTenantLibrary,
+	canExportReports,
 	canManageAlertRoutes,
 	canManageEnrollmentTokens,
 	canManageOperators,
@@ -513,5 +514,28 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(canManagePatchTargets(sa, null, false)).toBe(false);
 		expect(canManagePatchTargets(sa, 't-admin', true)).toBe(false);
 		expect(canManagePatchTargets(multi, 't-admin', true)).toBe(false);
+	});
+
+	it('grants CSV/PDF report exports to all four roles on active tenants, fleet for any signed-in user, and archived tenants for super_admin only (MT-80, MT-298, Q-32)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		expect(canExportReports(null, null)).toBe(false);
+		expect(canExportReports(sa, null)).toBe(true);
+		expect(canExportReports(multi, null)).toBe(true);
+
+		expect(canExportReports(sa, 't-admin', false)).toBe(true);
+		expect(canExportReports(sa, 't-admin', true)).toBe(true);
+		expect(canExportReports(multi, 't-admin', false)).toBe(true);
+		expect(canExportReports(multi, 't-tech', false)).toBe(true);
+		expect(canExportReports(multi, 't-audit', false)).toBe(true);
+		expect(canExportReports(multi, 't-foreign', false)).toBe(false);
+
+		expect(canExportReports(multi, 't-admin', true)).toBe(false);
+		expect(canExportReports(multi, 't-audit', true)).toBe(false);
 	});
 });

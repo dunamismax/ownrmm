@@ -30,6 +30,7 @@
 		unknownReasonLabel
 	} from '#lib/console/compliance.ts';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
+	import ExportButtons from '#lib/console/ExportButtons.svelte';
 	import {
 		badgeClass,
 		deviceStatus,
@@ -41,6 +42,7 @@
 	import { PATCH_DEVICE_STATES, PATCH_SERVICING_STATUSES } from '#lib/console/patch-compliance.ts';
 	import PatchComplianceDashboard from '#lib/console/patch-compliance/PatchComplianceDashboard.svelte';
 	import PendingRebootsView from '#lib/console/patch-compliance/PendingRebootsView.svelte';
+	import { canExportReports } from '#lib/console/permissions.ts';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 	import { RINGS } from '#lib/console/update-policy.ts';
@@ -78,6 +80,8 @@
 	let loading = $state(false);
 	let loadingMore = $state(false);
 	let errorMessage = $state<string | null>(null);
+	let exportError = $state<string | null>(null);
+	let exportNotice = $state<string | null>(null);
 	let filterGeneration = $state(0);
 
 	// Expanded inline differing-fields rows and lazily loaded full device compliance details.
@@ -104,6 +108,13 @@
 	);
 	const selectedTenantRecord = $derived(
 		consoleStore.tenants.find((t) => t.tenant_id === consoleStore.selectedTenantId) ?? null
+	);
+	const filteredTenantArchived = $derived(
+		tenantFilter !== '' &&
+			consoleStore.tenants.some((t) => t.tenant_id === tenantFilter && t.archived === true)
+	);
+	const allowDefenderExport = $derived(
+		canExportReports(session, tenantFilter === '' ? null : tenantFilter, filteredTenantArchived)
 	);
 	const hasActiveFilters = $derived(
 		tenantFilter !== '' ||
@@ -379,6 +390,8 @@
 	}
 
 	function refreshNow() {
+		exportError = null;
+		exportNotice = null;
 		void loadMatrix({
 			tenantId: tenantFilter,
 			siteId: siteFilter,
@@ -546,11 +559,45 @@
 						</p>
 					</div>
 					<div class="head-actions">
+						{#if allowDefenderExport}
+							<ExportButtons
+								scopeTag="defender-compliance"
+								disabled={loading}
+								onExport={(format) =>
+									consoleStore.api.exportDefenderCompliance({
+										format,
+										tenantId: tenantFilter || undefined,
+										siteId: siteFilter || undefined,
+										status: statusFilter || undefined,
+										df56State: df56Filter || undefined,
+										owner: ownerFilter || undefined,
+										q: appliedQuery || undefined
+									})}
+								onError={(msg) => {
+									exportError = msg;
+								}}
+								onSuccess={(msg) => {
+									exportNotice = msg;
+								}}
+							/>
+						{/if}
 						<button type="button" class="button" onclick={refreshNow} disabled={loading}>
 							{loading ? 'Refreshing…' : 'Refresh'}
 						</button>
 					</div>
 				</div>
+
+				{#if exportError}
+					<div class="notice notice-critical" role="alert" data-export-error="defender-compliance">
+						{exportError}
+					</div>
+				{/if}
+
+				{#if exportNotice}
+					<div class="notice notice-ok" role="status" data-export-notice="defender-compliance">
+						{exportNotice}
+					</div>
+				{/if}
 
 				{#if selectedTenantRecord?.archived && tenantFilter !== selectedTenantRecord.tenant_id}
 					<div class="notice notice-info" role="status">
@@ -1261,6 +1308,8 @@
 
 	.head-actions {
 		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
 		gap: 0.5rem;
 	}
 

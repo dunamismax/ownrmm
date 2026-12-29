@@ -10,6 +10,7 @@
 	} from '#lib/api/types.ts';
 	import { ConsoleApiError, RequestCancelledError } from '#lib/console/api.ts';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
+	import ExportButtons from '#lib/console/ExportButtons.svelte';
 	import {
 		badgeClass,
 		deviceStatus,
@@ -22,7 +23,7 @@
 		uninstallMechanismLabel,
 		uninstallSourceLabel
 	} from '#lib/console/format.ts';
-	import { canStartRustDesk } from '#lib/console/permissions.ts';
+	import { canExportReports, canStartRustDesk } from '#lib/console/permissions.ts';
 	import RustDeskConnectDialog, {
 		type RustDeskConnectTarget
 	} from '#lib/console/RustDeskConnectDialog.svelte';
@@ -60,6 +61,8 @@
 
 	let loading = $state(false);
 	let errorMessage = $state<string | null>(null);
+	let exportError = $state<string | null>(null);
+	let exportNotice = $state<string | null>(null);
 	let lastUpdatedAt = $state<string | null>(null);
 	let connectTarget = $state<RustDeskConnectTarget | null>(null);
 
@@ -77,6 +80,13 @@
 		fleetDevices.some((device) => canStartRustDesk(session, device.tenant_id, false))
 	);
 	const effectiveScope = $derived<DeviceScope>(selectedTenantId !== null ? scope : 'fleet');
+	const allowInventoryExport = $derived(
+		effectiveScope === 'tenant'
+			? canExportReports(session, selectedTenantId, selectedTenantArchived)
+			: effectiveScope === 'fleet'
+				? canExportReports(session, null)
+				: false
+	);
 	const siteNameById = $derived(new Map(sites.map((site) => [site.id, site.name])));
 
 	const onlineCount = $derived(
@@ -441,6 +451,24 @@
 				</p>
 			</div>
 			<div class="row-actions">
+				{#if allowInventoryExport}
+					<ExportButtons
+						scopeTag="inventory"
+						disabled={loading}
+						onExport={(format) =>
+							consoleStore.api.exportInventory({
+								format,
+								tenantId: effectiveScope === 'tenant' ? (selectedTenantId ?? undefined) : undefined,
+								siteId: effectiveScope === 'tenant' && siteFilter !== '' ? siteFilter : undefined
+							})}
+						onError={(msg) => {
+							exportError = msg;
+						}}
+						onSuccess={(msg) => {
+							exportNotice = msg;
+						}}
+					/>
+				{/if}
 				<button
 					type="button"
 					class="button"
@@ -457,6 +485,18 @@
 				{/if}
 			</div>
 		</div>
+
+		{#if exportError}
+			<div class="notice notice-critical" role="alert" data-export-error="inventory">
+				{exportError}
+			</div>
+		{/if}
+
+		{#if exportNotice}
+			<div class="notice notice-ok" role="status" data-export-notice="inventory">
+				{exportNotice}
+			</div>
+		{/if}
 
 		<div class="tabs" role="tablist" aria-label="Device scope">
 			{#if selectedTenantId !== null}

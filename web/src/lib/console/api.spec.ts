@@ -1179,4 +1179,75 @@ describe('ApiClient invariants (P1.8b)', () => {
 			close_missing: true
 		});
 	});
+
+	it('downloads frozen-scope CSV and PDF exports with GET only, forwards filters, and surfaces 409 export_too_large (MT-298, MT-299)', async () => {
+		const calls: Array<{ method: string; url: string }> = [];
+		const onWrite = vi.fn();
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			calls.push({ method, url });
+			if (url.includes('q=huge')) {
+				return jsonResponse(409, {
+					error: 'export_too_large',
+					message: 'This export has 6000 rows, which exceeds the 5000-row PDF limit.'
+				});
+			}
+			const isPdf = url.includes('format=pdf');
+			return new Response(isPdf ? '%PDF-1.4\n%%EOF\n' : '"record_type"\r\n"summary"\r\n', {
+				status: 200,
+				headers: {
+					'content-type': isPdf ? 'application/pdf' : 'text/csv; charset=utf-8',
+					'content-disposition': `attachment; filename="ownrmm-test-20261229T120000Z.${isPdf ? 'pdf' : 'csv'}"`
+				}
+			});
+		});
+
+		const client = new ApiClient({ fetchFn, onWrite });
+
+		const patchCsv = await client.exportPatchCompliance({
+			format: 'csv',
+			tenantId: 't1',
+			siteId: 's1',
+			ring: 'canary',
+			state: 'behind',
+			servicing: 'esu_covered',
+			q: 'clinic'
+		});
+		expect(patchCsv.filename).toBe('ownrmm-test-20261229T120000Z.csv');
+		expect(await patchCsv.blob.text()).toContain('"summary"');
+
+		const patchFleetPdf = await client.exportPatchCompliance({ format: 'pdf', state: 'stale' });
+		expect(patchFleetPdf.filename).toBe('ownrmm-test-20261229T120000Z.pdf');
+
+		await client.exportDefenderCompliance({
+			format: 'csv',
+			tenantId: 't1',
+			status: 'failing',
+			df56State: 'defender_off',
+			owner: 'group_policy'
+		});
+		await client.exportDefenderCompliance({ format: 'pdf', siteId: 's1' });
+		await client.exportInventory({ format: 'csv', tenantId: 't1', siteId: 's1', ring: 'standard' });
+		await client.exportInventory({ format: 'pdf' });
+
+		await expect(
+			client.exportPatchCompliance({ format: 'pdf', tenantId: 't1', q: 'huge' })
+		).rejects.toMatchObject({
+			status: 409,
+			code: 'export_too_large',
+			message: 'This export has 6000 rows, which exceeds the 5000-row PDF limit.'
+		});
+
+		expect(onWrite).not.toHaveBeenCalled();
+		expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+			'GET /api/v1/tenants/t1/patch-compliance/export?format=csv&site_id=s1&ring=canary&state=behind&servicing=esu_covered&q=clinic',
+			'GET /api/v1/patch-compliance/export?format=pdf&state=stale',
+			'GET /api/v1/tenants/t1/compliance/defender/export?format=csv&status=failing&df56_state=defender_off&owner=group_policy',
+			'GET /api/v1/fleet/compliance/defender/export?format=pdf&site_id=s1',
+			'GET /api/v1/tenants/t1/inventory/export?format=csv&site_id=s1&ring=standard',
+			'GET /api/v1/fleet/inventory/export?format=pdf',
+			'GET /api/v1/tenants/t1/patch-compliance/export?format=pdf&q=huge'
+		]);
+	});
 });

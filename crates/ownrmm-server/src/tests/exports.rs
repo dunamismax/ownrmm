@@ -15,8 +15,9 @@ use ownrmm_policy::export_csv::{format_utc_iso_ms, parse_strict_csv};
 use ownrmm_policy::export_pdf::{FORBIDDEN_PDF_FONT_TOKENS, FORBIDDEN_PDF_TOKENS, verify_and_extract_pdf};
 use ownrmm_policy::{CalendarDate, LIFECYCLE_TABLE_VERSION, WINDOWS_10_ESU_YEARS};
 use ownrmm_proto::api::{
-    ApiError, DefenderComplianceMatrixResponse, DeviceRing, Interpreter, PatchComplianceDevicesResponse,
-    PatchComplianceSummaryResponse,
+    ApiError, DefenderComplianceMatrixResponse, DevicePatchHistoryResponse, DeviceRing, Interpreter,
+    PatchComplianceDevicesResponse, PatchComplianceSummaryResponse, PatchDeviceState, PatchLatencyTargetsResponse,
+    PatchServicingStatus, PendingRebootsResponse,
 };
 use ownrmm_proto::channel::Timezone;
 use ownrmm_proto::encoding::{Arch, Id, OsFamily, Sha256Hex, sha256};
@@ -1777,5 +1778,597 @@ fn p3_3c_mt_298_mt_299_mt_7_byte_cap_archived_tenant_and_empty_scope() {
 
             owned.stop().await;
         }
+    });
+}
+
+#[test]
+fn p3_3_criteria_1_to_3_dashboard_csv_pdf_reconciliation_win10_esu_and_latency_exception() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        let now = eval_now_ms();
+        world.wall().set_ms(now);
+        world.wall().stop();
+
+        let admin = world.operator("p33-admin", true).await;
+        let auditor = world.operator("p33-auditor", false).await;
+        let admin_cookie = world.session(&admin).await;
+        let tenant = world.tenant(&admin_cookie, "Harbour Clinic P33").await;
+        world.give(&tenant, &admin, &auditor, Role::Auditor).await;
+        let auditor_cookie = world.session(&auditor).await;
+
+        let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.unwrap().unwrap();
+        let site = create_site(world, &scope, "Primary Clinic").await;
+        let enrolled_ms = now - 90 * DAY_MS;
+
+        // Verify built-in tenant targets (`WU-106`, `MT-290`): 14 critical, 30 important.
+        let targets_r =
+            world.call("GET", &format!("/api/v1/tenants/{tenant}/patch-targets"), Some(&auditor_cookie), None).await;
+        assert_eq!(targets_r.status, 200);
+        let default_targets: PatchLatencyTargetsResponse = serde_json::from_slice(&targets_r.body).unwrap();
+        assert_eq!(default_targets.critical_days, Some(14));
+        assert_eq!(default_targets.important_days, Some(30));
+
+        let esu_na = EsuReadiness {
+            applicable: false,
+            status: EsuStatus::NotApplicable,
+            licensed_year: None,
+            activation_id: None,
+            detail: None,
+        };
+        let esu_y1 = EsuReadiness {
+            applicable: true,
+            status: EsuStatus::Activated,
+            licensed_year: Some(1),
+            activation_id: Some(Id::parse(WINDOWS_10_ESU_YEARS[0].activation_id).unwrap()),
+            detail: None,
+        };
+        let esu_absent = EsuReadiness {
+            applicable: true,
+            status: EsuStatus::Absent,
+            licensed_year: None,
+            activation_id: None,
+            detail: None,
+        };
+        let esu_unknown = EsuReadiness {
+            applicable: true,
+            status: EsuStatus::Unknown,
+            licensed_year: None,
+            activation_id: None,
+            detail: None,
+        };
+
+        // 1. Criterion 3 fixture + Criterion 1 verified install:
+        //    Windows 11 24H2 with ONE met Important update (4 days <= 30d) AND ONE missed Critical
+        //    update (verified late at 20 days > 14d) + ONE recorded exception naming actor & reason.
+        let dev_latency =
+            seed_device(world, &scope, &site, "P33-LATENCY-01", DeviceRing::Canary, 81, enrolled_ms).await;
+        store_os_and_full_inv(
+            world,
+            &scope,
+            &dev_latency,
+            "P33-LATENCY-01",
+            "Windows 11 Pro",
+            "26100",
+            "24H2",
+            "Professional",
+            "SN-P33-01",
+            true,
+            true,
+            false,
+            esu_na.clone(),
+            now - HOUR_MS,
+        )
+        .await;
+        let upd_imp_met = Id::from_bytes([0xC1; 16]);
+        let upd_crit_missed = Id::from_bytes([0xC2; 16]);
+        let rel_imp = now - 10 * DAY_MS;
+        let ver_imp = rel_imp + 4 * DAY_MS;
+        let rel_crit = now - 25 * DAY_MS;
+        let ver_crit = rel_crit + 20 * DAY_MS;
+        store_patch_report(
+            world,
+            &scope,
+            &dev_latency,
+            &make_snapshot_report(
+                1,
+                rel_imp + HOUR_MS,
+                vec![
+                    make_offered_update(
+                        upd_imp_met.clone(),
+                        5060001,
+                        "Important Met KB5060001",
+                        Some(PatchSeverity::Important),
+                        rel_imp,
+                    ),
+                    make_offered_update(
+                        upd_crit_missed.clone(),
+                        5060002,
+                        "Critical Late KB5060002",
+                        Some(PatchSeverity::Critical),
+                        rel_crit,
+                    ),
+                ],
+                Vec::new(),
+            ),
+            rel_imp + HOUR_MS,
+        )
+        .await;
+        let mut lat_rep = make_snapshot_report(
+            2,
+            now - HOUR_MS,
+            Vec::new(),
+            vec![
+                PatchOutcome {
+                    outcome_id: new_id().unwrap(),
+                    operation: OutcomeOperation::Install,
+                    identity: UpdateIdentity::new(upd_imp_met.clone(), 1).unwrap(),
+                    state: OutcomeState::Verified,
+                    started: srv_moment(ver_imp - HOUR_MS),
+                    changed: srv_moment(ver_imp),
+                    licence_accepted: false,
+                    hresult: None,
+                    policy_sha256: None,
+                },
+                PatchOutcome {
+                    outcome_id: new_id().unwrap(),
+                    operation: OutcomeOperation::Install,
+                    identity: UpdateIdentity::new(upd_crit_missed.clone(), 1).unwrap(),
+                    state: OutcomeState::Verified,
+                    started: srv_moment(ver_crit - HOUR_MS),
+                    changed: srv_moment(ver_crit),
+                    licence_accepted: false,
+                    hresult: None,
+                    policy_sha256: None,
+                },
+            ],
+        );
+        lat_rep.next_window = Some(PatchWindow { start_ms: now + DAY_MS, end_ms: now + DAY_MS + 4 * HOUR_MS });
+        store_patch_report(world, &scope, &dev_latency, &lat_rep, now - HOUR_MS).await;
+        {
+            let mut tx = scope.begin(&world.db).await.unwrap();
+            assert_eq!(tx.lock_tenant(Hold::Exclusive).await.unwrap(), Some(false));
+            tx.record_update_exception(
+                &UpdateException {
+                    id: new_id().unwrap(),
+                    level: "device".to_owned(),
+                    target: Some(dev_latency.clone()),
+                    key: UpdateKey::Kb(5060002),
+                    reason: "Approved deferral for clinical ERP cutover".to_owned(),
+                    recorded_by: admin.id.clone(),
+                    recorded_ms: now - 3 * DAY_MS,
+                    closes_missing: false,
+                },
+                10_000,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        // 2. Stale laptop with a fresh FAILED scan attempt (cannot turn stale result green!).
+        let dev_stale =
+            seed_device(world, &scope, &site, "P33-STALE-LAPTOP", DeviceRing::Standard, 82, enrolled_ms).await;
+        store_os_and_full_inv(
+            world,
+            &scope,
+            &dev_stale,
+            "P33-STALE-LAPTOP",
+            "Windows 11 Pro",
+            "26100",
+            "24H2",
+            "Professional",
+            "SN-P33-02",
+            true,
+            true,
+            false,
+            esu_na.clone(),
+            now - HOUR_MS,
+        )
+        .await;
+        let stale_snap = PatchSnapshot {
+            observed: srv_moment(now - 60 * HOUR_MS),
+            source: wu_source(),
+            incomplete: Vec::new(),
+            offered: 0,
+            last_complete: Some(srv_moment(now - 60 * HOUR_MS)),
+            updates: Vec::new(),
+        };
+        let mut stale_rep1 = make_snapshot_report(1, now - 60 * HOUR_MS, Vec::new(), Vec::new());
+        stale_rep1.snapshot = Some(stale_snap.clone());
+        store_patch_report(world, &scope, &dev_stale, &stale_rep1, now - 60 * HOUR_MS).await;
+        let mut stale_rep2 = make_snapshot_report(2, now - 5 * 60_000, Vec::new(), Vec::new());
+        stale_rep2.snapshot = Some(stale_snap);
+        stale_rep2.attempt = Some(ScanAttempt {
+            trigger: ScanTrigger::Schedule,
+            started: srv_moment(now - 6 * 60_000),
+            finished: srv_moment(now - 5 * 60_000),
+            result: ScanResult::Failed,
+            source: wu_source(),
+            hresult: Some(0x8007_2EE7),
+        });
+        store_patch_report(world, &scope, &dev_stale, &stale_rep2, now - 5 * 60_000).await;
+
+        // 3. Never-scanned laptop (no snapshot at all).
+        let dev_never =
+            seed_device(world, &scope, &site, "P33-NEVER-LAPTOP", DeviceRing::Standard, 83, enrolled_ms).await;
+        store_os_and_full_inv(
+            world,
+            &scope,
+            &dev_never,
+            "P33-NEVER-LAPTOP",
+            "Windows 11 Pro",
+            "26100",
+            "24H2",
+            "Professional",
+            "SN-P33-03",
+            true,
+            true,
+            false,
+            esu_na.clone(),
+            now - HOUR_MS,
+        )
+        .await;
+
+        // 4. Pending reboot + missed window + next eligible window (`WU-70`, `WU-104`, `WU-110`).
+        let dev_reboot =
+            seed_device(world, &scope, &site, "P33-REBOOT-MISSEDWIN", DeviceRing::Critical, 84, enrolled_ms).await;
+        store_os_and_full_inv(
+            world,
+            &scope,
+            &dev_reboot,
+            "P33-REBOOT-MISSEDWIN",
+            "Windows 11 Pro",
+            "26100",
+            "24H2",
+            "Professional",
+            "SN-P33-04",
+            true,
+            true,
+            true,
+            esu_na.clone(),
+            now - HOUR_MS,
+        )
+        .await;
+        let missed_win_start = now - 2 * DAY_MS;
+        let next_win_start = now + 2 * DAY_MS;
+        let mut reb_rep = make_snapshot_report(1, now - HOUR_MS, Vec::new(), Vec::new());
+        reb_rep.restart = RestartReport::Needed(PatchRestart {
+            state: RestartState::Pending,
+            cause: RestartCause::Ownrmm,
+            since: srv_moment(now - 3 * HOUR_MS),
+            until_ms: None,
+            snoozes_used: 1,
+            problem: Some(RestartProblem::RestartNotObserved),
+            people: None,
+        });
+        reb_rep.missed_window =
+            Some(PatchWindow { start_ms: missed_win_start, end_ms: missed_win_start + 4 * HOUR_MS });
+        reb_rep.next_window = Some(PatchWindow { start_ms: next_win_start, end_ms: next_win_start + 4 * HOUR_MS });
+        store_patch_report(world, &scope, &dev_reboot, &reb_rep, now - HOUR_MS).await;
+
+        // 5. Unverified (WSUS 0-missing — counted separately from verified compliance).
+        let dev_wsus =
+            seed_device(world, &scope, &site, "P33-WSUS-UNVERIFIED", DeviceRing::Standard, 85, enrolled_ms).await;
+        store_os_and_full_inv(
+            world,
+            &scope,
+            &dev_wsus,
+            "P33-WSUS-UNVERIFIED",
+            "Windows 11 Pro",
+            "26100",
+            "24H2",
+            "Professional",
+            "SN-P33-05",
+            true,
+            true,
+            false,
+            esu_na.clone(),
+            now - HOUR_MS,
+        )
+        .await;
+        let wsus_src = PatchSource { kind: SourceKind::Wsus, service_id: Some(Id::from_bytes([0x72; 16])) };
+        let mut wsus_rep = make_snapshot_report(1, now - HOUR_MS, Vec::new(), Vec::new());
+        wsus_rep.source = wsus_src.clone();
+        wsus_rep.snapshot.as_mut().unwrap().source = wsus_src.clone();
+        wsus_rep.attempt.as_mut().unwrap().source = wsus_src;
+        store_patch_report(world, &scope, &dev_wsus, &wsus_rep, now - HOUR_MS).await;
+
+        // 6-9. ALL FOUR Windows 10 servicing/ESU cases (`P3.3` Criterion 2):
+        // 6. Win10 22H2 Pro out-of-service (`EsuStatus::Absent`) + clean 0-offered scan -> `out_of_servicing`
+        let dev_w10_oos =
+            seed_device(world, &scope, &site, "P33-WIN10-OOS-ABSENT", DeviceRing::Standard, 86, enrolled_ms).await;
+        store_os_and_full_inv(
+            world,
+            &scope,
+            &dev_w10_oos,
+            "P33-WIN10-OOS-ABSENT",
+            "Windows 10 Pro",
+            "19045",
+            "22H2",
+            "Professional",
+            "SN-P33-06",
+            true,
+            true,
+            false,
+            esu_absent,
+            now - HOUR_MS,
+        )
+        .await;
+        store_patch_report(
+            world,
+            &scope,
+            &dev_w10_oos,
+            &make_snapshot_report(1, now - HOUR_MS, Vec::new(), Vec::new()),
+            now - HOUR_MS,
+        )
+        .await;
+
+        // 7. Win10 Enterprise LTSC 2021 still serviced -> `current`, `serviced`
+        let dev_w10_ltsc =
+            seed_device(world, &scope, &site, "P33-WIN10-LTSC-2021", DeviceRing::Standard, 87, enrolled_ms).await;
+        store_os_and_full_inv(
+            world,
+            &scope,
+            &dev_w10_ltsc,
+            "P33-WIN10-LTSC-2021",
+            "Windows 10 Enterprise LTSC 2021",
+            "19044",
+            "21H2",
+            "EnterpriseS",
+            "SN-P33-07",
+            true,
+            true,
+            false,
+            esu_na,
+            now - HOUR_MS,
+        )
+        .await;
+        store_patch_report(
+            world,
+            &scope,
+            &dev_w10_ltsc,
+            &make_snapshot_report(1, now - HOUR_MS, Vec::new(), Vec::new()),
+            now - HOUR_MS,
+        )
+        .await;
+
+        // 8. Win10 22H2 Pro confirmed ESU Year 1 -> `current`, `esu_covered`
+        let dev_w10_esu =
+            seed_device(world, &scope, &site, "P33-WIN10-ESU-Y1", DeviceRing::Canary, 88, enrolled_ms).await;
+        store_os_and_full_inv(
+            world,
+            &scope,
+            &dev_w10_esu,
+            "P33-WIN10-ESU-Y1",
+            "Windows 10 Pro",
+            "19045",
+            "22H2",
+            "Professional",
+            "SN-P33-08",
+            true,
+            true,
+            false,
+            esu_y1,
+            now - HOUR_MS,
+        )
+        .await;
+        store_patch_report(
+            world,
+            &scope,
+            &dev_w10_esu,
+            &make_snapshot_report(1, now - HOUR_MS, Vec::new(), Vec::new()),
+            now - HOUR_MS,
+        )
+        .await;
+
+        // 9. Win10 22H2 Pro UNKNOWN ESU coverage + clean 0-offered scan -> MUST be `out_of_servicing` (NEVER `current` or `esu_covered`)!
+        let dev_w10_unknown_esu =
+            seed_device(world, &scope, &site, "P33-WIN10-ESU-UNKNOWN", DeviceRing::Standard, 89, enrolled_ms).await;
+        store_os_and_full_inv(
+            world,
+            &scope,
+            &dev_w10_unknown_esu,
+            "P33-WIN10-ESU-UNKNOWN",
+            "Windows 10 Pro",
+            "19045",
+            "22H2",
+            "Professional",
+            "SN-P33-09",
+            true,
+            true,
+            false,
+            esu_unknown,
+            now - HOUR_MS,
+        )
+        .await;
+        store_patch_report(
+            world,
+            &scope,
+            &dev_w10_unknown_esu,
+            &make_snapshot_report(1, now - HOUR_MS, Vec::new(), Vec::new()),
+            now - HOUR_MS,
+        )
+        .await;
+
+        // --- Fetch Dashboard summary, devices, pending reboots, device history, CSV export, and PDF export ---
+        let sum_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant}/patch-compliance/summary"), Some(&auditor_cookie), None)
+            .await;
+        assert_eq!(sum_r.status, 200);
+        let summary: PatchComplianceSummaryResponse = serde_json::from_slice(&sum_r.body).unwrap();
+
+        let dev_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant}/patch-compliance/devices"), Some(&auditor_cookie), None)
+            .await;
+        assert_eq!(dev_r.status, 200);
+        let devices: PatchComplianceDevicesResponse = serde_json::from_slice(&dev_r.body).unwrap();
+
+        let reb_r = world
+            .call(
+                "GET",
+                &format!("/api/v1/tenants/{tenant}/patch-compliance/pending-reboots"),
+                Some(&auditor_cookie),
+                None,
+            )
+            .await;
+        assert_eq!(reb_r.status, 200);
+        let reboots: PendingRebootsResponse = serde_json::from_slice(&reb_r.body).unwrap();
+
+        let hist_r = world
+            .call(
+                "GET",
+                &format!("/api/v1/tenants/{tenant}/devices/{dev_latency}/patch-history"),
+                Some(&auditor_cookie),
+                None,
+            )
+            .await;
+        assert_eq!(hist_r.status, 200);
+        let history: DevicePatchHistoryResponse = serde_json::from_slice(&hist_r.body).unwrap();
+
+        let csv_r = world
+            .call(
+                "GET",
+                &format!("/api/v1/tenants/{tenant}/patch-compliance/export?format=csv"),
+                Some(&auditor_cookie),
+                None,
+            )
+            .await;
+        assert_eq!(csv_r.status, 200);
+        let csv_rows = parse_strict_csv(&csv_r.body).expect("strict RFC 4180 CSV");
+
+        let pdf_r = world
+            .call(
+                "GET",
+                &format!("/api/v1/tenants/{tenant}/patch-compliance/export?format=pdf"),
+                Some(&auditor_cookie),
+                None,
+            )
+            .await;
+        assert_eq!(pdf_r.status, 200);
+        let parsed_pdf = verify_and_extract_pdf(&pdf_r.body).expect("valid PDF 1.4");
+        let pdf_text = parsed_pdf.text_lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+
+        // --- Criterion 1 assertions: exact 9-device reconciliation & separate stale/unknown counts ---
+        assert_eq!(summary.totals.total_devices, 9);
+        assert_eq!(devices.total_matching, 9);
+        assert_eq!(summary.totals.current, 3, "only P33-LATENCY-01, P33-WIN10-LTSC-2021, and P33-WIN10-ESU-Y1");
+        assert_eq!(summary.totals.stale, 1);
+        assert_eq!(summary.totals.never_scanned, 1);
+        assert_eq!(summary.totals.restart_pending, 1);
+        assert_eq!(summary.totals.unverified, 1);
+        assert_eq!(summary.totals.out_of_servicing, 2);
+        assert_eq!(summary.totals.behind, 0);
+        assert_eq!(summary.totals.waiting, 0);
+        assert_eq!(reboots.total_matching, 1);
+        assert_eq!(reboots.devices[0].device_id, dev_reboot);
+
+        let csv_devs: Vec<_> = csv_rows.iter().filter(|r| r[0] == "device").collect();
+        assert_eq!(csv_devs.len(), 9, "CSV device rows must reconcile 1:1 with dashboard");
+        let csv_sum = csv_rows.iter().find(|r| r[0] == "summary").unwrap();
+        assert!(csv_sum[49].contains("total_devices=9; current=3; waiting=0; restart_pending=1; behind=0; unverified=1; stale=1; never_scanned=1; out_of_servicing=2"));
+        assert!(pdf_text.contains("SECTION: DEVICES (9)"));
+        assert!(pdf_text.contains("total=9 | current=3 | waiting=0 | restart_pending=1 | behind=0 | unverified=1 | stale=1 | never_scanned=1 | out_of_servicing=2"));
+
+        // Verify failed scan never turns stale green, missed_window + next_window preserved in API, CSV & PDF.
+        let stale_row = devices.devices.iter().find(|d| d.device_id == dev_stale).unwrap();
+        assert_eq!(stale_row.state, PatchDeviceState::Stale);
+        assert_eq!(stale_row.latest_attempt.as_ref().unwrap().result, ScanResult::Failed);
+        assert_eq!(stale_row.latest_attempt.as_ref().unwrap().hresult, Some(0x8007_2EE7));
+        let csv_stale = csv_devs.iter().find(|r| r[13] == "P33-STALE-LAPTOP").unwrap();
+        assert_eq!(csv_stale[19], "stale");
+        assert_eq!(csv_stale[29], "failed");
+        assert_eq!(csv_stale[30], "0x80072EE7");
+
+        let csv_reb = csv_devs.iter().find(|r| r[13] == "P33-REBOOT-MISSEDWIN").unwrap();
+        assert_eq!(csv_reb[19], "restart_pending");
+        assert_eq!(csv_reb[33], format_utc_iso_ms(next_win_start));
+        assert_eq!(csv_reb[34], "true");
+        assert!(pdf_text.contains(&format!("next_win={}", format_utc_iso_ms(next_win_start))));
+        assert!(pdf_text.contains(&format!("missed_win={}", format_utc_iso_ms(missed_win_start))));
+
+        // --- Criterion 2 assertions: ALL FOUR Windows 10 cases preserved in Dashboard, CSV & PDF ---
+        assert_eq!(summary.servicing.serviced, 6);
+        assert_eq!(summary.servicing.esu_covered, 1);
+        assert_eq!(summary.servicing.out_of_servicing, 2);
+        assert_eq!(summary.servicing.unknown_servicing, 0);
+
+        let by_host = |h: &str| devices.devices.iter().find(|d| d.hostname.as_deref() == Some(h)).unwrap();
+        assert_eq!(by_host("P33-WIN10-OOS-ABSENT").state, PatchDeviceState::OutOfServicing);
+        assert_eq!(by_host("P33-WIN10-OOS-ABSENT").servicing.status, PatchServicingStatus::OutOfServicing);
+        assert_eq!(by_host("P33-WIN10-LTSC-2021").state, PatchDeviceState::Current);
+        assert_eq!(by_host("P33-WIN10-LTSC-2021").servicing.status, PatchServicingStatus::Serviced);
+        assert_eq!(by_host("P33-WIN10-ESU-Y1").state, PatchDeviceState::Current);
+        assert_eq!(by_host("P33-WIN10-ESU-Y1").servicing.status, PatchServicingStatus::EsuCovered);
+        assert_eq!(by_host("P33-WIN10-ESU-Y1").servicing.esu_year, Some(1));
+        assert_eq!(by_host("P33-WIN10-ESU-UNKNOWN").state, PatchDeviceState::OutOfServicing);
+        assert_eq!(by_host("P33-WIN10-ESU-UNKNOWN").servicing.status, PatchServicingStatus::OutOfServicing);
+
+        let csv_by_host = |h: &str| csv_devs.iter().find(|r| r[13] == h).unwrap();
+        assert_eq!(csv_by_host("P33-WIN10-OOS-ABSENT")[19], "out_of_servicing");
+        assert!(csv_by_host("P33-WIN10-OOS-ABSENT")[21].contains("esu_absent"));
+        assert_eq!(csv_by_host("P33-WIN10-LTSC-2021")[19], "current");
+        assert_eq!(csv_by_host("P33-WIN10-LTSC-2021")[20], "serviced");
+        assert_eq!(csv_by_host("P33-WIN10-ESU-Y1")[19], "current");
+        assert_eq!(csv_by_host("P33-WIN10-ESU-Y1")[21], "esu_covered(year_1)");
+        assert_eq!(csv_by_host("P33-WIN10-ESU-UNKNOWN")[19], "out_of_servicing");
+        assert!(csv_by_host("P33-WIN10-ESU-UNKNOWN")[21].contains("esu_unknown"));
+        assert!(pdf_text.contains("esu_covered(year_1)"));
+        assert!(pdf_text.contains("out_of_servicing(esu_absent; commercial_esu_only_caveat)"));
+        assert!(pdf_text.contains("out_of_servicing(esu_unknown; commercial_esu_only_caveat)"));
+
+        // --- Criterion 3 assertions: per-device/severity days-to-install, 12-month share, missed target + exception ---
+        assert_eq!(summary.latency.overall.met, 1);
+        assert_eq!(summary.latency.overall.missed, 1);
+        assert_eq!(summary.latency.overall.missed_with_exception, 1);
+        assert_eq!(summary.latency.overall.share_basis_points, Some(5_000));
+        assert_eq!(summary.latency.critical.missed, 1);
+        assert_eq!(summary.latency.critical.share_basis_points, Some(0));
+        assert_eq!(summary.latency.important.met, 1);
+        assert_eq!(summary.latency.important.share_basis_points, Some(10_000));
+
+        let hist_imp = history.updates.iter().find(|u| u.update_id == upd_imp_met).unwrap();
+        assert_eq!(hist_imp.latency_days, Some(4));
+        assert_eq!(hist_imp.target_days, Some(30));
+        let hist_crit = history.updates.iter().find(|u| u.update_id == upd_crit_missed).unwrap();
+        assert_eq!(hist_crit.latency_days, Some(20));
+        assert_eq!(hist_crit.target_days, Some(14));
+        assert_eq!(hist_crit.exceptions.len(), 1);
+        assert_eq!(hist_crit.exceptions[0].actor_display_name.as_deref(), Some("p33-admin"));
+        assert_eq!(hist_crit.exceptions[0].reason, "Approved deferral for clinical ERP cutover");
+
+        let csv_upds: Vec<_> = csv_rows.iter().filter(|r| r[0] == "update_latency").collect();
+        assert_eq!(csv_upds.len(), 2);
+        assert!(csv_upds.iter().any(|r| r[13] == "P33-LATENCY-01"
+            && r[45] == "KB5060001"
+            && r[48] == "important"
+            && r[37] == "30"
+            && r[49].contains("bucket=met")
+            && r[49].contains("latency_days=4")));
+        assert!(csv_upds.iter().any(|r| r[13] == "P33-LATENCY-01"
+            && r[45] == "KB5060002"
+            && r[48] == "critical"
+            && r[37] == "14"
+            && r[49].contains("bucket=missed")
+            && r[49].contains("latency_days=20")
+            && r[49].contains("has_exception=true")));
+
+        let csv_excs: Vec<_> = csv_rows.iter().filter(|r| r[0] == "exception").collect();
+        assert_eq!(csv_excs.len(), 1);
+        assert_eq!(csv_excs[0][45], "kb:5060002");
+        assert_eq!(csv_excs[0][46], "Approved deferral for clinical ERP cutover");
+        assert!(csv_excs[0][49].contains("actor_name=p33-admin"));
+
+        assert!(pdf_text.contains("SECTION: UPDATE LATENCY (2)"));
+        assert!(pdf_text.contains("KB5060001 | sev=important"));
+        assert!(pdf_text.contains("bucket=met | days=4 | target=30d"));
+        assert!(pdf_text.contains("KB5060002 | sev=critical"));
+        assert!(pdf_text.contains("bucket=missed | days=20 | target=14d"));
+        assert!(pdf_text.contains("SECTION: EXCEPTIONS AND HOLDS (1)"));
+        assert!(pdf_text.contains("actor=p33-admin"));
+        assert!(pdf_text.contains("reason=Approved deferral for clinical ERP cutover"));
+        verify_pdf_with_external_tools_if_present(&pdf_r.body, "SECTION: DEVICES (9)", 9);
+
+        owned.stop().await;
     });
 }

@@ -52,6 +52,23 @@ export function canSeeDevices(session: SessionInfo | null, tenantId: string | nu
 	return effectiveTenantRole(session, tenantId) !== null;
 }
 
+/**
+ * MT-80, MT-298, Q-32: Action::ExportReports grants CSV/PDF exports to all four roles
+ * (super_admin, tenant_admin, technician, auditor) with no step-up. Fleet exports (`tenantId === null`)
+ * are available to any signed-in operator (scoped server-side to authorized active tenants);
+ * archived tenant exports are available to `super_admin` alone (`MT-7`).
+ */
+export function canExportReports(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (!session) return false;
+	if (tenantId === null) return true;
+	if (archived) return session.operator.is_super_admin === true;
+	return effectiveTenantRole(session, tenantId) !== null;
+}
+
 /** AL-20, MT-134: every role in a tenant may view incidents and site-offline members (Action::SeeDevices). */
 export function canSeeAlerts(session: SessionInfo | null, tenantId: string | null): boolean {
 	return effectiveTenantRole(session, tenantId) !== null;

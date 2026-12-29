@@ -553,9 +553,10 @@ function json(route: Route, body: unknown, status = 200) {
 	});
 }
 
-async function mountMock(page: Page, role: Role) {
+async function mountMock(page: Page, role: Role, opts: { failExportTooLarge?: boolean } = {}) {
 	const savedTargets: SetPatchLatencyTargetsRequest[] = [];
 	const closedExceptions: Array<Record<string, unknown>> = [];
+	const exportRequests: string[] = [];
 	let currentTargets: PatchLatencyTargetsResponse = {
 		critical_days: 14,
 		important_days: 30,
@@ -626,6 +627,126 @@ async function mountMock(page: Page, role: Role) {
 			next_cursor: null
 		})
 	);
+
+	// Mock Defender compliance & device directory endpoints so Export CSV / PDF can be tested on all three pages.
+	const emptyDf56 = {
+		not_applicable: 0,
+		not_enforced: 0,
+		defender_off: 0,
+		managed_elsewhere: 0,
+		not_auditable: 0,
+		error: 0,
+		compliant: 0,
+		repaired: 0,
+		drift: 0
+	};
+	const defenderMatrix = {
+		evaluated_at_ms: NOW_MS,
+		totals: {
+			total_devices: 1,
+			compliant: 1,
+			drifting: 0,
+			failing: 0,
+			not_applicable: 0,
+			stale: 0,
+			unknown: 0,
+			df56: { ...emptyDf56, compliant: 1 }
+		},
+		tenants: [
+			{
+				tenant_id: TENANT_A,
+				tenant_name: 'Harbour Clinic',
+				counts: {
+					total_devices: 1,
+					compliant: 1,
+					drifting: 0,
+					failing: 0,
+					not_applicable: 0,
+					stale: 0,
+					unknown: 0,
+					df56: { ...emptyDf56, compliant: 1 }
+				}
+			}
+		],
+		sites: [
+			{
+				tenant_id: TENANT_A,
+				tenant_name: 'Harbour Clinic',
+				site_id: SITE_A1,
+				site_name: 'Main Clinic',
+				counts: {
+					total_devices: 1,
+					compliant: 1,
+					drifting: 0,
+					failing: 0,
+					not_applicable: 0,
+					stale: 0,
+					unknown: 0,
+					df56: { ...emptyDf56, compliant: 1 }
+				}
+			}
+		],
+		devices: [],
+		next_cursor: null
+	};
+	await page.route('**/api/v1/fleet/compliance/defender', (route) => json(route, defenderMatrix));
+	await page.route('**/api/v1/fleet/compliance/defender?*', (route) => json(route, defenderMatrix));
+	await page.route('**/api/v1/tenants/*/compliance/defender', (route) =>
+		json(route, defenderMatrix)
+	);
+	await page.route('**/api/v1/tenants/*/compliance/defender?*', (route) =>
+		json(route, defenderMatrix)
+	);
+	await page.route('**/api/v1/tenants/*/devices', (route) =>
+		json(route, { items: [], next_cursor: null })
+	);
+	await page.route('**/api/v1/tenants/*/devices?*', (route) =>
+		json(route, { items: [], next_cursor: null })
+	);
+	await page.route('**/api/v1/fleet/devices**', (route) =>
+		json(route, { items: [], next_cursor: null })
+	);
+
+	// Mock all 6 frozen-scope CSV/PDF export routes (MT-298).
+	const handleExport = (slug: string) => (route: Route) => {
+		const url = new URL(route.request().url());
+		exportRequests.push(`${url.pathname}${url.search}`);
+		if (opts.failExportTooLarge) {
+			return json(
+				route,
+				{
+					error: 'export_too_large',
+					message:
+						'This export has 6000 rows, which exceeds the 5000-row PDF limit. Narrow the scope and try again.'
+				},
+				409
+			);
+		}
+		const fmt = url.searchParams.get('format') === 'pdf' ? 'pdf' : 'csv';
+		return route.fulfill({
+			status: 200,
+			headers: {
+				'content-type': fmt === 'pdf' ? 'application/pdf' : 'text/csv; charset=utf-8',
+				'content-disposition': `attachment; filename="ownrmm-${slug}-20261229T120000Z.${fmt}"`
+			},
+			body: fmt === 'pdf' ? '%PDF-1.4\n%%EOF\n' : '"record_type"\r\n"summary"\r\n'
+		});
+	};
+	await page.route('**/api/v1/patch-compliance/export**', handleExport('patch-compliance'));
+	await page.route(
+		'**/api/v1/tenants/*/patch-compliance/export**',
+		handleExport('patch-compliance')
+	);
+	await page.route(
+		'**/api/v1/fleet/compliance/defender/export**',
+		handleExport('defender-compliance')
+	);
+	await page.route(
+		'**/api/v1/tenants/*/compliance/defender/export**',
+		handleExport('defender-compliance')
+	);
+	await page.route('**/api/v1/fleet/inventory/export**', handleExport('inventory'));
+	await page.route('**/api/v1/tenants/*/inventory/export**', handleExport('inventory'));
 
 	function filterRows(url: URL, fixedTenant?: string): PatchComplianceDeviceRow[] {
 		const tenantId = fixedTenant ?? url.searchParams.get('tenant_id') ?? '';
@@ -933,7 +1054,7 @@ async function mountMock(page: Page, role: Role) {
 					outside_reason: null,
 					target_days: currentTargets.critical_days,
 					due_ms: NOW_MS - 6 * DAY_MS,
-					latency_days: null,
+					latency_days: 20,
 					last_decision: 'eligible',
 					decision_cause: { kind: 'setting', setting: 'ring_wait_days' },
 					attention: null,
@@ -1093,7 +1214,7 @@ async function mountMock(page: Page, role: Role) {
 		} satisfies DevicePatchHistoryResponse);
 	});
 
-	return { savedTargets, closedExceptions };
+	return { savedTargets, closedExceptions, exportRequests };
 }
 
 async function expectAccessible(page: Page, label: string) {
@@ -1195,10 +1316,38 @@ test.describe('P3.3b Part 2 patch compliance dashboard, pending reboots, and dev
 			}
 		]);
 
-		// Click ring rollup to drill into Critical ring.
+		// Click ring rollup to drill into Critical ring and expand inline per-device latency & exceptions.
 		await page.locator('[data-ring-rollup="critical"] button').click();
 		await expect(page.locator('[data-patch-device-row]')).toHaveCount(1);
 		await expect(behindRow).toBeVisible();
+		await page.locator(`[data-patch-device-detail-toggle="${DEV_BEHIND}"]`).click();
+		const detailPanel = page.locator(`[data-patch-device-detail="${DEV_BEHIND}"]`);
+		await expect(detailPanel).toContainText('12-month latency by severity');
+		await expect(detailPanel).toContainText('20 days');
+		await expect(detailPanel).toContainText('Pat Operator');
+		await expect(detailPanel).toContainText(HOSTILE_REASON);
+
+		// Trigger Export CSV & Export PDF on Patch compliance (with active tenant + ring filters).
+		const [patchCsvDl] = await Promise.all([
+			page.waitForEvent('download'),
+			page.locator('[data-export-csv="patch-compliance"]').click()
+		]);
+		expect(patchCsvDl.suggestedFilename()).toBe('ownrmm-patch-compliance-20261229T120000Z.csv');
+		await expect(page.locator('[data-export-notice="patch-compliance"]')).toContainText(
+			'ownrmm-patch-compliance-20261229T120000Z.csv'
+		);
+
+		const [patchPdfDl] = await Promise.all([
+			page.waitForEvent('download'),
+			page.locator('[data-export-pdf="patch-compliance"]').click()
+		]);
+		expect(patchPdfDl.suggestedFilename()).toBe('ownrmm-patch-compliance-20261229T120000Z.pdf');
+		expect(mock.exportRequests).toContain(
+			`/api/v1/tenants/${TENANT_A}/patch-compliance/export?format=csv&ring=critical`
+		);
+		expect(mock.exportRequests).toContain(
+			`/api/v1/tenants/${TENANT_A}/patch-compliance/export?format=pdf&ring=critical`
+		);
 
 		// No internal rule IDs reach the operator.
 		expect(await page.locator('body').innerText()).not.toMatch(
@@ -1266,23 +1415,65 @@ test.describe('P3.3b Part 2 patch compliance dashboard, pending reboots, and dev
 		expect(seen.foreign(baseURL)).toEqual([]);
 	});
 
-	test('keeps latency targets and close-missing actions read-only for auditor', async ({
+	test('keeps latency targets and close-missing actions read-only for auditor while allowing CSV/PDF exports across patching, Defender, and inventory', async ({
 		page,
 		baseURL
 	}) => {
 		const seen = watch(page);
-		await mountMock(page, 'auditor');
+		const mock = await mountMock(page, 'auditor');
 
 		await page.goto(`/compliance?tab=patching&tenant_id=${TENANT_A}`, { waitUntil: 'networkidle' });
 		await expect(page.getByTestId('latency-targets-readonly')).toBeVisible();
 		await expect(page.getByTestId('edit-latency-targets')).toHaveCount(0);
 
+		const [audPatchDl] = await Promise.all([
+			page.waitForEvent('download'),
+			page.locator('[data-export-csv="patch-compliance"]').click()
+		]);
+		expect(audPatchDl.suggestedFilename()).toContain('ownrmm-patch-compliance');
+
+		await page.getByRole('tab', { name: 'Defender compliance' }).click();
+		const [audDefDl] = await Promise.all([
+			page.waitForEvent('download'),
+			page.locator('[data-export-pdf="defender-compliance"]').click()
+		]);
+		expect(audDefDl.suggestedFilename()).toContain('ownrmm-defender-compliance');
+
+		await page.goto('/devices', { waitUntil: 'networkidle' });
+		const [audInvDl] = await Promise.all([
+			page.waitForEvent('download'),
+			page.locator('[data-export-csv="inventory"]').click()
+		]);
+		expect(audInvDl.suggestedFilename()).toContain('ownrmm-inventory');
+		expect(mock.exportRequests.some((r) => r.includes('/inventory/export?format=csv'))).toBe(true);
+
 		await page.goto(`/devices/${TENANT_A}/${DEV_BEHIND}?tab=updates`, { waitUntil: 'networkidle' });
 		await expect(page.getByTestId('device-patch-history')).toBeVisible();
+		await expect(page.getByTestId('device-exceptions-summary')).toContainText('Pat Operator');
 		await expect(page.locator(`[data-close-missing="${UPD_NO_LONGER}"]`)).toHaveCount(0);
 
 		expect(seen.errors).toEqual([]);
 		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+
+	test('surfaces 409 export_too_large cleanly without CSP or page errors', async ({
+		page,
+		baseURL
+	}) => {
+		const pageErrors: string[] = [];
+		const requests: string[] = [];
+		page.on('pageerror', (err) => pageErrors.push(err.message));
+		page.on('request', (req) => requests.push(req.url()));
+		await mountMock(page, 'auditor', { failExportTooLarge: true });
+
+		await page.goto(`/compliance?tab=patching&tenant_id=${TENANT_A}`, { waitUntil: 'networkidle' });
+		await page.locator('[data-export-pdf="patch-compliance"]').click();
+		await expect(page.locator('[data-export-error="patch-compliance"]')).toContainText(
+			'exceeds the 5000-row PDF limit'
+		);
+
+		expect(pageErrors).toEqual([]);
+		expect(requests.filter((u) => new URL(u).origin !== new URL(baseURL ?? '').origin)).toEqual([]);
 	});
 
 	test('passes WCAG 2.2 AA in light and dark themes across patch compliance, pending reboots, and device history', async ({

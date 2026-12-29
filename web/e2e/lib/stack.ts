@@ -129,6 +129,8 @@ export type IsolatedStack = {
 	enableSignedScriptMode: (tenantId: string) => void;
 	/** Clears `step_up_at` on active sessions in the throwaway database so the next gated action requires fresh step-up. */
 	expireStepUp: () => void;
+	/** Moves a device's `enrolled_at` back by `daysAgo` in the throwaway test database for rolling-year latency tests. */
+	backdateDeviceEnrollment: (deviceId: string, daysAgo: number) => void;
 	/** Kills the server's process without a word, as a crash does, and starts it again on the same database and ports. */
 	crash: () => Promise<void>;
 	stop: () => Promise<void>;
@@ -433,6 +435,31 @@ export async function startIsolatedStack(
 				);
 				if (cleared.status !== 0) {
 					throw new Error(`could not expire step-up: ${cleared.stderr}`);
+				}
+			},
+			backdateDeviceEnrollment: (deviceId, daysAgo) => {
+				if (!/^[0-9a-f-]{36}$/.test(deviceId)) throw new Error('not the id of a device');
+				if (!Number.isInteger(daysAgo) || daysAgo < 1 || daysAgo > 3650) {
+					throw new Error('daysAgo must be an integer between 1 and 3650');
+				}
+				const moved = spawnSync(
+					'psql',
+					[
+						'-qAt',
+						'-v',
+						'ON_ERROR_STOP=1',
+						'-c',
+						`UPDATE app.devices SET enrolled_at = now() - make_interval(days => ${daysAgo})
+						 WHERE id = '${deviceId}' RETURNING id`
+					],
+					{
+						env: cleanEnv({ ...psqlEnv(admin), PGDATABASE: database }),
+						stdio: ['ignore', 'pipe', 'pipe'],
+						encoding: 'utf8'
+					}
+				);
+				if (moved.status !== 0 || moved.stdout.trim() !== deviceId) {
+					throw new Error(`could not backdate device enrollment: ${moved.stderr}`);
 				}
 			},
 			crash: async () => {

@@ -240,6 +240,31 @@ export function patchServicingCount(
 export const COMMERCIAL_ESU_CAVEAT =
 	'Commercial ESU licences only: a Windows 10 PC covered by consumer or cloud enrolment reads as out of servicing, and an empty scan cannot establish ESU coverage.';
 
+/**
+ * Plain-English ESU licence status detail for Windows 10 22H2 devices that are `out_of_servicing`
+ * during the commercial ESU window (`WU-102`), distinguishing unknown vs absent vs non-current ESU.
+ */
+export function esuCoverageDetail(servicing: PatchServicingInfo): string | null {
+	if (servicing.status !== 'out_of_servicing' || !servicing.consumer_esu_caveat) {
+		return null;
+	}
+	switch (servicing.esu_observed_status) {
+		case 'unknown':
+		case null:
+			return 'ESU coverage unknown (an empty scan cannot establish coverage).';
+		case 'absent':
+			return 'No active commercial ESU licence reported.';
+		case 'expired':
+			return 'Reported commercial ESU licence has expired.';
+		case 'activated':
+			return servicing.esu_observed_year !== null && servicing.esu_current_program_year !== null
+				? `Commercial ESU Year ${servicing.esu_observed_year} does not cover current Year ${servicing.esu_current_program_year}.`
+				: 'Reported commercial ESU licence does not cover the current ESU year.';
+		case 'not_applicable':
+			return 'Edition is not eligible for commercial ESU.';
+	}
+}
+
 export function unknownServicingReasonLabel(reason: PatchUnknownServicingReason): string {
 	switch (reason) {
 		case 'non_windows':

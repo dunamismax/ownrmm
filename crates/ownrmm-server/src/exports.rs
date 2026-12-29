@@ -37,6 +37,7 @@ use ownrmm_proto::api::{
     PatchServicingStatus,
 };
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::inventory::EsuStatus;
 use ownrmm_proto::policy::PolicyLevel;
 use ownrmm_proto::policy_report::{ComplianceState, PolicyOwner};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -695,7 +696,15 @@ fn format_patch_servicing_label(row: &PatchComplianceDeviceRow) -> String {
         row.servicing.consumer_esu_caveat,
     ) {
         (PatchServicingStatus::EsuCovered, Some(y), _) => format!("esu_covered(year_{y})"),
-        (PatchServicingStatus::OutOfServicing, _, true) => "out_of_servicing(commercial_esu_only_caveat)".to_owned(),
+        (PatchServicingStatus::OutOfServicing, _, true) => match row.servicing.esu_observed_status {
+            Some(EsuStatus::Unknown) | None => "out_of_servicing(esu_unknown; commercial_esu_only_caveat)".to_owned(),
+            Some(EsuStatus::Absent) => "out_of_servicing(esu_absent; commercial_esu_only_caveat)".to_owned(),
+            Some(EsuStatus::Expired) => "out_of_servicing(esu_expired; commercial_esu_only_caveat)".to_owned(),
+            Some(EsuStatus::Activated) => {
+                "out_of_servicing(esu_not_covering_current_year; commercial_esu_only_caveat)".to_owned()
+            }
+            Some(EsuStatus::NotApplicable) => "out_of_servicing(commercial_esu_only_caveat)".to_owned(),
+        },
         _ => base.to_owned(),
     }
 }
@@ -1237,8 +1246,10 @@ fn render_patch_pdf(model: &PatchExportModel, max_bytes: usize) -> Result<Vec<u8
                 )
             },
         );
+        let next_win = d.next_window.as_ref().map_or_else(|| "none".to_owned(), |w| format_utc_iso_ms(w.start_ms));
+        let missed_win = d.missed_window.as_ref().map_or_else(|| "none".to_owned(), |w| format_utc_iso_ms(w.start_ms));
         let line = format!(
-            "host={host} | id={} | tenant={} | site={} | ring={} | state={} | servicing={} | os={} {} ({}) | scan={} | attempt={} | missing={}/past={} | latency={} (crit={} imp={}) | max_days={} | exc={}",
+            "host={host} | id={} | tenant={} | site={} | ring={} | state={} | servicing={} | os={} {} ({}) | scan={} | attempt={} | next_win={next_win} | missed_win={missed_win} | missing={}/past={} | latency={} (crit={} imp={}) | max_days={} | exc={}",
             d.device_id.as_str(),
             d.tenant_name,
             d.site_name,

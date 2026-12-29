@@ -173,6 +173,8 @@ import type {
 	WindowsHoldResponse
 } from '#lib/api/types.ts';
 
+import { parseExportFilename, type ExportDownload, type ExportFormat } from './exports.ts';
+
 /**
  * The console's API client.
  *
@@ -466,6 +468,70 @@ export class ApiClient {
 			if (submissionKey !== undefined) {
 				this.#inFlight.delete(submissionKey);
 			}
+		}
+	}
+
+	async #downloadBinary(options: {
+		path: string;
+		fallbackFilename: string;
+		tenantScoped?: boolean;
+		signal?: AbortSignal;
+	}): Promise<ExportDownload> {
+		const { path, fallbackFilename, tenantScoped = false, signal: externalSignal } = options;
+		const startEpoch = this.#tenantEpoch;
+		if (tenantScoped && this.#tenantEpoch !== startEpoch) {
+			throw new RequestCancelledError('tenant_switched');
+		}
+		if (externalSignal?.aborted) {
+			throw new RequestCancelledError('aborted');
+		}
+		const controller = tenantScoped || externalSignal ? new AbortController() : null;
+		if (controller && tenantScoped) this.#tenantControllers.add(controller);
+		const onExternalAbort = () => {
+			controller?.abort();
+		};
+		if (externalSignal && controller) {
+			externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+		}
+		try {
+			// Strict GET: never calls #onWrite (Q-45).
+			const response = await this.#fetch(path, {
+				method: 'GET',
+				credentials: 'same-origin',
+				signal: controller?.signal
+			});
+			if (tenantScoped && this.#tenantEpoch !== startEpoch) {
+				throw new RequestCancelledError('tenant_switched');
+			}
+			if (response.status === 401) {
+				const error = await parseError(response);
+				this.#onUnauthorized();
+				throw error;
+			}
+			if (!response.ok) {
+				throw await parseError(response);
+			}
+			const blob = await response.blob();
+			const contentType = response.headers.get('content-type') ?? blob.type;
+			const filename = parseExportFilename(
+				response.headers.get('content-disposition'),
+				fallbackFilename
+			);
+			return { blob, filename, contentType };
+		} catch (error) {
+			if (error instanceof RequestCancelledError || error instanceof ConsoleApiError) throw error;
+			if (externalSignal?.aborted) {
+				throw new RequestCancelledError('aborted');
+			}
+			if (controller?.signal.aborted) {
+				throw new RequestCancelledError('tenant_switched');
+			}
+			throw error;
+		} finally {
+			if (externalSignal) {
+				externalSignal.removeEventListener('abort', onExternalAbort);
+			}
+			if (controller && tenantScoped) this.#tenantControllers.delete(controller);
 		}
 	}
 
@@ -2921,6 +2987,100 @@ export class ApiClient {
 			actionLabel: 'send the signed agent removal to this PC',
 			submissionKey: `apply-remove-agent:${requestId}`,
 			tenantScoped: true
+		});
+	}
+
+	// ---- Frozen-scope CSV & PDF exports (P3.3c, P3.3; MT-298 to MT-303, WU-109) ----
+
+	exportPatchCompliance(
+		options: {
+			format: ExportFormat;
+			tenantId?: string;
+			siteId?: string;
+			ring?: DeviceRing;
+			state?: PatchDeviceState;
+			servicing?: PatchServicingStatus;
+			q?: string;
+		},
+		signal?: AbortSignal
+	): Promise<ExportDownload> {
+		const isTenant = Boolean(options.tenantId);
+		const query = buildQuery({
+			format: options.format,
+			site_id: options.siteId,
+			ring: options.ring,
+			state: options.state,
+			servicing: options.servicing,
+			q: options.q
+		});
+		const path = isTenant
+			? `/api/v1/tenants/${encodeURIComponent(options.tenantId!)}/patch-compliance/export${query}`
+			: `/api/v1/patch-compliance/export${query}`;
+		return this.#downloadBinary({
+			path,
+			fallbackFilename: `ownrmm-patch-compliance.${options.format}`,
+			tenantScoped: isTenant,
+			signal
+		});
+	}
+
+	exportDefenderCompliance(
+		options: {
+			format: ExportFormat;
+			tenantId?: string;
+			siteId?: string;
+			status?: ComplianceStatus;
+			df56State?: ComplianceState;
+			owner?: PolicyOwner;
+			q?: string;
+		},
+		signal?: AbortSignal
+	): Promise<ExportDownload> {
+		const isTenant = Boolean(options.tenantId);
+		const query = buildQuery({
+			format: options.format,
+			site_id: options.siteId,
+			status: options.status,
+			df56_state: options.df56State,
+			owner: options.owner,
+			q: options.q
+		});
+		const path = isTenant
+			? `/api/v1/tenants/${encodeURIComponent(options.tenantId!)}/compliance/defender/export${query}`
+			: `/api/v1/fleet/compliance/defender/export${query}`;
+		return this.#downloadBinary({
+			path,
+			fallbackFilename: `ownrmm-defender-compliance.${options.format}`,
+			tenantScoped: isTenant,
+			signal
+		});
+	}
+
+	exportInventory(
+		options: {
+			format: ExportFormat;
+			tenantId?: string;
+			siteId?: string;
+			ring?: DeviceRing;
+			q?: string;
+		},
+		signal?: AbortSignal
+	): Promise<ExportDownload> {
+		const isTenant = Boolean(options.tenantId);
+		const query = buildQuery({
+			format: options.format,
+			site_id: options.siteId,
+			ring: options.ring,
+			q: options.q
+		});
+		const path = isTenant
+			? `/api/v1/tenants/${encodeURIComponent(options.tenantId!)}/inventory/export${query}`
+			: `/api/v1/fleet/inventory/export${query}`;
+		return this.#downloadBinary({
+			path,
+			fallbackFilename: `ownrmm-inventory.${options.format}`,
+			tenantScoped: isTenant,
+			signal
 		});
 	}
 }

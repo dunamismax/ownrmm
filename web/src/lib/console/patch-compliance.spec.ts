@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { PatchComplianceDeviceRow, PatchStateCounts } from '#lib/api/types.ts';
 import {
 	COMMERCIAL_ESU_CAVEAT,
+	esuCoverageDetail,
 	evidenceLifecycleMeta,
 	formatExceptionSummary,
 	formatLatencyDays,
@@ -255,6 +256,31 @@ describe('patch-compliance helpers (WU-101 to WU-112, WU-157, Q-125)', () => {
 
 		expect(storedEvidenceText(null, null)).toContain('Unknown date');
 		expect(COMMERCIAL_ESU_CAVEAT).toContain('consumer');
+		expect(
+			esuCoverageDetail({
+				...sampleDeviceRow().servicing,
+				status: 'out_of_servicing',
+				consumer_esu_caveat: true,
+				esu_observed_status: 'unknown'
+			})
+		).toContain('ESU coverage unknown');
+		expect(
+			esuCoverageDetail({
+				...sampleDeviceRow().servicing,
+				status: 'out_of_servicing',
+				consumer_esu_caveat: true,
+				esu_observed_status: 'absent'
+			})
+		).toContain('No active commercial ESU');
+		expect(
+			esuCoverageDetail({
+				...sampleDeviceRow().servicing,
+				status: 'esu_covered',
+				consumer_esu_caveat: false,
+				esu_observed_status: 'activated',
+				esu_year: 2
+			})
+		).toBeNull();
 		for (const text of allOperatorStrings) {
 			expect(text).not.toMatch(/\b(?:AL|D|DF|IN|MT|OA|PR|Q|TM|WU)-\d+\b/);
 		}

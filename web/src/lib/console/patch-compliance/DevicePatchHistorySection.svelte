@@ -9,6 +9,7 @@
 	import { badgeClass, formatDateTime, ringLabel, shortId, timeSourceLabel } from '../format.ts';
 	import {
 		COMMERCIAL_ESU_CAVEAT,
+		esuCoverageDetail,
 		evidenceLifecycleMeta,
 		exceptionSourceLabel,
 		formatExceptionSummary,
@@ -239,6 +240,7 @@
 		{const stateMeta = $derived(patchDeviceStateMeta(dev.state))}
 		{const servMeta = $derived(patchServicingMeta(dev.servicing.status))}
 		{const unverifiedNotes = $derived(unverifiedDetailNotes(dev))}
+		{const esuNote = $derived(esuCoverageDetail(dev.servicing))}
 
 		<!-- Summary grid (`WU-111`) -->
 		<div class="summary-block">
@@ -262,6 +264,10 @@
 						<p class="note-line">{note}</p>
 					{/each}
 				</div>
+			{/if}
+
+			{#if esuNote}
+				<p class="field-hint" data-testid="device-esu-detail">{esuNote}</p>
 			{/if}
 
 			{#if dev.servicing.consumer_esu_caveat}
@@ -376,7 +382,7 @@
 		</div>
 
 		<!-- Device 12-month latency summary -->
-		<details class="sub-panel">
+		<details class="sub-panel" open>
 			<summary class="disclosure-summary">
 				12-month latency by severity (overall: {formatLatencyShare(
 					history.latency_by_severity.overall
@@ -763,6 +769,30 @@
 			{/if}
 		</div>
 
+		<!-- Applicable exceptions & holds on this PC (`WU-107`, `P3.3` Criterion 3) -->
+		{#if history.exceptions.length > 0}
+			<div class="sub-panel" data-testid="device-exceptions-summary">
+				<h3>Recorded exceptions &amp; holds ({history.exceptions.length})</h3>
+				<ul class="exceptions-summary-list">
+					{#each history.exceptions as ex (ex.id)}
+						<li class="exceptions-summary-item">
+							<span class="badge badge-info">
+								{exceptionSourceLabel(ex.source)}{ex.active ? '' : ' (historical)'}
+							</span>
+							{#if ex.closes_missing}
+								<span class="badge">Closes missing</span>
+							{/if}
+							<code>{ex.key}</code>
+							<span>
+								Recorded by <strong>{ex.actor_display_name ?? shortId(ex.actor_id)}</strong>
+								on {formatDateTime(ex.recorded_ms)}: {ex.reason}
+							</span>
+						</li>
+					{/each}
+				</ul>
+			</div>
+		{/if}
+
 		<!-- Recent outcomes disclosure -->
 		{#if history.recent_outcomes.length > 0}
 			<details class="sub-panel">
@@ -856,7 +886,9 @@
 
 	.summary-block {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: 0.75rem;
+		min-width: 0;
 	}
 
 	.badge-row {
@@ -872,11 +904,13 @@
 
 	.sub-panel {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: 0.75rem;
 		padding: 0.85rem 1rem;
 		border: 1px solid var(--line);
 		border-radius: var(--radius-control);
 		background-color: var(--surface);
+		min-width: 0;
 	}
 
 	.disclosure-summary {
@@ -896,6 +930,7 @@
 
 	.section-grid {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: 0.75rem;
 		min-width: 0;
 	}
@@ -977,5 +1012,23 @@
 
 	.link-button:hover {
 		color: var(--accent-strong);
+	}
+
+	.exceptions-summary-list {
+		display: grid;
+		gap: 0.45rem;
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+
+	.exceptions-summary-item {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.875rem;
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 </style>

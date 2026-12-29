@@ -2,6 +2,7 @@
 	import { onMount, tick } from 'svelte';
 	import { resolve } from '$app/paths';
 	import type {
+		DevicePatchHistoryResponse,
 		DeviceRing,
 		PatchComplianceDeviceRow,
 		PatchComplianceSummaryResponse,
@@ -11,6 +12,7 @@
 	} from '#lib/api/types.ts';
 	import { ConsoleApiError, DuplicateSubmissionError, RequestCancelledError } from '../api.ts';
 	import { formatElapsedFrom } from '../compliance.ts';
+	import ExportButtons from '../ExportButtons.svelte';
 	import {
 		badgeClass,
 		deviceStatus,
@@ -21,11 +23,15 @@
 	} from '../format.ts';
 	import {
 		COMMERCIAL_ESU_CAVEAT,
+		esuCoverageDetail,
+		exceptionSourceLabel,
 		formatExceptionSummary,
+		formatLatencyDays,
 		formatLatencyShare,
 		formatServicingRelease,
 		formatTargetDays,
 		LATENCY_SEVERITY_ROWS,
+		latencyBucketMeta,
 		latencyShareTone,
 		parseTargetDaysInput,
 		PATCH_DEVICE_STATES,
@@ -39,10 +45,16 @@
 		unverifiedDetailNotes,
 		updateManagerLabel
 	} from '../patch-compliance.ts';
-	import { canManagePatchTargets } from '../permissions.ts';
+	import { canExportReports, canManagePatchTargets } from '../permissions.ts';
 	import { consoleStore } from '../store.svelte.ts';
 	import { RINGS } from '../update-policy.ts';
-	import { hresultText, scanResultLabel, sourceLabel } from '../updates.ts';
+	import {
+		hresultText,
+		scanResultLabel,
+		severityLabel,
+		severityTone,
+		sourceLabel
+	} from '../updates.ts';
 
 	const PAGE_LIMIT = 100;
 
@@ -80,7 +92,15 @@
 	let loading = $state(false);
 	let loadingMore = $state(false);
 	let errorMessage = $state<string | null>(null);
+	let exportError = $state<string | null>(null);
+	let exportNotice = $state<string | null>(null);
 	let filterGeneration = $state(0);
+
+	// Inline per-device latency & exceptions expansion (`P3.3` Criterion 3).
+	let expandedDeviceIds = $state<Record<string, boolean>>({});
+	let deviceHistories = $state<Record<string, DevicePatchHistoryResponse>>({});
+	let deviceHistoryLoading = $state<Record<string, boolean>>({});
+	let deviceHistoryError = $state<Record<string, string>>({});
 
 	// Tenant latency targets (`MT-290`): loaded & editable when a single tenant is selected.
 	let targets = $state.raw<PatchLatencyTargetsResponse | null>(null);
@@ -126,6 +146,9 @@
 	const filteredTenantArchived = $derived(filteredTenantRecord?.archived ?? false);
 	const canEditTargets = $derived(
 		tenantFilter !== '' && canManagePatchTargets(session, tenantFilter, filteredTenantArchived)
+	);
+	const allowExport = $derived(
+		canExportReports(session, tenantFilter === '' ? null : tenantFilter, filteredTenantArchived)
 	);
 	const hasActiveFilters = $derived(
 		tenantFilter !== '' ||
@@ -457,6 +480,8 @@
 	}
 
 	function refreshNow() {
+		exportError = null;
+		exportNotice = null;
 		void loadDashboard({
 			tenantId: tenantFilter,
 			siteId: siteFilter,
@@ -469,6 +494,37 @@
 		});
 		if (tenantFilter !== '') {
 			void loadTargets(tenantFilter);
+		}
+	}
+
+	async function toggleDeviceLatencyDetail(device: PatchComplianceDeviceRow) {
+		const id = device.device_id;
+		if (expandedDeviceIds[id]) {
+			expandedDeviceIds = { ...expandedDeviceIds, [id]: false };
+			return;
+		}
+		expandedDeviceIds = { ...expandedDeviceIds, [id]: true };
+		if (deviceHistories[id] || deviceHistoryLoading[id]) return;
+		deviceHistoryLoading = { ...deviceHistoryLoading, [id]: true };
+		deviceHistoryError = { ...deviceHistoryError, [id]: '' };
+		try {
+			const detail = await consoleStore.api.getDevicePatchHistory(
+				device.tenant_id,
+				device.device_id
+			);
+			deviceHistories = { ...deviceHistories, [id]: detail };
+		} catch (error) {
+			if (error instanceof RequestCancelledError) return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			deviceHistoryError = {
+				...deviceHistoryError,
+				[id]:
+					error instanceof ConsoleApiError
+						? error.message
+						: 'Could not load device latency and exceptions.'
+			};
+		} finally {
+			deviceHistoryLoading = { ...deviceHistoryLoading, [id]: false };
 		}
 	}
 
@@ -570,11 +626,45 @@
 			<a href={resolve('/updates')}>Windows updates</a> page.
 		</p>
 		<div class="head-actions">
+			{#if allowExport}
+				<ExportButtons
+					scopeTag="patch-compliance"
+					disabled={loading}
+					onExport={(format) =>
+						consoleStore.api.exportPatchCompliance({
+							format,
+							tenantId: tenantFilter || undefined,
+							siteId: siteFilter || undefined,
+							ring: ringFilter || undefined,
+							state: stateFilter || undefined,
+							servicing: servicingFilter || undefined,
+							q: appliedQuery || undefined
+						})}
+					onError={(msg) => {
+						exportError = msg;
+					}}
+					onSuccess={(msg) => {
+						exportNotice = msg;
+					}}
+				/>
+			{/if}
 			<button type="button" class="button" onclick={refreshNow} disabled={loading}>
 				{loading ? 'Refreshing…' : 'Refresh'}
 			</button>
 		</div>
 	</div>
+
+	{#if exportError}
+		<div class="notice notice-critical" role="alert" data-export-error="patch-compliance">
+			{exportError}
+		</div>
+	{/if}
+
+	{#if exportNotice}
+		<div class="notice notice-ok" role="status" data-export-notice="patch-compliance">
+			{exportNotice}
+		</div>
+	{/if}
 
 	{#if selectedTenantRecord?.archived && tenantFilter !== selectedTenantRecord.tenant_id}
 		<div class="notice notice-info" role="status">
@@ -1044,6 +1134,11 @@
 							})
 						)}
 						{const unverifiedNotes = $derived(unverifiedDetailNotes(device))}
+						{const esuNote = $derived(esuCoverageDetail(device.servicing))}
+						{const expanded = $derived(Boolean(expandedDeviceIds[device.device_id]))}
+						{const detailHistory = $derived(deviceHistories[device.device_id])}
+						{const detailLoading = $derived(Boolean(deviceHistoryLoading[device.device_id]))}
+						{const detailErr = $derived(deviceHistoryError[device.device_id] ?? '')}
 						<tr data-patch-device-row={device.device_id} data-patch-device-state={device.state}>
 							<th scope="row">
 								<div class="cell-stack">
@@ -1090,6 +1185,9 @@
 										<span class="field-hint numeric">
 											Standard end: {device.servicing.servicing_end_date}
 										</span>
+									{/if}
+									{#if esuNote}
+										<span class="reason-text">{esuNote}</span>
 									{/if}
 									{#if device.servicing.consumer_esu_caveat}
 										<span class="field-hint">
@@ -1174,9 +1272,154 @@
 											Exceptions: {formatExceptionSummary(device.latency)}
 										</span>
 									{/if}
+									<div>
+										<button
+											type="button"
+											class="button button-compact"
+											aria-expanded={expanded}
+											data-patch-device-detail-toggle={device.device_id}
+											onclick={() => void toggleDeviceLatencyDetail(device)}
+										>
+											{expanded ? 'Hide details' : 'Latency & exceptions'}
+										</button>
+									</div>
 								</div>
 							</td>
 						</tr>
+						{#if expanded}
+							<tr class="detail-expand-row" data-patch-device-detail={device.device_id}>
+								<td colspan="6">
+									<div class="detail-expand-panel">
+										{#if detailLoading && !detailHistory}
+											<p class="text-muted" role="status">Loading latency and exceptions…</p>
+										{:else if detailErr}
+											<div class="notice notice-critical" role="alert">{detailErr}</div>
+										{:else if detailHistory}
+											{const trackedUpdates = $derived(
+												detailHistory.updates.filter((u) => u.in_scope)
+											)}
+											<div class="detail-section">
+												<h3>12-month latency by severity</h3>
+												<div class="table-scroll">
+													<table class="data-table">
+														<thead>
+															<tr>
+																<th scope="col">Severity</th>
+																<th scope="col" class="numeric">Target</th>
+																<th scope="col" class="numeric">Met</th>
+																<th scope="col" class="numeric">Missed</th>
+																<th scope="col">Exceptions</th>
+																<th scope="col" class="numeric">12-mo share</th>
+															</tr>
+														</thead>
+														<tbody>
+															{#each LATENCY_SEVERITY_ROWS as lrow (lrow.key)}
+																{const lcounts = $derived(
+																	detailHistory.latency_by_severity[lrow.key]
+																)}
+																<tr>
+																	<th scope="row">{lrow.label}</th>
+																	<td class="numeric">
+																		{lrow.targetKey
+																			? formatTargetDays(detailHistory.targets[lrow.targetKey])
+																			: '—'}
+																	</td>
+																	<td class="numeric">{lcounts.met.toLocaleString()}</td>
+																	<td class="numeric">{lcounts.missed.toLocaleString()}</td>
+																	<td>{formatExceptionSummary(lcounts)}</td>
+																	<td class="numeric">
+																		<span class={badgeClass(latencyShareTone(lcounts))}>
+																			{formatLatencyShare(lcounts)}
+																		</span>
+																	</td>
+																</tr>
+															{/each}
+														</tbody>
+													</table>
+												</div>
+											</div>
+
+											<div class="detail-section">
+												<h3>Updates &amp; days to verified install ({trackedUpdates.length})</h3>
+												{#if trackedUpdates.length === 0}
+													<p class="text-muted">
+														No in-scope rolling-year updates recorded for this PC yet.
+													</p>
+												{:else}
+													<div class="table-scroll">
+														<table class="data-table">
+															<thead>
+																<tr>
+																	<th scope="col">Update</th>
+																	<th scope="col">Severity</th>
+																	<th scope="col">Target</th>
+																	<th scope="col" class="numeric">Days to install</th>
+																	<th scope="col">Outcome</th>
+																</tr>
+															</thead>
+															<tbody>
+																{#each trackedUpdates as u (u.update_id)}
+																	{const bMeta = $derived(latencyBucketMeta(u.latency_bucket))}
+																	<tr>
+																		<th scope="row" class="text-cell">
+																			{u.title || `Update ${shortId(u.update_id)}`}
+																			{#if u.kb_numbers.length > 0}
+																				<span class="field-hint">
+																					({u.kb_numbers.map((n) => `KB${n}`).join(', ')})
+																				</span>
+																			{/if}
+																		</th>
+																		<td>
+																			{#if u.severity}
+																				<span class={badgeClass(severityTone(u.severity))}>
+																					{severityLabel(u.severity)}
+																				</span>
+																			{:else}
+																				<span class="badge">Not rated</span>
+																			{/if}
+																		</td>
+																		<td class="numeric">{formatTargetDays(u.target_days)}</td>
+																		<td class="numeric">{formatLatencyDays(u.latency_days)}</td>
+																		<td>
+																			<span class={badgeClass(bMeta.tone)}>{bMeta.label}</span>
+																		</td>
+																	</tr>
+																{/each}
+															</tbody>
+														</table>
+													</div>
+												{/if}
+											</div>
+
+											<div class="detail-section">
+												<h3>Exceptions &amp; holds ({detailHistory.exceptions.length})</h3>
+												{#if detailHistory.exceptions.length === 0}
+													<p class="text-muted">No exceptions or holds recorded for this PC.</p>
+												{:else}
+													<ul class="exception-list">
+														{#each detailHistory.exceptions as ex (ex.id)}
+															<li class="exception-item">
+																<span class="badge badge-info">
+																	{exceptionSourceLabel(ex.source)}{ex.active
+																		? ''
+																		: ' (historical)'}
+																</span>
+																<code>{ex.key}</code>
+																<span>
+																	Recorded by
+																	<strong>{ex.actor_display_name ?? shortId(ex.actor_id)}</strong>
+																	on {formatDateTime(ex.recorded_ms)}: {ex.reason}
+																</span>
+															</li>
+														{/each}
+													</ul>
+												{/if}
+											</div>
+										{/if}
+									</div>
+								</td>
+							</tr>
+						{/if}
 					{:else}
 						<tr>
 							<td colspan="6" class="text-muted">
@@ -1421,6 +1664,8 @@
 
 	.head-actions {
 		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
 		gap: 0.5rem;
 	}
 
@@ -1619,7 +1864,9 @@
 
 	.rollup-tables {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: 1.25rem;
+		min-width: 0;
 	}
 
 	.link-button {
@@ -1638,5 +1885,53 @@
 
 	.link-button:hover {
 		color: var(--accent-strong);
+	}
+
+	.button-compact {
+		min-height: 2rem;
+		padding: 0.2rem 0.65rem;
+		font-size: 0.8125rem;
+	}
+
+	.detail-expand-row td {
+		background-color: var(--surface-sunken);
+		padding: 1rem;
+	}
+
+	.detail-expand-panel {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 1rem;
+		min-width: 0;
+	}
+
+	.detail-section {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 0.5rem;
+		min-width: 0;
+	}
+
+	.text-cell {
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+
+	.exception-list {
+		display: grid;
+		gap: 0.45rem;
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+
+	.exception-item {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.875rem;
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 </style>
