@@ -68,7 +68,7 @@ mod tests;
 
 pub use alerts::{
     ALERT_EVENTS_INLINE_MAX, ALERTS_PAGE_MAX, AcknowledgeOutcome, AlertEventWrite, AlertTransitionWrite,
-    MonitorStateRecord, MonitorStateWrite, SITE_OFFLINE_MEMBERS_PAGE_MAX, SiteOfflineDeviceRow,
+    DevicePatchSilenceRow, MonitorStateRecord, MonitorStateWrite, SITE_OFFLINE_MEMBERS_PAGE_MAX, SiteOfflineDeviceRow,
     SiteOfflineMemberUpsert, TenantAlertFilter,
 };
 pub use audit::{AuditRecord, ChainHead};

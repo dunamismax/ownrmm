@@ -1032,3 +1032,300 @@ fn al_29_2_al_17_2_f239_seq_prefix_split_holds_later_event_behind_notify_after_a
         database.destroy().await;
     });
 }
+
+#[test]
+fn al_21_wu_99_maintenance_silence_check_stage_1_flapping_and_archive() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = Db::connect(&database.web_url(), 4).await.expect("connect web");
+        let tenant1 = id(&fixture_id(1, 1));
+        let site1 = id(&fixture_id(1, 2));
+        let actor = id(ADMIN);
+
+        // 1. DB CHECK constraint forbids `maintenance_silenced_until` on non-`device_offline` alerts (`AL-21.1`).
+        let sec_alert = new_id(191);
+        let check_err = sqlx::query(
+            "INSERT INTO app.alerts
+                 (id, tenant_id, site_id, kind, severity, dedup_key, state, title, detail,
+                  occurrences, opened_at, last_seen_at, maintenance_silenced_until)
+             VALUES ($1::uuid, $2::uuid, $3::uuid, 'defender_off', 'high', 'defender_off:chk', 'open',
+                     'Defender off', '{}'::jsonb, 1, now(), now(), now() + interval '1 hour')",
+        )
+        .bind(sec_alert.as_str())
+        .bind(tenant1.as_str())
+        .bind(site1.as_str())
+        .execute(&mut admin)
+        .await
+        .expect_err("non-device_offline alert must fail maintenance_silenced_until CHECK");
+        assert_eq!(super::sqlstate(&check_err), "23514");
+
+        // 2. Disable seeded route, add one webhook route, and create a device_offline alert with:
+        //    Episode 1 opened (seq 1, drained), Episode 1 recovered (seq 2, UNDRAINED at t1_rec),
+        //    and Episode 2 reopened (seq 3, notify_after = t2 + 60s, maintenance_silenced_until = t2 + 2h).
+        let seeded_route = id(&fixture_id(1, 0x15));
+        let route_id = new_id(192);
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("lock"), Some(false));
+            assert!(tx.set_alert_route_enabled(&seeded_route, false, T0).await.expect("disable seeded"));
+            tx.create_alert_route(&NewAlertRoute {
+                id: route_id.clone(),
+                name: "ops-wu99".to_owned(),
+                channel: AlertChannel::Webhook,
+                min_severity: AlertSeverity::Warning,
+                enabled: true,
+                config_json: r#"{"url":"https://hooks.example.test/wu99"}"#.to_owned(),
+                secret_sealed: None,
+                updated_ms: T0,
+            })
+            .await
+            .expect("create route");
+            tx.commit().await.expect("commit route");
+        }
+
+        let alert_id = ownrmm_proto::alert::alert_incident_id(&tenant1, &format!("device_offline:site:{site1}"), 1);
+        let t1 = 1_700_000_000_000u64;
+        let t1_rec = t1 + 120_000;
+        let t2 = t1 + 240_000;
+        let t2_coal = t2 + 60_000;
+        let t2_sil = t2 + 7_200_000;
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Open {
+                    alert_id: alert_id.clone(),
+                    device_id: None,
+                    site_id: Some(site1.clone()),
+                    kind: "device_offline".to_owned(),
+                    dedup_key: format!("device_offline:site:{site1}"),
+                    severity: AlertSeverity::Warning,
+                    title: "1 device lost connectivity at site".to_owned(),
+                    detail_json: r#"{"offline_device_count":1}"#.to_owned(),
+                    flapping: false,
+                    flapping_since_ms: None,
+                    notify_due_at_ms: Some(t1),
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant1, &alert_id, 1),
+                    alert_id: alert_id.clone(),
+                    seq: 1,
+                    event_kind: AlertEventKind::Opened,
+                    state_after: AlertState::Open,
+                    severity: AlertSeverity::Warning,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{"offline_device_count":1}"#.to_owned(),
+                    occurred_ms: t1,
+                    notify_eligible: true,
+                    notify_after_ms: Some(t1),
+                }],
+                t1,
+            )
+            .await
+            .expect("open ep1");
+            tx.fanout_alert_deliveries(&alert_id, t1, 5, 100).await.expect("drain ep1 open");
+            tx.commit().await.expect("commit ep1 open");
+        }
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Resolve {
+                    alert_id: alert_id.clone(),
+                    reason: ownrmm_proto::alert::AlertResolvedReason::Recovered,
+                    schedule_notify_at_ms: Some(t1_rec),
+                    clear_notify: false,
+                    delivery_watermark_seq: 1,
+                    opened_or_reopened_seq: 1,
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant1, &alert_id, 2),
+                    alert_id: alert_id.clone(),
+                    seq: 2,
+                    event_kind: AlertEventKind::Recovered,
+                    state_after: AlertState::Resolved,
+                    severity: AlertSeverity::Warning,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{"resolved_reason":"recovered"}"#.to_owned(),
+                    occurred_ms: t1_rec,
+                    notify_eligible: true,
+                    notify_after_ms: None,
+                }],
+                t1_rec,
+            )
+            .await
+            .expect("resolve ep1");
+            tx.commit().await.expect("commit ep1 rec");
+        }
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Reopen {
+                    alert_id: alert_id.clone(),
+                    severity: AlertSeverity::Warning,
+                    title: "1 device lost connectivity at site".to_owned(),
+                    detail_json: r#"{"offline_device_count":1}"#.to_owned(),
+                    flapping: false,
+                    flapping_since_ms: None,
+                    notify_due_at_ms: Some(t2_coal),
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant1, &alert_id, 3),
+                    alert_id: alert_id.clone(),
+                    seq: 3,
+                    event_kind: AlertEventKind::Reopened,
+                    state_after: AlertState::Open,
+                    severity: AlertSeverity::Warning,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{"offline_device_count":1}"#.to_owned(),
+                    occurred_ms: t2,
+                    notify_eligible: true,
+                    notify_after_ms: Some(t2_coal),
+                }],
+                t2,
+            )
+            .await
+            .expect("reopen ep2");
+            let due = tx
+                .update_site_offline_maintenance_silence(&alert_id, Some(t2_sil), Some(t2_coal), 3, t2)
+                .await
+                .expect("set silence");
+            assert_eq!(due, Some(t1_rec), "earlier undrained seq 2 must remain due immediately");
+            tx.commit().await.expect("commit ep2 reopen");
+        }
+
+        // Stage 1 at `t2 + 120s` (past 60s coalesce, inside 2h silence): MUST drain ONLY seq 2,
+        // keep watermark = 2, set notify_due_at = t2_sil, and preserve maintenance_silenced_until = t2_sil!
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            let out = tx.fanout_alert_deliveries(&alert_id, t2 + 120_000, 5, 100).await.expect("fanout mid");
+            assert_eq!(out.queued, 1, "only earlier undrained seq 2 may fan out during silence");
+            tx.commit().await.expect("commit mid");
+        }
+        let state_mid: (i64, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT delivery_watermark_seq,
+                    (extract(epoch FROM notify_due_at) * 1000)::bigint,
+                    (extract(epoch FROM maintenance_silenced_until) * 1000)::bigint
+             FROM app.alerts WHERE id = $1::uuid",
+        )
+        .bind(alert_id.as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("state_mid");
+        assert_eq!(
+            state_mid,
+            (2, Some(i64::try_from(t2_sil).expect("sil")), Some(i64::try_from(t2_sil).expect("sil")))
+        );
+
+        // 3. C-1: Entering flapping (`UpdateActive { flapping: true, schedule_notify_at_ms: Some(t2 + 300_000) }`)
+        //    MUST clear `maintenance_silenced_until = NULL`, pull `notify_due_at` earlier via LEAST, and clear lease!
+        let t_flap = t2 + 300_000;
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::UpdateActive {
+                    alert_id: alert_id.clone(),
+                    severity: AlertSeverity::Warning,
+                    title: None,
+                    detail_json: None,
+                    bump_occurrences: false,
+                    bump_version: true,
+                    flapping: true,
+                    flapping_since_ms: Some(t_flap),
+                    observation_stale: false,
+                    observation_stale_at_ms: None,
+                    schedule_notify_at_ms: Some(t_flap),
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant1, &alert_id, 4),
+                    alert_id: alert_id.clone(),
+                    seq: 4,
+                    event_kind: AlertEventKind::FlappingSuppressed,
+                    state_after: AlertState::Open,
+                    severity: AlertSeverity::Warning,
+                    flapping: true,
+                    suppressed: true,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{"transitions_in_window":4}"#.to_owned(),
+                    occurred_ms: t_flap,
+                    notify_eligible: true,
+                    notify_after_ms: None,
+                }],
+                t_flap,
+            )
+            .await
+            .expect("enter flapping");
+            tx.commit().await.expect("commit flapping");
+        }
+        let state_flap: (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT (extract(epoch FROM notify_due_at) * 1000)::bigint,
+                    (extract(epoch FROM maintenance_silenced_until) * 1000)::bigint
+             FROM app.alerts WHERE id = $1::uuid",
+        )
+        .bind(alert_id.as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("state_flap");
+        assert_eq!(
+            state_flap,
+            (Some(i64::try_from(t_flap).expect("flap")), None),
+            "AL-7.2 flapping must clear maintenance_silenced_until and pull notify_due_at earlier"
+        );
+
+        // 4. `archive_tenant` clears `maintenance_silenced_until = NULL` (`AL-21.6`).
+        sqlx::query(
+            "UPDATE app.alerts SET maintenance_silenced_until = now() + interval '2 hours' WHERE id = $1::uuid",
+        )
+        .bind(alert_id.as_str())
+        .execute(&mut admin)
+        .await
+        .expect("seed silence for archive");
+        sqlx::query(
+            "UPDATE app.audit_chain_heads
+             SET seq = 1, head_hash = decode(repeat('1f', 32), 'hex')
+             WHERE tenant_id = $1::uuid",
+        )
+        .bind(tenant1.as_str())
+        .execute(&mut admin)
+        .await
+        .expect("sync fixture chain head");
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("lock"), Some(false));
+            let _ = tx.archive_tenant(&actor, t_flap + 1_000).await.expect("archive");
+            tx.commit().await.expect("commit archive");
+        }
+        let after_archive: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.alerts WHERE tenant_id = $1::uuid AND maintenance_silenced_until IS NOT NULL",
+        )
+        .bind(tenant1.as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("after_archive");
+        assert_eq!(after_archive, 0, "archive_tenant must clear maintenance_silenced_until");
+
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
+    });
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alerts\n                 SET lease_until = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                     maintenance_silenced_until = CASE WHEN $4 THEN NULL ELSE maintenance_silenced_until END\n                 WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fb8b1e779e370f7fd6b8c2d5989dbcda25fac59d5649b8f17119fae75b70ad6a"
+}

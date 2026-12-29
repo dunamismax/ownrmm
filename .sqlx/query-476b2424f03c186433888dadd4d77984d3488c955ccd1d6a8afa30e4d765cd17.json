@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alerts\n                 SET maintenance_silenced_until = NULL\n                 WHERE tenant_id = $1 AND id = $2 AND maintenance_silenced_until IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "476b2424f03c186433888dadd4d77984d3488c955ccd1d6a8afa30e4d765cd17"
+}

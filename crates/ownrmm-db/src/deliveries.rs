@@ -1290,8 +1290,14 @@ impl TenantTx {
         // Place 13: Alert (FOR NO KEY UPDATE).
         self.held.take(Place::Alert, alert_uuid, Hold::Exclusive)?;
         let alert = sqlx::query!(
-            r#"SELECT a.kind, a.severity, a.delivery_watermark_seq, a.last_event_seq,
-                      (extract(epoch FROM a.notify_due_at) * 1000)::bigint AS "notify_due_at_ms?"
+            r#"SELECT a.kind,
+                      a.severity,
+                      a.state,
+                      a.flapping,
+                      a.delivery_watermark_seq,
+                      a.last_event_seq,
+                      (extract(epoch FROM a.notify_due_at) * 1000)::bigint AS "notify_due_at_ms?",
+                      (extract(epoch FROM a.maintenance_silenced_until) * 1000)::bigint AS "maintenance_silenced_until_ms?"
                FROM app.alerts AS a
                WHERE a.tenant_id = $1 AND a.id = $2
                FOR NO KEY UPDATE"#,
@@ -1306,9 +1312,11 @@ impl TenantTx {
         };
 
         let Some(notify_due_at_ms) = opt_ms(alert.notify_due_at_ms)? else {
-            // Already cleared (e.g., coalesced-away recovery AL-17.2): clear any lingering lease only.
+            // Already cleared (e.g., coalesced-away recovery AL-17.2): clear any lingering lease and silence (`AL-21.4`).
             sqlx::query!(
-                "UPDATE app.alerts SET lease_until = NULL WHERE tenant_id = $1 AND id = $2",
+                "UPDATE app.alerts
+                 SET lease_until = NULL, maintenance_silenced_until = NULL
+                 WHERE tenant_id = $1 AND id = $2",
                 self.tenant,
                 alert_uuid,
             )
@@ -1317,21 +1325,51 @@ impl TenantTx {
             return Ok(AlertFanoutOutcome { skipped_not_due: true, ..AlertFanoutOutcome::default() });
         };
 
+        let silence_applicable = alert.kind == "device_offline" && alert.state != "resolved" && !alert.flapping;
+        let maintenance_silenced_until_ms =
+            if silence_applicable { opt_ms(alert.maintenance_silenced_until_ms)? } else { None };
+
         if notify_due_at_ms > now_ms {
             // PostgreSQL `now()` ran slightly ahead of server `Wall`: back off lease by 5 s without advancing watermark.
+            // Preserve `maintenance_silenced_until` only while the incident is unresolved and non-flapping (`AL-21.4`).
             let skew_lease = convert::ms(now_ms.saturating_add(FANOUT_CLOCK_SKEW_LEASE_MS))?;
+            let clear_silence = !silence_applicable;
             sqlx::query!(
                 "UPDATE app.alerts
-                 SET lease_until = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+                 SET lease_until = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                     maintenance_silenced_until = CASE WHEN $4 THEN NULL ELSE maintenance_silenced_until END
                  WHERE tenant_id = $1 AND id = $2",
                 self.tenant,
                 alert_uuid,
                 skew_lease,
+                clear_silence,
             )
             .execute(&mut *self.tx)
             .await?;
             return Ok(AlertFanoutOutcome { deferred_clock_skew: true, ..AlertFanoutOutcome::default() });
         }
+
+        // Under `AL-21.4` / `AL-29.2`, when an unresolved, non-flapping `device_offline` alert carries
+        // `maintenance_silenced_until`, identify the active episode's latest `opened`/`reopened` event so
+        // earlier undrained events (`seq < active_open_seq`) still drain immediately while `active_open_seq`
+        // waits until `max(ev.notify_after, maintenance_silenced_until)`.
+        let active_open_seq: Option<i64> = if maintenance_silenced_until_ms.is_some() {
+            sqlx::query_scalar!(
+                "SELECT seq
+                 FROM app.alert_events
+                 WHERE tenant_id = $1
+                   AND alert_id = $2
+                   AND event_kind IN ('opened', 'reopened')
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                self.tenant,
+                alert_uuid,
+            )
+            .fetch_optional(&mut *self.tx)
+            .await?
+        } else {
+            None
+        };
 
         // Load up to 65 undrained non-coalesced eligible events WITHOUT filtering on `notify_after <= now_ms`
         // in SQL so strict `seq`-prefix ordering is preserved (`AL-29.2`).
@@ -1376,7 +1414,13 @@ impl TenantTx {
         let mut next_held: Option<(i64, u64)> = None;
         let mut split_idx = events.len();
         for (idx, ev) in events.iter().enumerate() {
-            if let Some(after_ms) = opt_ms(ev.notify_after_ms)?
+            let mut effective_after = opt_ms(ev.notify_after_ms)?;
+            if let (Some(open_seq), Some(sil_ms)) = (active_open_seq, maintenance_silenced_until_ms)
+                && ev.seq == open_seq
+            {
+                effective_after = Some(effective_after.map_or(sil_ms, |a| a.max(sil_ms)));
+            }
+            if let Some(after_ms) = effective_after
                 && after_ms > now_ms
             {
                 next_held = Some((ev.seq, after_ms));
@@ -1473,35 +1517,42 @@ impl TenantTx {
             }
         }
 
-        // Advance `delivery_watermark_seq` and update `notify_due_at` strictly from the `LIMIT 65` split (`AL-29.2`).
+        // Advance `delivery_watermark_seq` and update `notify_due_at` / `maintenance_silenced_until` strictly
+        // from the `LIMIT 65` split (`AL-29.2`, `AL-21.4`).
         if has_more_events {
             let max_seq = due_events.last().map_or(alert.delivery_watermark_seq, |row| row.seq);
+            let clear_silence = !silence_applicable || active_open_seq.is_none_or(|open_seq| max_seq >= open_seq);
             sqlx::query!(
                 "UPDATE app.alerts
                  SET delivery_watermark_seq = GREATEST(delivery_watermark_seq, $3),
                      notify_due_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
-                     lease_until = NULL
+                     lease_until = NULL,
+                     maintenance_silenced_until = CASE WHEN $5 THEN NULL ELSE maintenance_silenced_until END
                  WHERE tenant_id = $1 AND id = $2",
                 self.tenant,
                 alert_uuid,
                 max_seq,
                 now,
+                clear_silence,
             )
             .execute(&mut *self.tx)
             .await?;
         } else if let Some((next_seq, next_after_ms)) = next_held {
             let wm_target = next_seq.saturating_sub(1);
             let next_after = convert::ms(next_after_ms)?;
+            let clear_silence = !silence_applicable || active_open_seq.is_none_or(|open_seq| wm_target >= open_seq);
             sqlx::query!(
                 "UPDATE app.alerts
                  SET delivery_watermark_seq = GREATEST(delivery_watermark_seq, $3),
                      notify_due_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
-                     lease_until = NULL
+                     lease_until = NULL,
+                     maintenance_silenced_until = CASE WHEN $5 THEN NULL ELSE maintenance_silenced_until END
                  WHERE tenant_id = $1 AND id = $2",
                 self.tenant,
                 alert_uuid,
                 wm_target,
                 next_after,
+                clear_silence,
             )
             .execute(&mut *self.tx)
             .await?;
@@ -1510,7 +1561,8 @@ impl TenantTx {
                 "UPDATE app.alerts
                  SET delivery_watermark_seq = GREATEST(delivery_watermark_seq, $3),
                      notify_due_at = NULL,
-                     lease_until = NULL
+                     lease_until = NULL,
+                     maintenance_silenced_until = NULL
                  WHERE tenant_id = $1 AND id = $2",
                 self.tenant,
                 alert_uuid,

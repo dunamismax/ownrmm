@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT seq\n                 FROM app.alert_events\n                 WHERE tenant_id = $1\n                   AND alert_id = $2\n                   AND event_kind IN ('opened', 'reopened')\n                 ORDER BY seq DESC\n                 LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "seq"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cf67bb8fdf5fd3b2346f727033ccaf309f6db317f6a142ad0509a1b079bed078"
+}

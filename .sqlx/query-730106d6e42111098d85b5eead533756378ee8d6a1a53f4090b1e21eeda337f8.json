@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS MATERIALIZED (\n                 SELECT a.id\n                 FROM app.alerts AS a\n                 WHERE a.tenant_id = $1\n                   AND (a.notify_due_at IS NOT NULL OR a.lease_until IS NOT NULL OR a.maintenance_silenced_until IS NOT NULL)\n                 ORDER BY a.id\n                 FOR NO KEY UPDATE OF a\n             )\n             UPDATE app.alerts AS a\n             SET notify_due_at = NULL, lease_until = NULL, maintenance_silenced_until = NULL\n             FROM targets\n             WHERE a.tenant_id = $1 AND a.id = targets.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "730106d6e42111098d85b5eead533756378ee8d6a1a53f4090b1e21eeda337f8"
+}

@@ -581,12 +581,13 @@ impl TenantTx {
             "WITH targets AS MATERIALIZED (
                  SELECT a.id
                  FROM app.alerts AS a
-                 WHERE a.tenant_id = $1 AND (a.notify_due_at IS NOT NULL OR a.lease_until IS NOT NULL)
+                 WHERE a.tenant_id = $1
+                   AND (a.notify_due_at IS NOT NULL OR a.lease_until IS NOT NULL OR a.maintenance_silenced_until IS NOT NULL)
                  ORDER BY a.id
                  FOR NO KEY UPDATE OF a
              )
              UPDATE app.alerts AS a
-             SET notify_due_at = NULL, lease_until = NULL
+             SET notify_due_at = NULL, lease_until = NULL, maintenance_silenced_until = NULL
              FROM targets
              WHERE a.tenant_id = $1 AND a.id = targets.id",
             self.tenant,

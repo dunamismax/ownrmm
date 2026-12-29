@@ -68,6 +68,8 @@ pub struct MonitorStateRecord {
     pub alert_opened_or_reopened_notify_eligible: bool,
     /// Optional `notify_after` (ms) of the active incident's latest `opened`/`reopened` event.
     pub alert_opened_or_reopened_notify_after_ms: Option<u64>,
+    /// Optional planned patch maintenance silence deadline (`app.alerts.maintenance_silenced_until`, `AL-21.4`).
+    pub alert_maintenance_silenced_until_ms: Option<u64>,
     /// Active incident's `observation_stale` flag.
     pub alert_observation_stale: bool,
     /// Active incident's `observation_stale_at` (ms), if any.
@@ -110,6 +112,32 @@ pub struct MonitorStateRecord {
     pub last_owners_digest: Option<String>,
     /// Next stale-expiry deadline (ms), if any.
     pub stale_due_at_ms: Option<u64>,
+}
+
+/// Per-device read-only snapshot used to evaluate `WU-99` / `AL-21.2` planned patch maintenance silencing
+/// during site-grouped `device_offline` reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevicePatchSilenceRow {
+    /// Device identifier.
+    pub device_id: Id,
+    /// Last policy SHA-256 confirmed/reported by the device (`app.devices.reported_policy_sha256`).
+    pub reported_policy_sha256: Option<[u8; 32]>,
+    /// Policy SHA-256 refused by the device, if any (`app.devices.policy_refused_sha256`).
+    pub policy_refused_sha256: Option<[u8; 32]>,
+    /// Current compiled policy SHA-256 (`app.compiled_policies.sha256`).
+    pub compiled_sha256: Option<[u8; 32]>,
+    /// Canonical compiled policy document bytes (loaded only when the device has a candidate `restarting`
+    /// report or `install` `restart_pending` outcome per `AL-21.5`).
+    pub compiled_document: Option<Vec<u8>>,
+    /// Latest stored `patch.report` JSON text (`app.device_patch_reports.report`), without `outcomes`.
+    pub patch_report_json: Option<String>,
+    /// Server receipt timestamp (ms) of the latest stored `patch.report`.
+    pub patch_report_received_ms: Option<u64>,
+    /// `true` iff `app.device_patch_outcomes` contains an `operation = 'install'` row in `state = 'restart_pending'`.
+    pub has_install_restart_pending: bool,
+    /// `true` iff an active non-cancelled operator `kind = 'restart'` job (`granted` or `running`) covers
+    /// `pr.received_at` (`pr.received_at >= j.created_at AND pr.received_at <= j.expires_at`, `AL-21.2`).
+    pub has_running_operator_restart: bool,
 }
 
 /// Write payload for upserting `app.monitor_states` (`MT-130.4`).
@@ -562,6 +590,7 @@ impl TenantTx {
             alert_opened_or_reopened_seq: 0,
             alert_opened_or_reopened_notify_eligible: false,
             alert_opened_or_reopened_notify_after_ms: None,
+            alert_maintenance_silenced_until_ms: None,
             alert_observation_stale: row.alert_observation_stale.unwrap_or(false),
             alert_observation_stale_at_ms: opt_ms(row.alert_observation_stale_at_ms)?,
             last_resolved_alert_id: row.last_resolved_alert_id.map(convert::id),
@@ -667,6 +696,7 @@ impl TenantTx {
             alert_opened_or_reopened_seq: 0,
             alert_opened_or_reopened_notify_eligible: false,
             alert_opened_or_reopened_notify_after_ms: None,
+            alert_maintenance_silenced_until_ms: None,
             alert_observation_stale: row.alert_observation_stale.unwrap_or(false),
             alert_observation_stale_at_ms: opt_ms(row.alert_observation_stale_at_ms)?,
             last_resolved_alert_id: row.last_resolved_alert_id.map(convert::id),
@@ -892,6 +922,7 @@ impl TenantTx {
                          flapping_since = CASE WHEN $8::bigint IS NOT NULL THEN 'epoch'::timestamptz + $8::bigint * interval '1 millisecond' ELSE NULL END,
                          observation_stale = false,
                          observation_stale_at = NULL,
+                         maintenance_silenced_until = NULL,
                          notify_due_at = LEAST(
                              notify_due_at,
                              CASE WHEN $9::bigint IS NOT NULL THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' ELSE NULL END
@@ -973,9 +1004,21 @@ impl TenantTx {
                          flapping_since = CASE WHEN $9::bigint IS NOT NULL THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' ELSE NULL END,
                          observation_stale = $10,
                          observation_stale_at = CASE WHEN $11::bigint IS NOT NULL THEN 'epoch'::timestamptz + $11::bigint * interval '1 millisecond' ELSE NULL END,
+                         maintenance_silenced_until = CASE
+                             WHEN $8 OR $12::bigint IS NOT NULL THEN NULL
+                             ELSE maintenance_silenced_until
+                         END,
                          notify_due_at = CASE
-                             WHEN $12::bigint IS NOT NULL THEN COALESCE(notify_due_at, 'epoch'::timestamptz + $12::bigint * interval '1 millisecond')
+                             WHEN $12::bigint IS NOT NULL THEN LEAST(notify_due_at, 'epoch'::timestamptz + $12::bigint * interval '1 millisecond')
                              ELSE notify_due_at
+                         END,
+                         lease_until = CASE
+                             WHEN $12::bigint IS NOT NULL AND (
+                                 notify_due_at IS NULL
+                                 OR ('epoch'::timestamptz + $12::bigint * interval '1 millisecond') < notify_due_at
+                                 OR ('epoch'::timestamptz + $12::bigint * interval '1 millisecond') <= ('epoch'::timestamptz + $7::bigint * interval '1 millisecond')
+                             ) THEN NULL
+                             ELSE lease_until
                          END,
                          last_event_seq = COALESCE($13, last_event_seq),
                          last_event_id = COALESCE($14, last_event_id),
@@ -1119,6 +1162,7 @@ impl TenantTx {
                          flapping_since = NULL,
                          observation_stale = false,
                          observation_stale_at = NULL,
+                         maintenance_silenced_until = NULL,
                          notify_due_at = CASE
                              WHEN $5 THEN NULL
                              WHEN $6::bigint IS NOT NULL THEN 'epoch'::timestamptz + $6::bigint * interval '1 millisecond'
@@ -1506,6 +1550,7 @@ impl TenantTx {
                       delivery_watermark_seq,
                       observation_stale,
                       (extract(epoch FROM notify_due_at) * 1000)::bigint AS "notify_due_ms?",
+                      (extract(epoch FROM maintenance_silenced_until) * 1000)::bigint AS "maintenance_silenced_ms?",
                       (extract(epoch FROM observation_stale_at) * 1000)::bigint AS "stale_ms?",
                       detail->>'offline_device_count' AS "offline_device_count?"
                FROM app.alerts
@@ -1538,6 +1583,7 @@ impl TenantTx {
         record.alert_last_event_seq = convert::unsigned(row.last_event_seq)?;
         record.alert_delivery_watermark_seq = convert::unsigned(row.delivery_watermark_seq)?;
         record.alert_notify_due_at_ms = opt_ms(row.notify_due_ms)?;
+        record.alert_maintenance_silenced_until_ms = opt_ms(row.maintenance_silenced_ms)?;
         record.alert_observation_stale = row.observation_stale;
         record.alert_observation_stale_at_ms = opt_ms(row.stale_ms)?;
         if let Some(ev) = open_ev {
@@ -1846,6 +1892,222 @@ impl TenantTx {
             .collect::<Result<Vec<_>, Error>>()?;
         let active_ids = active_members.into_iter().map(convert::id).collect();
         Ok((device_rows, active_ids))
+    }
+
+    /// Read-only batch load of `WU-99` / `AL-21.2` patch-maintenance silencing inputs for a bounded chunk
+    /// of offline devices (`AL-21.5`, zero extra row locks).
+    ///
+    /// Skips loading `compiled_policies.document` blobs for devices lacking a candidate `restarting` report
+    /// or `install` `restart_pending` outcome so unplanned site-wide outages transfer zero policy blobs.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Invalid`] for malformed stored hashes or a database error.
+    pub async fn load_device_patch_silence_rows(
+        &mut self,
+        device_ids: &[Id],
+    ) -> Result<Vec<DevicePatchSilenceRow>, Error> {
+        if device_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let uuids: Vec<sqlx::types::Uuid> = device_ids.iter().map(convert::uuid).collect::<Result<_, _>>()?;
+        let rows = sqlx::query!(
+            r#"SELECT d.id AS device_id,
+                      d.reported_policy_sha256,
+                      d.policy_refused_sha256,
+                      c.sha256 AS "compiled_sha256?",
+                      CASE
+                          WHEN pr.id IS NOT NULL AND (
+                              pr.report->'restart'->>'state' = 'restarting'
+                              OR EXISTS (
+                                  SELECT 1
+                                  FROM app.device_patch_outcomes AS o
+                                  WHERE o.tenant_id = d.tenant_id
+                                    AND o.device_id = d.id
+                                    AND o.operation = 'install'
+                                    AND o.state = 'restart_pending'
+                              )
+                          ) THEN c.document
+                          ELSE NULL
+                      END AS "compiled_document?",
+                      pr.report::text AS "patch_report_json?",
+                      round(extract(epoch FROM pr.received_at) * 1000)::bigint AS "patch_report_received_ms?",
+                      EXISTS (
+                          SELECT 1
+                          FROM app.device_patch_outcomes AS o
+                          WHERE o.tenant_id = d.tenant_id
+                            AND o.device_id = d.id
+                            AND o.operation = 'install'
+                            AND o.state = 'restart_pending'
+                      ) AS "has_install_restart_pending!",
+                      (
+                          pr.id IS NOT NULL
+                          AND EXISTS (
+                              SELECT 1
+                              FROM app.jobs AS j
+                              WHERE j.tenant_id = d.tenant_id
+                                AND j.device_id = d.id
+                                AND j.kind = 'restart'
+                                AND j.cancelled_at IS NULL
+                                AND j.state IN ('granted', 'running')
+                                AND pr.received_at >= j.created_at
+                                AND pr.received_at <= j.expires_at
+                          )
+                      ) AS "has_running_operator_restart!"
+               FROM app.devices AS d
+               LEFT JOIN app.compiled_policies AS c
+                 ON c.tenant_id = d.tenant_id AND c.device_id = d.id
+               LEFT JOIN app.device_patch_reports AS pr
+                 ON pr.tenant_id = d.tenant_id AND pr.device_id = d.id
+               WHERE d.tenant_id = $1
+                 AND d.id = ANY($2)
+               ORDER BY d.id ASC"#,
+            self.tenant,
+            &uuids,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        rows.into_iter()
+            .map(|r| {
+                Ok(DevicePatchSilenceRow {
+                    device_id: convert::id(r.device_id),
+                    reported_policy_sha256: r.reported_policy_sha256.as_deref().map(convert::bytes32).transpose()?,
+                    policy_refused_sha256: r.policy_refused_sha256.as_deref().map(convert::bytes32).transpose()?,
+                    compiled_sha256: r.compiled_sha256.as_deref().map(convert::bytes32).transpose()?,
+                    compiled_document: r.compiled_document,
+                    patch_report_json: r.patch_report_json,
+                    patch_report_received_ms: opt_ms(r.patch_report_received_ms)?,
+                    has_install_restart_pending: r.has_install_restart_pending,
+                    has_running_operator_restart: r.has_running_operator_restart,
+                })
+            })
+            .collect()
+    }
+
+    /// Updates `app.alerts.maintenance_silenced_until` and `notify_due_at` for an active, non-flapping
+    /// `device_offline` incident under the already-held `Place::Alert` exclusive lock (`AL-21.4`, `WU-99`).
+    ///
+    /// Returns the resulting `notify_due_at` (ms) on the alert row so callers can wake Stage 1 fan-out
+    /// immediately whenever `due <= now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Invalid`], or a database error.
+    pub async fn update_site_offline_maintenance_silence(
+        &mut self,
+        alert_id: &Id,
+        site_silence_until_ms: Option<u64>,
+        coalesce_floor_ms: Option<u64>,
+        opened_or_reopened_seq: u64,
+        now_ms: u64,
+    ) -> Result<Option<u64>, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let alert_uuid = convert::uuid(alert_id)?;
+        self.held.require_exclusive(Place::Alert, alert_uuid)?;
+
+        let row = sqlx::query!(
+            r#"SELECT kind,
+                      state,
+                      flapping,
+                      delivery_watermark_seq,
+                      (extract(epoch FROM notify_due_at) * 1000)::bigint AS "notify_due_ms?"
+               FROM app.alerts
+               WHERE tenant_id = $1 AND id = $2"#,
+            self.tenant,
+            alert_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .ok_or_else(|| Error::new(ErrorKind::Invalid, "missing site offline incident for maintenance silence"))?;
+
+        let old_due_ms = opt_ms(row.notify_due_ms)?;
+        let live_wm = convert::unsigned(row.delivery_watermark_seq)?;
+        if row.kind != "device_offline"
+            || row.state == "resolved"
+            || row.flapping
+            || opened_or_reopened_seq == 0
+            || live_wm >= opened_or_reopened_seq
+        {
+            sqlx::query!(
+                "UPDATE app.alerts
+                 SET maintenance_silenced_until = NULL
+                 WHERE tenant_id = $1 AND id = $2 AND maintenance_silenced_until IS NOT NULL",
+                self.tenant,
+                alert_uuid,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+            return Ok(old_due_ms);
+        }
+
+        let coalesce_floor_cmp = coalesce_floor_ms.unwrap_or(0);
+        let unsilenced_due = coalesce_floor_ms.unwrap_or(now_ms);
+        let effective_silence = site_silence_until_ms.filter(|&s| s > coalesce_floor_cmp);
+        let silence_i64 = effective_silence.map(convert::ms).transpose()?;
+
+        // Check whether any earlier undrained non-coalesced eligible event sits ahead of `opened_or_reopened_seq`
+        // (`AL-21.4`, `AL-17.2`): if so, never push `notify_due_at` past that earlier event!
+        let open_seq_i64 = convert::ms(opened_or_reopened_seq)?;
+        let earlier_due_ms: Option<i64> = sqlx::query_scalar!(
+            r#"SELECT (extract(epoch FROM coalesce(e.notify_after, e.occurred_at)) * 1000)::bigint AS "due_ms!"
+               FROM app.alert_events AS e
+               WHERE e.tenant_id = $1
+                 AND e.alert_id = $2
+                 AND e.seq > $3
+                 AND e.seq < $4
+                 AND e.notify_eligible = true
+                 AND NOT (
+                     e.event_kind IN ('opened', 'reopened')
+                     AND (
+                         SELECT (b.event_kind = 'recovered' AND b.suppressed AND NOT b.notify_eligible)
+                         FROM app.alert_events AS b
+                         WHERE b.tenant_id = e.tenant_id
+                           AND b.alert_id = e.alert_id
+                           AND b.seq > e.seq
+                           AND b.event_kind IN ('opened', 'reopened', 'recovered', 'resolved')
+                         ORDER BY b.seq ASC
+                         LIMIT 1
+                     ) IS TRUE
+                 )
+               ORDER BY e.seq ASC
+               LIMIT 1"#,
+            self.tenant,
+            alert_uuid,
+            row.delivery_watermark_seq,
+            open_seq_i64,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+
+        let target_due_ms = if let Some(earlier_i64) = earlier_due_ms {
+            let earlier_u64 = convert::unsigned(earlier_i64)?;
+            old_due_ms.map_or(earlier_u64, |old| old.min(earlier_u64))
+        } else {
+            effective_silence.unwrap_or(unsilenced_due)
+        };
+        let target_due_i64 = convert::ms(target_due_ms)?;
+        let clear_lease = target_due_ms <= now_ms || old_due_ms.is_some_and(|old| target_due_ms < old);
+
+        sqlx::query!(
+            "UPDATE app.alerts
+             SET maintenance_silenced_until = CASE
+                     WHEN $3::bigint IS NOT NULL THEN 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+                     ELSE NULL
+                 END,
+                 notify_due_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                 lease_until = CASE WHEN $5 THEN NULL ELSE lease_until END
+             WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            alert_uuid,
+            silence_i64,
+            target_due_i64,
+            clear_lease,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+
+        Ok(Some(target_due_ms))
     }
 
     /// Upserts newly offline devices into `app.site_offline_members` (`Place::SiteOfflineMember`, `AL-17.2`).

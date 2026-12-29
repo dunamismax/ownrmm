@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT a.kind, a.severity, a.delivery_watermark_seq, a.last_event_seq,\n                      (extract(epoch FROM a.notify_due_at) * 1000)::bigint AS \"notify_due_at_ms?\"\n               FROM app.alerts AS a\n               WHERE a.tenant_id = $1 AND a.id = $2\n               FOR NO KEY UPDATE",
+  "query": "SELECT kind,\n                      state,\n                      flapping,\n                      delivery_watermark_seq,\n                      (extract(epoch FROM notify_due_at) * 1000)::bigint AS \"notify_due_ms?\"\n               FROM app.alerts\n               WHERE tenant_id = $1 AND id = $2",
   "describe": {
     "columns": [
       {
@@ -16,17 +16,28 @@
       },
       {
         "ordinal": 1,
-        "name": "severity",
+        "name": "state",
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "alerts",
-            "name": "severity"
+            "name": "state"
           }
         }
       },
       {
         "ordinal": 2,
+        "name": "flapping",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "flapping"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "delivery_watermark_seq",
         "type_info": "Int8",
         "origin": {
@@ -37,19 +48,8 @@
         }
       },
       {
-        "ordinal": 3,
-        "name": "last_event_seq",
-        "type_info": "Int8",
-        "origin": {
-          "Table": {
-            "table": "alerts",
-            "name": "last_event_seq"
-          }
-        }
-      },
-      {
         "ordinal": 4,
-        "name": "notify_due_at_ms?",
+        "name": "notify_due_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       }
@@ -68,5 +68,5 @@
       null
     ]
   },
-  "hash": "a571315d1c574f1530b6f5b7f4bd1b5c615254c2cee2b8a53427605614ba32f2"
+  "hash": "32306c791d99aa442a83978e1ff0a21b587a3be8150a25c2a329c7bb589331bf"
 }

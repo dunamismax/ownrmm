@@ -1,0 +1,103 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.kind,\n                      a.severity,\n                      a.state,\n                      a.flapping,\n                      a.delivery_watermark_seq,\n                      a.last_event_seq,\n                      (extract(epoch FROM a.notify_due_at) * 1000)::bigint AS \"notify_due_at_ms?\",\n                      (extract(epoch FROM a.maintenance_silenced_until) * 1000)::bigint AS \"maintenance_silenced_until_ms?\"\n               FROM app.alerts AS a\n               WHERE a.tenant_id = $1 AND a.id = $2\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "severity",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "severity"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "flapping",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "flapping"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "delivery_watermark_seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "delivery_watermark_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "last_event_seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "last_event_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "notify_due_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "maintenance_silenced_until_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "9d8da00d1394c506a6276b989389dfec291428356ffdb81b269f0051f98add9e"
+}

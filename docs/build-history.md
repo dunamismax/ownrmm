@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Track A · Isolate ConPTY lifecycle in per-terminal terminal-host helper (P4.3b, Q-205, RT-64).**
+
+- Added `RT-64` and updated `RT-34`, `RT-52`, and §11 items 14–15 in `docs/spec/terminal.md` (folding all 3 critical, 6 major, and 5 minor findings from the fresh-context `Q-87` second reading) plus aligned `SI-33` in `docs/spec/signed-intent.md`: every terminal runs `CreatePseudoConsole`, `ResizePseudoConsole`, shell launch, and `ClosePseudoConsole` inside a short-lived `ownrmm-agent.exe terminal-host` helper so Windows reclaims the `conhost.exe` handle leaked on Windows 10 and Server 2019 when the helper exits, without closing unidentified handles or branching by Windows version (`D-9`).
+- Kept terminal I/O pipes connected directly between the agent and `conhost.exe` (`RT-40`), enclosed `host_job` (128 MiB limit) and `shell_job` inside `helper_job` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `SPAWN_LOCK` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, `DETACHED_PROCESS`), preserved linear `TerminalLeave` gating (`SI-117`, zero helpers in signed-script mode), and added `PtyExit::{Exited, Failed}` in `ownrmm-agent-core` so an unexpected helper crash ends cleanly as `Failed` even with a full output buffer.
+- Kept the `65cd622` `kept_by_windows` control in `terminal_tests.rs`, switched `rt_34` (all 7 section-12 end cases) and `rt_52` handle assertions to exact baseline (`after <= before`), added creation-time descendant checks, helper-kill/fast-exit/real-binary tests, pure portable framing tests (`os/terminal_ipc.rs`), and `tests/terminal_host_bin.rs`.
+- Passed the full scoped §4 gate on disposable `UTF8`/`C` PostgreSQL 18 (`cargo fmt --check`, workspace clippy, `cargo test --workspace --locked` 54 suites / 2,973 passed / 0 failed / 14 ignored, `./scripts/check-workspace.sh`, `./scripts/check-windows-agent.sh` across all 4 Windows feature matrices, and `(cd web && pnpm test)` 37 files / 411 passed). Windows CI (`Rust gate (Windows)`) and native Windows 10 / 11 / Server 2019 lab proof remain open before ticking `Before 1.0 · Terminal handles`.
+
 **2026-12-28 · Track O · CI fix: build fresh ownrmm-server and ownrmm-cli before excluded workspace tests in rust-linux.**
 
 - Diagnosed the only failure in CI run `52380503317` (`5c994d4`, 17/18 jobs green including `Rust gate (Linux, server)` in 13m45s and `Rust gate (Windows)`): `cargo test --workspace --exclude ownrmm-server --locked` skipped rebuilding `ownrmm-server`, so `ownrmm-agent-core`'s `tests::real_server::*` spawned a stale `target/debug/ownrmm-server` restored from `actions/cache`.

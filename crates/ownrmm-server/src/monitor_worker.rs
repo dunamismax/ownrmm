@@ -81,6 +81,7 @@ use tokio::time::Instant;
 use crate::entropy::new_id;
 use crate::installs::document_in_force;
 use crate::log::{Log, Value as Logged};
+use crate::patch_silence::{SITE_OFFLINE_PATCH_SILENCE_CHUNK_SIZE, evaluate_device_patch_silence};
 use crate::state::{AppState, Shared};
 
 /// Static watched-service rule entry for `AL-11` (`service_state`, `Q-109`).
@@ -320,8 +321,23 @@ pub(crate) fn canonical_object_json(map: &BTreeMap<String, Value>) -> Result<Str
 }
 
 /// Converts a database [`MonitorStateRecord`] into the pure [`MonitorSnapshot`] consumed by `ownrmm-policy`.
+///
+/// Under `AL-21.4`, when an active, non-flapping incident carries an active `maintenance_silenced_until`
+/// hold for an undrained opening event, projects `max(alert_opened_or_reopened_notify_after_ms,
+/// alert_maintenance_silenced_until_ms)` into `opened_or_reopened_notify_after_ms` so unedited
+/// `ownrmm-policy` computes `coalesced_away` accurately while `MonitorStateRecord` keeps the raw 60 s
+/// `alert_opened_or_reopened_notify_after_ms` intact for `UpdateActive`.
 #[must_use]
 pub(crate) fn snapshot_from_record(record: &MonitorStateRecord) -> MonitorSnapshot {
+    let effective_opened_notify_after_ms = if !record.flapping
+        && record.alert_opened_or_reopened_notify_eligible
+        && record.alert_delivery_watermark_seq < record.alert_opened_or_reopened_seq
+        && let Some(sil_ms) = record.alert_maintenance_silenced_until_ms
+    {
+        Some(record.alert_opened_or_reopened_notify_after_ms.map_or(sil_ms, |a| a.max(sil_ms)))
+    } else {
+        record.alert_opened_or_reopened_notify_after_ms
+    };
     MonitorSnapshot {
         phase: record.phase,
         incident_epoch: record.incident_epoch,
@@ -332,7 +348,7 @@ pub(crate) fn snapshot_from_record(record: &MonitorStateRecord) -> MonitorSnapsh
         notify_due_at_ms: record.alert_notify_due_at_ms,
         opened_or_reopened_seq: record.alert_opened_or_reopened_seq,
         opened_or_reopened_notify_eligible: record.alert_opened_or_reopened_notify_eligible,
-        opened_or_reopened_notify_after_ms: record.alert_opened_or_reopened_notify_after_ms,
+        opened_or_reopened_notify_after_ms: effective_opened_notify_after_ms,
         last_resolved_alert_id: record.last_resolved_alert_id.clone(),
         last_resolved_at_ms: record.last_resolved_at_ms,
         last_resolved_reason: record.last_resolved_reason,
@@ -3668,6 +3684,33 @@ fn detail_json_for_site_offline(mutation: &AlertMutation, fallback: &str) -> Res
     }
 }
 
+/// Evaluates `WU-99` / `AL-21.2`–`AL-21.3` site-grouped maintenance silence across all currently offline
+/// devices in bounded chunks (`<= 16`), short-circuiting immediately on the first unsilenced device (`AL-21.5`).
+async fn compute_site_patch_silence_until(
+    tx: &mut ownrmm_db::TenantTx,
+    offline_devices: &[(Id, u64)],
+    now_ms: u64,
+) -> Result<Option<u64>, ownrmm_db::Error> {
+    if offline_devices.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<Id> = offline_devices.iter().map(|(id, _)| id.clone()).collect();
+    let mut min_end: Option<u64> = None;
+    for chunk in ids.chunks(SITE_OFFLINE_PATCH_SILENCE_CHUNK_SIZE) {
+        let rows = tx.load_device_patch_silence_rows(chunk).await?;
+        if rows.len() != chunk.len() {
+            return Ok(None);
+        }
+        for row in &rows {
+            let Some(end_ms) = evaluate_device_patch_silence(row, now_ms) else {
+                return Ok(None);
+            };
+            min_end = Some(min_end.map_or(end_ms, |cur| cur.min(end_ms)));
+        }
+    }
+    Ok(min_end)
+}
+
 /// Executes one site-offline reconciliation transaction obeying `MT-131.3` lock order:
 /// `Tenant (8, S) -> Site (13, E, FOR NO KEY UPDATE) -> MonitorState (13, E) -> Alert (13, E) -> SiteOfflineMember (13, E)`.
 ///
@@ -3912,6 +3955,100 @@ async fn reconcile_one_offline_site_once(
         return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
     }
 
+    // Planned patch maintenance silencing (`WU-99`, `AL-21.1`–`AL-21.5`): runs strictly after Pass 1 of
+    // `NeedsSecondPassAfterRecovery` and under the already-held `Place::Alert` exclusive lock.
+    let mut wake_fanout = false;
+    match &site_eval.eval.alert_mutation {
+        AlertMutation::Open { alert_id, flapping, .. } | AlertMutation::Reopen { alert_id, flapping, .. } => {
+            if *flapping {
+                wake_fanout = true;
+            } else {
+                let site_silence_until_ms =
+                    match compute_site_patch_silence_until(&mut tx, &site_eval.offline_devices, now_ms).await {
+                        Ok(val) => val,
+                        Err(error) => {
+                            let _ = tx.rollback().await;
+                            state.log.warn(
+                                "site_offline_sweep_failed",
+                                &[("kind", Logged::Text(&format!("{:?}", error.kind())))],
+                            );
+                            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+                        }
+                    };
+                if site_silence_until_ms.is_some() {
+                    let coalesce_floor = Some(now_ms.saturating_add(config.coalesce_ms));
+                    let open_seq = site_eval.eval.next.last_event_seq;
+                    match tx
+                        .update_site_offline_maintenance_silence(
+                            alert_id,
+                            site_silence_until_ms,
+                            coalesce_floor,
+                            open_seq,
+                            now_ms,
+                        )
+                        .await
+                    {
+                        Ok(due) => wake_fanout = due.is_some_and(|ts| ts <= now_ms),
+                        Err(error) => {
+                            let _ = tx.rollback().await;
+                            state.log.warn(
+                                "site_offline_sweep_failed",
+                                &[("kind", Logged::Text(&format!("{:?}", error.kind())))],
+                            );
+                            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+                        }
+                    }
+                }
+            }
+        }
+        AlertMutation::UpdateActive { alert_id, flapping, schedule_notify_at_ms, .. } => {
+            if *flapping || schedule_notify_at_ms.is_some() {
+                wake_fanout = schedule_notify_at_ms.is_some_and(|ts| ts <= now_ms) || *flapping;
+            } else if record.alert_opened_or_reopened_notify_eligible
+                && record.alert_delivery_watermark_seq < record.alert_opened_or_reopened_seq
+            {
+                let site_silence_until_ms =
+                    match compute_site_patch_silence_until(&mut tx, &site_eval.offline_devices, now_ms).await {
+                        Ok(val) => val,
+                        Err(error) => {
+                            let _ = tx.rollback().await;
+                            state.log.warn(
+                                "site_offline_sweep_failed",
+                                &[("kind", Logged::Text(&format!("{:?}", error.kind())))],
+                            );
+                            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+                        }
+                    };
+                if site_silence_until_ms.is_some() || record.alert_maintenance_silenced_until_ms.is_some() {
+                    match tx
+                        .update_site_offline_maintenance_silence(
+                            alert_id,
+                            site_silence_until_ms,
+                            record.alert_opened_or_reopened_notify_after_ms,
+                            record.alert_opened_or_reopened_seq,
+                            now_ms,
+                        )
+                        .await
+                    {
+                        Ok(due) => wake_fanout = due.is_some_and(|ts| ts <= now_ms),
+                        Err(error) => {
+                            let _ = tx.rollback().await;
+                            state.log.warn(
+                                "site_offline_sweep_failed",
+                                &[("kind", Logged::Text(&format!("{:?}", error.kind())))],
+                            );
+                            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+                        }
+                    }
+                }
+            }
+        }
+        AlertMutation::Resolve { schedule_notify_at_ms, clear_notify, .. } => {
+            wake_fanout = !*clear_notify && schedule_notify_at_ms.is_some_and(|ts| ts <= now_ms);
+        }
+        AlertMutation::None => {}
+    }
+
     // Place 13 (SiteOfflineMember, Hold::Exclusive batch — strictly after Alert, at most one batch call per tx).
     if !site_eval.newly_offline.is_empty()
         && let Some(alert_id) = site_eval.eval.next.alert_id.as_ref()
@@ -3982,6 +4119,10 @@ async fn reconcile_one_offline_site_once(
     if let Err(error) = tx.commit().await {
         state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
         return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+    }
+
+    if wake_fanout {
+        state.delivery.request_fanout();
     }
 
     SiteOfflineAttempt::Done(SiteOfflineStep::Updated { opened, resolved })

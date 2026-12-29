@@ -394,6 +394,12 @@ impl Db {
                       AND attname = 'statement' AND NOT attnotnull
                       AND atttypid = 'text'::regtype
                 )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.alerts') AND NOT attisdropped
+                      AND attname = 'maintenance_silenced_until' AND NOT attnotnull
+                      AND atttypid = 'timestamptz'::regtype
+                )
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

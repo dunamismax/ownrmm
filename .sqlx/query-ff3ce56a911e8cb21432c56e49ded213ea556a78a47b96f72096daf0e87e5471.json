@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id AS device_id,\n                      d.reported_policy_sha256,\n                      d.policy_refused_sha256,\n                      c.sha256 AS \"compiled_sha256?\",\n                      CASE\n                          WHEN pr.id IS NOT NULL AND (\n                              pr.report->'restart'->>'state' = 'restarting'\n                              OR EXISTS (\n                                  SELECT 1\n                                  FROM app.device_patch_outcomes AS o\n                                  WHERE o.tenant_id = d.tenant_id\n                                    AND o.device_id = d.id\n                                    AND o.operation = 'install'\n                                    AND o.state = 'restart_pending'\n                              )\n                          ) THEN c.document\n                          ELSE NULL\n                      END AS \"compiled_document?\",\n                      pr.report::text AS \"patch_report_json?\",\n                      round(extract(epoch FROM pr.received_at) * 1000)::bigint AS \"patch_report_received_ms?\",\n                      EXISTS (\n                          SELECT 1\n                          FROM app.device_patch_outcomes AS o\n                          WHERE o.tenant_id = d.tenant_id\n                            AND o.device_id = d.id\n                            AND o.operation = 'install'\n                            AND o.state = 'restart_pending'\n                      ) AS \"has_install_restart_pending!\",\n                      (\n                          pr.id IS NOT NULL\n                          AND EXISTS (\n                              SELECT 1\n                              FROM app.jobs AS j\n                              WHERE j.tenant_id = d.tenant_id\n                                AND j.device_id = d.id\n                                AND j.kind = 'restart'\n                                AND j.cancelled_at IS NULL\n                                AND j.state IN ('granted', 'running')\n                                AND pr.received_at >= j.created_at\n                                AND pr.received_at <= j.expires_at\n                          )\n                      ) AS \"has_running_operator_restart!\"\n               FROM app.devices AS d\n               LEFT JOIN app.compiled_policies AS c\n                 ON c.tenant_id = d.tenant_id AND c.device_id = d.id\n               LEFT JOIN app.device_patch_reports AS pr\n                 ON pr.tenant_id = d.tenant_id AND pr.device_id = d.id\n               WHERE d.tenant_id = $1\n                 AND d.id = ANY($2)\n               ORDER BY d.id ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "reported_policy_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "reported_policy_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "policy_refused_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "policy_refused_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "compiled_sha256?",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "compiled_document?",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "patch_report_json?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "patch_report_received_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "has_install_restart_pending!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "has_running_operator_restart!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "ff3ce56a911e8cb21432c56e49ded213ea556a78a47b96f72096daf0e87e5471"
+}
