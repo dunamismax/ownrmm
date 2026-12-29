@@ -255,6 +255,20 @@ impl MonitorPolicyConfig {
                 stale_after_ms: INVENTORY_STALE_AFTER_MS,
                 recovery_reason: AlertResolvedReason::Recovered,
             },
+            // AL-47.4: BackupMonitorSweeper owns backup report staleness directly (`stale_due_at_ms = None`),
+            // so `StaleMonitorSweeper` never oscillates against it.
+            MonitorKind::BackupStatus => Self {
+                debounce_samples: 1,
+                debounce_ms: 0,
+                recovery_samples: 1,
+                recovery_ms: 0,
+                reopen_window_ms: 3_600_000,
+                flap_window_ms: 7_200_000,
+                flap_enter_transitions: 4,
+                flap_clear_ms: 3_600_000,
+                stale_after_ms: MAX_MONITOR_WINDOW_MS,
+                recovery_reason: AlertResolvedReason::Recovered,
+            },
         }
     }
 
@@ -846,7 +860,11 @@ fn evaluate_monitor_with_coalesce(
                             })
                             && !matches!(
                                 next.last_resolved_reason,
-                                Some(AlertResolvedReason::DeviceRevoked | AlertResolvedReason::TenantArchived)
+                                Some(
+                                    AlertResolvedReason::DeviceRevoked
+                                        | AlertResolvedReason::TenantArchived
+                                        | AlertResolvedReason::MonitorDisabled
+                                )
                             );
 
                         let transition_count =
@@ -1311,6 +1329,128 @@ fn resolve_active_incident(
         clear_notify: coalesced_away,
         delivery_watermark_seq: next.delivery_watermark_seq,
         opened_or_reopened_seq,
+    }
+}
+
+/// Unconditionally closes an active incident (including `acknowledged` or `flapping`) or clears a pending
+/// debounce when a monitor is disabled or no longer applicable (`AL-6.3`, `AL-47.3`, `BK-24.2`).
+///
+/// Emits `AlertEventKind::Resolved` with `AlertResolvedReason::MonitorDisabled` and `notify_eligible = false`,
+/// clears `flapping` and `flap_transitions_ms`, preserves any undrained opening delivery (`clear_notify: false`),
+/// and marks `last_resolved_reason = Some(MonitorDisabled)` so `AL-6.3` never reopens it within `reopen_window_ms`.
+#[must_use]
+pub fn resolve_monitor_disabled(tenant_id: &Id, snapshot: &MonitorSnapshot, now_ms: u64) -> MonitorEvalOutput {
+    let mut next = snapshot.clone();
+    let mut events = Vec::new();
+    match next.phase {
+        MonitorPhase::Healthy => {
+            if next.alert_id.is_none()
+                && !next.flapping
+                && next.stale_due_at_ms.is_none()
+                && next.consecutive_fail == 0
+                && next.consecutive_ok == 0
+            {
+                return MonitorEvalOutput {
+                    outcome: EvalOutcome::NoOpinion,
+                    next,
+                    alert_mutation: AlertMutation::None,
+                    events,
+                };
+            }
+            next.flapping = false;
+            next.flapping_since_ms = None;
+            next.flap_stable_since_ms = None;
+            next.flap_transitions_ms.clear();
+            next.stale_due_at_ms = None;
+            next.consecutive_fail = 0;
+            next.first_fail_at_ms = None;
+            next.consecutive_ok = 0;
+            next.first_ok_at_ms = None;
+            MonitorEvalOutput { outcome: EvalOutcome::Applied, next, alert_mutation: AlertMutation::None, events }
+        }
+        MonitorPhase::Debouncing => {
+            next.phase = MonitorPhase::Healthy;
+            next.consecutive_fail = 0;
+            next.first_fail_at_ms = None;
+            next.consecutive_ok = 0;
+            next.first_ok_at_ms = None;
+            next.flapping = false;
+            next.flapping_since_ms = None;
+            next.flap_stable_since_ms = None;
+            next.flap_transitions_ms.clear();
+            next.stale_due_at_ms = None;
+            MonitorEvalOutput { outcome: EvalOutcome::Applied, next, alert_mutation: AlertMutation::None, events }
+        }
+        MonitorPhase::Open | MonitorPhase::Recovering => {
+            let Some(alert_id) = next.alert_id.clone() else {
+                next.phase = MonitorPhase::Healthy;
+                next.flapping = false;
+                next.flapping_since_ms = None;
+                next.flap_stable_since_ms = None;
+                next.flap_transitions_ms.clear();
+                next.stale_due_at_ms = None;
+                next.consecutive_ok = 0;
+                next.first_ok_at_ms = None;
+                return MonitorEvalOutput {
+                    outcome: EvalOutcome::Applied,
+                    next,
+                    alert_mutation: AlertMutation::None,
+                    events,
+                };
+            };
+            let sev = next.last_severity.unwrap_or(AlertSeverity::Warning);
+            let opened_or_reopened_seq = next.opened_or_reopened_seq;
+            push_event(
+                &mut events,
+                tenant_id,
+                &alert_id,
+                &mut next.last_event_seq,
+                AlertEventKind::Resolved,
+                AlertState::Resolved,
+                sev,
+                false,
+                false,
+                false,
+                None,
+                BTreeMap::from([(
+                    "resolved_reason".to_owned(),
+                    Value::Str(AlertResolvedReason::MonitorDisabled.as_str().to_owned()),
+                )]),
+                now_ms,
+            );
+            next.opened_or_reopened_seq = 0;
+            next.opened_or_reopened_notify_eligible = false;
+            next.opened_or_reopened_notify_after_ms = None;
+            next.phase = MonitorPhase::Healthy;
+            next.alert_id = None;
+            next.alert_state = Some(AlertState::Resolved);
+            next.last_resolved_alert_id = Some(alert_id.clone());
+            next.last_resolved_at_ms = Some(now_ms);
+            next.last_resolved_reason = Some(AlertResolvedReason::MonitorDisabled);
+            next.last_resolved_event_seq = next.last_event_seq;
+            next.consecutive_fail = 0;
+            next.first_fail_at_ms = None;
+            next.consecutive_ok = 0;
+            next.first_ok_at_ms = None;
+            next.flapping = false;
+            next.flapping_since_ms = None;
+            next.flap_stable_since_ms = None;
+            next.flap_transitions_ms.clear();
+            next.observation_stale = false;
+            next.observation_stale_at_ms = None;
+            next.stale_due_at_ms = None;
+            next.last_owners_digest = None;
+
+            let alert_mutation = AlertMutation::Resolve {
+                alert_id,
+                reason: AlertResolvedReason::MonitorDisabled,
+                schedule_notify_at_ms: None,
+                clear_notify: false,
+                delivery_watermark_seq: next.delivery_watermark_seq,
+                opened_or_reopened_seq,
+            };
+            MonitorEvalOutput { outcome: EvalOutcome::Applied, next, alert_mutation, events }
+        }
     }
 }
 

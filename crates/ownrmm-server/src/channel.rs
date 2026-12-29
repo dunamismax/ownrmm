@@ -75,6 +75,7 @@ use ownrmm_proto::update::UPDATE_FEATURE;
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::time::Instant;
 
+use crate::backups::{BackupMonitorEvalTrigger, evaluate_backup_monitor_in_tx};
 use crate::client::ClientKey;
 use crate::entropy::{new_id, random_bytes};
 use crate::listener::{Connection, Pending, Stream};
@@ -4652,28 +4653,90 @@ async fn handle_backup_report(
             return failed(&err);
         }
     }
+    let received_at_ms = state.wall.now_ms();
     let outcome = tx
         .commit_backup_report(&CommitBackupReportInput {
             row_id: &row_id,
             device_id: &ctx.device_id,
             report: &report,
-            received_at_ms: state.wall.now_ms(),
+            received_at_ms,
         })
         .await;
-    if !matches!(outcome, Ok(CommitBackupReportOutcome::Accepted)) {
-        let _ = tx.rollback().await;
-    } else if let Err(err) = tx.commit().await {
-        return failed(&err);
-    }
     match outcome {
-        Ok(CommitBackupReportOutcome::Accepted) => answer(BackupAckStatus::Accepted, None),
-        Ok(CommitBackupReportOutcome::Duplicate) => answer(BackupAckStatus::Duplicate, None),
-        Ok(CommitBackupReportOutcome::DeviceRevoked) => BackupReportStep::CloseRevoked,
+        Ok(CommitBackupReportOutcome::Accepted { site_id, enrolled_at_ms, previous }) => {
+            // BK-25, MT-95: evaluate `backup_status` in the exact same transaction after `DeviceBackupReport`,
+            // reading post-lock `eval_now_ms` so waiting behind a sweep never drops a fresh report (`Q-87 C1`).
+            // Monitor errors map strictly to rollback + `CloseGoingAway` (`1001`), never `InvalidReport` (`Q-87 M5`).
+            let settings = match tx.backup_monitor_settings().await {
+                Ok(settings) => settings,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    state.log.error(
+                        "backup_monitor_database_error",
+                        &[("kind", Logged::Text(&format!("{:?}", err.kind())))],
+                    );
+                    return BackupReportStep::CloseGoingAway;
+                }
+            };
+            let eval_now_ms = state.wall.now_ms().max(received_at_ms);
+            let stored = ownrmm_db::StoredBackupReport { report: report.clone(), received_at_ms };
+            let monitor_res = match evaluate_backup_monitor_in_tx(
+                &mut tx,
+                ctx.scope.tenant(),
+                &ctx.device_id,
+                &site_id,
+                enrolled_at_ms,
+                Some(&stored),
+                settings,
+                eval_now_ms,
+                BackupMonitorEvalTrigger::Report { report_id: report.report_id.clone(), previous },
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    state.log.error(
+                        "backup_monitor_eval_failed",
+                        &[(
+                            "reason",
+                            Logged::Text(match err {
+                                MonitorWorkerError::Database(_) => "database",
+                                MonitorWorkerError::Config(_) => "config",
+                                MonitorWorkerError::Encoding => "encoding",
+                                MonitorWorkerError::Entropy => "entropy",
+                                MonitorWorkerError::Retry => "retry",
+                            }),
+                        )],
+                    );
+                    return BackupReportStep::CloseGoingAway;
+                }
+            };
+            if let Err(err) = tx.commit().await {
+                return failed(&err);
+            }
+            if monitor_res.should_fanout {
+                state.delivery.request_fanout();
+            }
+            answer(BackupAckStatus::Accepted, None)
+        }
+        Ok(CommitBackupReportOutcome::Duplicate) => {
+            let _ = tx.rollback().await;
+            answer(BackupAckStatus::Duplicate, None)
+        }
+        Ok(CommitBackupReportOutcome::DeviceRevoked) => {
+            let _ = tx.rollback().await;
+            BackupReportStep::CloseRevoked
+        }
         Ok(CommitBackupReportOutcome::DeviceAgentRemoved) => {
+            let _ = tx.rollback().await;
             ctx.agent_removed = true;
             BackupReportStep::ErrorNotAllowed
         }
-        Err(err) => failed(&err),
+        Err(err) => {
+            let _ = tx.rollback().await;
+            failed(&err)
+        }
     }
 }
 

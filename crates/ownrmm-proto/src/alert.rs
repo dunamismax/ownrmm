@@ -523,6 +523,8 @@ pub enum MonitorKind {
     DeviceOffline,
     /// Unapproved remote-access or RMM product detected (`AL-43`, `AL-44`, `P2.6`).
     UnapprovedRemoteAccess,
+    /// Duplicati backup health, overdue, staleness, or missing-report alert (`AL-47`, `BK-18`–`BK-28`, `P4.2`).
+    BackupStatus,
 }
 
 impl MonitorKind {
@@ -544,6 +546,7 @@ impl MonitorKind {
             Self::SecureBoot2023Missing => "secure_boot_2023_missing",
             Self::DeviceOffline => "device_offline",
             Self::UnapprovedRemoteAccess => "unapproved_remote_access",
+            Self::BackupStatus => "backup_status",
         }
     }
 
@@ -565,6 +568,7 @@ impl MonitorKind {
             "secure_boot_2023_missing" => Some(Self::SecureBoot2023Missing),
             "device_offline" => Some(Self::DeviceOffline),
             "unapproved_remote_access" => Some(Self::UnapprovedRemoteAccess),
+            "backup_status" => Some(Self::BackupStatus),
             _ => None,
         }
     }
@@ -618,6 +622,8 @@ pub enum AlertKind {
     UnapprovedRemoteAccess,
     /// The server stopped a schedule or a triggered remediation (`AL-45`, `MT-89`, `P2.7b`).
     RuleStopped,
+    /// Duplicati backup health, overdue, staleness, or missing-report alert (`AL-47`, `BK-18`–`BK-28`, `P4.2`).
+    BackupStatus,
 }
 
 impl AlertKind {
@@ -645,6 +651,7 @@ impl AlertKind {
             Self::AgentRemoved => "agent_removed",
             Self::UnapprovedRemoteAccess => "unapproved_remote_access",
             Self::RuleStopped => "rule_stopped",
+            Self::BackupStatus => "backup_status",
         }
     }
 
@@ -672,6 +679,7 @@ impl AlertKind {
             "agent_removed" => Some(Self::AgentRemoved),
             "unapproved_remote_access" => Some(Self::UnapprovedRemoteAccess),
             "rule_stopped" => Some(Self::RuleStopped),
+            "backup_status" => Some(Self::BackupStatus),
             _ => None,
         }
     }
@@ -694,6 +702,7 @@ impl From<MonitorKind> for AlertKind {
             MonitorKind::SecureBoot2023Missing => Self::SecureBoot2023Missing,
             MonitorKind::DeviceOffline => Self::DeviceOffline,
             MonitorKind::UnapprovedRemoteAccess => Self::UnapprovedRemoteAccess,
+            MonitorKind::BackupStatus => Self::BackupStatus,
         }
     }
 }

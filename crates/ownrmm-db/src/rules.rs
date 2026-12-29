@@ -895,7 +895,8 @@ const fn sets_off_rules(kind: AlertKind) -> bool {
         | AlertKind::PolicyCompileLimit
         | AlertKind::DeviceJournalFull
         | AlertKind::JobSecretUnreadable
-        | AlertKind::UnapprovedRemoteAccess => true,
+        | AlertKind::UnapprovedRemoteAccess
+        | AlertKind::BackupStatus => true,
     }
 }
 

@@ -292,6 +292,25 @@ pub async fn due_alert_delivery_attempts(db: &Db, limit: u32) -> Result<Vec<Clai
     Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
 }
 
+/// MT-35, MT-304.3: returns up to `limit` (clamped `0..=100`) active non-archived tenant IDs for the
+/// periodic `BackupMonitorSweeper` pass, skipping `'off'` tenants with no open `backup_status` monitors.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn backup_sweep_tenants(db: &Db, after_id: Option<&Id>, limit: u32) -> Result<Vec<Id>, Error> {
+    let after_uuid = after_id.map(convert::uuid).transpose()?;
+    let lim = i32::try_from(limit.min(100)).unwrap_or(100);
+    let rows = sqlx::query_scalar!(
+        r#"SELECT tenant_id AS "tenant_id!" FROM app.x_backup_sweep_tenants($1, $2)"#,
+        after_uuid,
+        lim,
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    Ok(rows.into_iter().map(convert::id).collect())
+}
+
 /// MT-41, MT-132.2: claims up to `limit` (clamped `0..=500`) non-archived sites with pending device-offline
 /// drops, recoveries, or zero-member/flapping reconciliation.
 ///
@@ -1592,6 +1611,62 @@ impl PlatformTx {
         // Record `sa_view_uses` strictly after active `super_admin`, scope, and cap checks pass (`MT-94`).
         self.held.take(Place::SaViewUse, session_uuid, Hold::Exclusive)?;
         self.note_view_use(view, "patch_compliance", now_ms).await?;
+
+        Ok(SaPatchComplianceScope::Ready(rows.into_iter().map(convert::id).collect()))
+    }
+
+    /// MT-44, MT-94, MT-95, MT-306: resolves active (non-archived) tenant scope for a `super_admin`
+    /// fleet backup summary or device drilldown view via `app.x_sa_active_tenant_scope` and records
+    /// `sa_view_uses` (`view = "backups"`) + `super_admin.view` in the same transaction strictly after
+    /// active `super_admin`, scope (`P0002`), and tenant-cap checks pass.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Denied`] when not an active `super_admin`, or another DB error.
+    pub async fn sa_backup_scope(
+        &mut self,
+        view: &SuperAdminView,
+        tenant_id: Option<&Id>,
+        site_id: Option<&Id>,
+        max_tenants: usize,
+        now_ms: u64,
+    ) -> Result<SaPatchComplianceScope, Error> {
+        let operator_uuid = convert::uuid(&view.operator)?;
+        let session_uuid = convert::uuid(&view.session)?;
+        self.held.require_exclusive(Place::Operator, operator_uuid)?;
+        self.held.require_exclusive(Place::Session, session_uuid)?;
+
+        let tenant_uuid = tenant_id.map(convert::uuid).transpose()?;
+        let site_uuid = site_id.map(convert::uuid).transpose()?;
+        let probe_limit = i32::try_from(max_tenants.saturating_add(1).min(501)).unwrap_or(501);
+
+        let rows = match sqlx::query_scalar!(
+            r#"SELECT tenant_id AS "tenant_id!"
+               FROM app.x_sa_active_tenant_scope($1, $2, $3, $4)"#,
+            operator_uuid,
+            tenant_uuid,
+            site_uuid,
+            probe_limit,
+        )
+        .fetch_all(&mut *self.tx)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                let mapped = Error::from(err);
+                if mapped.sqlstate() == Some("P0002") {
+                    return Ok(SaPatchComplianceScope::NotFound);
+                }
+                return Err(mapped);
+            }
+        };
+
+        if rows.len() > max_tenants {
+            return Ok(SaPatchComplianceScope::TooManyTenants);
+        }
+
+        self.held.take(Place::SaViewUse, session_uuid, Hold::Exclusive)?;
+        self.note_view_use(view, "backups", now_ms).await?;
 
         Ok(SaPatchComplianceScope::Ready(rows.into_iter().map(convert::id).collect()))
     }

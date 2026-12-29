@@ -74,7 +74,13 @@ pub use alerts::{
 };
 pub use audit::{AuditRecord, ChainHead};
 pub use authority::{Hold, LockedSession, Renewable};
-pub use backup::{CommitBackupReportInput, CommitBackupReportOutcome, StoredBackupReport};
+pub use backup::{
+    BACKUP_DEVICES_PAGE, BACKUP_DEVICES_PAGE_MAX, BACKUP_MAX_TENANTS, BACKUP_SUMMARY_SITES_MAX,
+    BACKUP_SWEEP_DEVICES_PAGE, BackupSweepDeviceRow, CommitBackupReportInput, CommitBackupReportOutcome,
+    DeviceBackupAlertRow, DeviceBackupDetailSnapshot, LockedBackupMonitorDevice, StoredBackupReport,
+    TenantBackupDeviceRow, TenantBackupSettings, TenantBackupSnapshot, UpdateTenantBackupSettingsInput,
+    UpdatedTenantBackupSettings,
+};
 pub use compliance::{
     COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, ComplianceDeviceRow, ComplianceDevicesQuery,
     ComplianceDiffRow, ComplianceSiteRollupRow, ComplianceSummaryRows, DefenderExportDiffRow,

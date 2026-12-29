@@ -681,10 +681,10 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         assert_eq!(ask("GET", "/api/v1/tenants/not-a-uuid".to_owned(), Some(cookie)).await.0, 404);
 
         // Nothing the walk did changed anything: beside the fixtures' two tenants, the platform's chain holds
-        // sign-ins, the ten sign-outs that ended each walk, and the ten `super_admin.view` entries from
+        // sign-ins, the ten sign-outs that ended each walk, and the twelve `super_admin.view` entries from
         // `GET /api/v1/tenants`, `GET /api/v1/fleet/devices`, `GET /api/v1/fleet/compliance/defender`,
-        // `GET /api/v1/fleet/alerts`, and `GET /api/v1/patch-compliance/*` (once each per `super_admin` session),
-        // and tenant A's holds its first entry alone.
+        // `GET /api/v1/fleet/alerts`, `GET /api/v1/patch-compliance/*`, and `GET /api/v1/backups/*`
+        // (once each per `super_admin` session), and tenant A's holds its first entry alone.
         let platform = world.platform_audit().await;
         let platform = actions(&platform);
         let other: Vec<_> = platform
@@ -692,7 +692,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             .filter(|action| !action.starts_with("operator.sign_") && **action != "super_admin.view")
             .collect();
         assert_eq!(other, [&"tenant.create", &"tenant.create"]);
-        assert_eq!(platform.iter().filter(|action| **action == "super_admin.view").count(), 10);
+        assert_eq!(platform.iter().filter(|action| **action == "super_admin.view").count(), 12);
         assert_eq!(platform.iter().filter(|action| **action == "operator.sign_out").count(), 10);
         assert_eq!(actions(&world.tenant_audit(&cast.tenant_a, &cast.admin).await), ["tenant.create"]);
         owned.stop().await;
@@ -2087,7 +2087,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 188] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 195] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2229,6 +2229,13 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/compliance/defender/export"),
                 (Verb::Get, "/api/v1/fleet/inventory/export"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/inventory/export"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/backup"),
+                (Verb::Get, "/api/v1/backups/summary"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/backups/summary"),
+                (Verb::Get, "/api/v1/backups/devices"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/backups/devices"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/backups/settings"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/backups/settings"),
                 (Verb::Get, "/api/v1/fleet/alerts"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/alerts"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/alerts/{alert_id}"),
@@ -10191,6 +10198,137 @@ mod integration {
             assert_eq!((bad_q.status, error_code(&bad_q).as_str()), (400, "bad_request"));
             let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
             assert!(p.is_empty() && t.is_empty(), "invalid PUTs must write 0 audit entries");
+        }
+
+        // --- Routes: Backup monitors, device detail, fleet/tenant views, and settings (BK-18..BK-28, MT-305..MT-309) ---
+        {
+            let device_id = {
+                let cookie = world.session(admin_account).await;
+                let list = world
+                    .call(
+                        "GET",
+                        &format!("/api/v1/tenants/{}/devices?include_revoked=true", cast.tenant_a),
+                        Some(&cookie),
+                        None,
+                    )
+                    .await;
+                assert_eq!(list.status, 200, "list devices for backup walk: {}", list.text());
+                let page: ownrmm_proto::api::Page<ownrmm_proto::api::DeviceSummary> =
+                    serde_json::from_slice(&list.body).expect("DeviceSummary page");
+                if let Some(first) = page.items.first() {
+                    first.id.clone()
+                } else {
+                    let (dev, _) =
+                        super::channel::enroll_device(world, &cookie, &cast.tenant_a, "BackupWalkSite", 249).await;
+                    dev
+                }
+            };
+            audit.sync(world, &cast.tenant_a, admin_account).await;
+
+            // 1. Fleet backup routes (`Access::Session`, hourly `super_admin.view` with `view = "backups"`).
+            for tmpl in ["/api/v1/backups/summary", "/api/v1/backups/devices"] {
+                let verb = Verb::Get;
+                let _ = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                assert_unauth(&world.call("GET", tmpl, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in members.iter_mut() {
+                    for proof in all_proofs {
+                        let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                        let r = world.call("GET", tmpl, Some(&s), None).await;
+                        let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        assert!(t.is_empty(), "fleet backup read never audits in tenant chain");
+                        assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                        if m.is_super_admin {
+                            if !p.is_empty() {
+                                assert_eq!(actions(&p), ["super_admin.view"]);
+                                assert_eq!(detail_str(&p[0], "view"), Some("backups"));
+                            }
+                        } else {
+                            assert!(p.is_empty(), "non-super_admin fleet backup read writes 0 platform audits");
+                        }
+                    }
+                }
+            }
+
+            // 2. Tenant-scoped read-only backup routes (`Action::SeeDevices`, all 4 roles including `auditor`).
+            let tenant_reads = [
+                (
+                    "/api/v1/tenants/{tenant_id}/devices/{device_id}/backup",
+                    format!("/api/v1/tenants/{}/devices/{}/backup", cast.tenant_a, device_id),
+                ),
+                (
+                    "/api/v1/tenants/{tenant_id}/backups/summary",
+                    format!("/api/v1/tenants/{}/backups/summary", cast.tenant_a),
+                ),
+                (
+                    "/api/v1/tenants/{tenant_id}/backups/devices",
+                    format!("/api/v1/tenants/{}/backups/devices", cast.tenant_a),
+                ),
+                (
+                    "/api/v1/tenants/{tenant_id}/backups/settings",
+                    format!("/api/v1/tenants/{}/backups/settings", cast.tenant_a),
+                ),
+            ];
+            for (tmpl, url) in tenant_reads {
+                let verb = Verb::Get;
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                assert_unauth(&world.call("GET", &url, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in members.iter_mut() {
+                    for proof in all_proofs {
+                        let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                        let r = world.call("GET", &url, Some(&s), None).await;
+                        let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                        match gate_expect(access, m, proof) {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. PUT /api/v1/tenants/{tenant_id}/backups/settings (`Action::ManageTenantObjects`, no step-up).
+            let (verb, tmpl) = (Verb::Put, "/api/v1/tenants/{tenant_id}/backups/settings");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let settings_url = format!("/api/v1/tenants/{}/backups/settings", cast.tenant_a);
+            let body_a = r#"{"mode":"required","overdue_after_hours":24,"report_stale_after_hours":3,"transient_after_hours":6,"no_report_grace_hours":2}"#;
+            let body_b = r#"{"mode":"detected","overdue_after_hours":36,"report_stale_after_hours":3,"transient_after_hours":6,"no_report_grace_hours":3}"#;
+            assert_unauth(&world.call("PUT", &settings_url, None, Some(body_a)).await, verb, tmpl);
+            let mut toggle = false;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    let body = if toggle { body_b } else { body_a };
+                    let r = world.call("PUT", &settings_url, Some(&s), Some(body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            assert_eq!(actions(&t), ["tenant.backup_settings_update"]);
+                            assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                            toggle = !toggle;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
         }
     }
 }

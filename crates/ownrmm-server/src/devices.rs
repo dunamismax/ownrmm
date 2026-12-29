@@ -34,6 +34,7 @@ use ownrmm_proto::uninstall::{AgentUninstall, UNINSTALL_FEATURE, UninstallHistor
 use crate::access::{Cleared, Granted};
 use crate::alerts::{decode_cursor_param, parse_limit};
 use crate::authz::{Action, Facts};
+use crate::backups::device_backup_summary_from_snapshot;
 use crate::entropy::new_id;
 use crate::remote_access::device_remote_access_summary;
 use crate::respond::{self, Refusal, SigningProblem};
@@ -171,6 +172,7 @@ pub(crate) fn device_info(detail: DeviceDetail) -> Result<DeviceInfo, Refusal> {
         agent_removal: detail.agent_removal,
         pending_uninstall_request: detail.pending_uninstall_request,
         remote_access: None,
+        backup: None,
     })
 }
 
@@ -228,6 +230,9 @@ pub(crate) async fn read_device(state: &Shared, cleared: &Cleared, device_id: &I
         let is_there = !reading.tenant_archived && info.revoked_ms.is_none() && info.agent_removed_ms.is_none();
         let may_start = is_there && reading.could(Action::StartRustDesk);
         info.remote_access = Some(device_remote_access_summary(&obs, tenant_relay, may_start, state.wall.now_ms()));
+    }
+    if let Some(backup_snap) = reading.tx.load_device_backup_detail(device_id).await.map_err(failed)? {
+        info.backup = Some(device_backup_summary_from_snapshot(&backup_snap, state.wall.now_ms()));
     }
     Ok(info)
 }

@@ -1475,6 +1475,40 @@ impl TenantTx {
             .ok_or_else(|| Error::new(ErrorKind::Invalid, "seeded monitor_states row disappeared"))
     }
 
+    /// Updates ONLY `last_detail` and `updated_at` on an already-locked `app.monitor_states` row (`BK-24.4`, `AL-47`).
+    ///
+    /// Leaves `phase`, `alert_id`, `last_observed_at`, `last_observation_key`, `flapping`, and `stale_due_at`
+    /// completely untouched so transient tracker metadata (`seen_jobs`, `transient_since_ms`, `fingerprint`)
+    /// persists cleanly across `NoOpinion` and healthy-with-transient reports.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] or a database error.
+    pub async fn save_monitor_tracker_detail(
+        &mut self,
+        monitor_id: &Id,
+        last_detail_json: &str,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let id_uuid = convert::uuid(monitor_id)?;
+        self.held.require_exclusive(Place::MonitorState, id_uuid)?;
+        let now = convert::ms(now_ms)?;
+        sqlx::query!(
+            "UPDATE app.monitor_states
+             SET last_detail = $3::text::jsonb,
+                 updated_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
+             WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            id_uuid,
+            last_detail_json,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     /// Refresh a locked service watch's active incident, or its last resolved incident if
     /// considering a reopen (MT-131.3, AL-11). Both ordinary and daily readings need this
     /// before using the incident. An acknowledgement can change it under the monitor lock.

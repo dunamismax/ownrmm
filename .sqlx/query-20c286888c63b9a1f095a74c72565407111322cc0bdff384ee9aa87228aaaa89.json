@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.monitor_states\n             SET last_detail = $3::text::jsonb,\n                 updated_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "20c286888c63b9a1f095a74c72565407111322cc0bdff384ee9aa87228aaaa89"
+}

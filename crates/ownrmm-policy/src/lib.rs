@@ -9,6 +9,7 @@ use ownrmm_proto::DecodeError;
 use ownrmm_proto::policy::{PolicyLevel, ProvenanceSource};
 
 pub mod applicability;
+pub mod backup;
 pub mod compliance;
 pub mod decisions;
 pub mod defender;
@@ -33,6 +34,16 @@ pub use applicability::{
     CAP_DEFENDER_MODERN, CAP_SECURITY_CENTER2, DefenderApplicability, DeviceProfile, NotApplicableReason,
     WINDOWS_10_1903_BUILD, WINDOWS_1809_BUILD, WMI_PARAM_ASR_RULE_EXCLUSIONS, WMI_PARAM_ASR_RULE_EXCLUSIONS_ID,
     WindowsRole, evaluate_defender_applicability,
+};
+pub use backup::{
+    BACKUP_DEFAULT_MODE, BACKUP_DEFAULT_NO_REPORT_GRACE_HOURS, BACKUP_DEFAULT_OVERDUE_AFTER_HOURS,
+    BACKUP_DEFAULT_REPORT_STALE_AFTER_HOURS, BACKUP_DEFAULT_TRANSIENT_AFTER_HOURS, BACKUP_FUTURE_SKEW_TOLERANCE_MS,
+    BACKUP_HOUR_MS, BACKUP_NO_REPORT_GRACE_HOURS_MAX, BACKUP_NO_REPORT_GRACE_HOURS_MIN, BACKUP_OVERDUE_HOURS_MAX,
+    BACKUP_OVERDUE_HOURS_MIN, BACKUP_STALE_HOURS_MAX, BACKUP_STALE_HOURS_MIN, BACKUP_TRANSIENT_HOURS_MAX,
+    BACKUP_TRANSIENT_HOURS_MIN, BackupAlertAction, BackupInstallationKey, BackupJobKey, BackupMonitorSettings,
+    BackupReportInput, BackupSummaryAccumulator, BackupTrackerState, DeviceBackupEvalInput, DeviceTimeAge,
+    EvaluatedDeviceBackup, TrackedSeenJob, backup_device_sort_key, backup_monitor_dedup_key, device_time_age,
+    evaluate_device_backup, report_since_made_ms,
 };
 pub use compliance::{
     DEFENDER_DEFAULT_DRIFT_INTERVAL_MINUTES, DEFENDER_FUTURE_SKEW_TOLERANCE_MS, DEFENDER_STALE_MS_PER_DRIFT_MINUTE,
@@ -78,7 +89,7 @@ pub use monitor::{
     evaluate_defender_server_undeclared, evaluate_defender_signature_age, evaluate_defender_tamper_protection,
     evaluate_defender_unauthorized_exclusions, evaluate_disk_space, evaluate_event_log_matches, evaluate_monitor,
     evaluate_pending_reboot, evaluate_secure_boot_2023, evaluate_service_state, evaluate_site_offline,
-    evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
+    evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid, resolve_monitor_disabled,
 };
 pub use patch_compliance::{
     BEHIND_FALLBACK_TARGET_DAYS, DEFAULT_CRITICAL_TARGET_DAYS, DEFAULT_IMPORTANT_TARGET_DAYS, DevicePatchState,

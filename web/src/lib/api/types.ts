@@ -861,7 +861,11 @@ pending_uninstall_request?: DeviceUninstallRequestInfo | null,
 /**
  * Latest bounded remote-access and RustDesk relay observation for this device, or `null` (`MT-145.3`, `P2.6`, `P4.1a`).
  */
-remote_access?: DeviceRemoteAccessSummary | null, };
+remote_access?: DeviceRemoteAccessSummary | null, 
+/**
+ * Latest evaluated Duplicati backup summary for this device (`MT-305.4`, `BK-18`–`BK-28`, `P4.2`).
+ */
+backup?: DeviceBackupSummary | null, };
 
 export type TenantSummary = { 
 /**
@@ -6147,9 +6151,9 @@ export type AlertResolvedReason = "recovered" | "device_revoked" | "tenant_archi
 
 export type AlertActorKind = "system" | "operator" | "device" | "rule";
 
-export type MonitorKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "defender_server_undeclared" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "unapproved_remote_access";
+export type MonitorKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "defender_server_undeclared" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "unapproved_remote_access" | "backup_status";
 
-export type AlertKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "defender_server_undeclared" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "duplicate_identity" | "policy_compile_limit" | "device_journal_full" | "job_secret_unreadable" | "agent_removed" | "unapproved_remote_access" | "rule_stopped";
+export type AlertKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "defender_server_undeclared" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "duplicate_identity" | "policy_compile_limit" | "device_journal_full" | "job_secret_unreadable" | "agent_removed" | "unapproved_remote_access" | "rule_stopped" | "backup_status";
 
 export type AlertStatusCounts = { 
 /**
@@ -8776,3 +8780,627 @@ outcomes_total: number,
  * `true` when `outcomes_total > recent_outcomes.len()`.
  */
 outcomes_truncated: boolean, };
+
+export type BackupState = "found" | "not_found" | "unavailable";
+
+export type BackupPlace = "program_data" | "system_profile" | "user_local" | "user_roaming";
+
+export type BackupUnknown = "access_denied" | "untrusted_place" | "busy" | "damaged" | "too_large" | "unsupported_version" | "unavailable" | "result_missing" | "not_finished" | "elsewhere" | "shared" | "not_understood" | "time_in_future";
+
+export type BackupOutcome = "success" | "warning" | "error" | "failed" | "interrupted" | "never" | "unknown";
+
+export type BackupErrorCategory = "encryption" | "storage_space" | "authentication" | "locked_or_busy" | "remote_missing_or_corrupt" | "local_database" | "cancelled_or_timeout" | "network" | "source_or_permission" | "configuration" | "other";
+
+export type BackupMonitorMode = "off" | "detected" | "required";
+
+export type BackupRecoveryStatus = "untested" | "verified";
+
+export type BackupScopeLabel = "machine" | "user";
+
+export type BackupJobHealth = "failed" | "error" | "interrupted" | "unknown" | "overdue" | "stuck_running" | "stuck_busy" | "in_progress" | "busy" | "never_ran" | "warning" | "healthy";
+
+export type BackupDeviceHealth = "failed" | "overdue" | "degraded" | "stale" | "unavailable" | "not_found" | "no_report" | "in_progress" | "healthy";
+
+export type BackupMonitorSettingsResponse = { 
+/**
+ * Active monitoring mode (`off`, `detected`, or `required`).
+ */
+mode: BackupMonitorMode, 
+/**
+ * Hours after last completed backup before a job flips to `overdue` (`1..=720`, default `36`).
+ */
+overdue_after_hours: number, 
+/**
+ * Hours after server `received_at` before a report flips to `stale` (`1..=168`, default `3`).
+ */
+report_stale_after_hours: number, 
+/**
+ * Hours before sustained `not_finished` or `busy` alerts (`1..=72`, default `6`).
+ */
+transient_after_hours: number, 
+/**
+ * Hours after device enrollment before `required` mode alerts on `no_report` (`1..=168`, default `3`).
+ */
+no_report_grace_hours: number, 
+/**
+ * Server timestamp (ms) of the last backup settings update, or `null` if never changed from defaults.
+ */
+updated_ms: number | null, };
+
+export type UpdateBackupMonitorSettingsRequest = { 
+/**
+ * Active monitoring mode (`off`, `detected`, or `required`).
+ */
+mode: BackupMonitorMode, 
+/**
+ * Hours after last completed backup before a job flips to `overdue` (`1..=720`).
+ */
+overdue_after_hours: number, 
+/**
+ * Hours after server `received_at` before a report flips to `stale` (`1..=168`).
+ */
+report_stale_after_hours: number, 
+/**
+ * Hours before sustained `not_finished` or `busy` alerts (`1..=72`).
+ */
+transient_after_hours: number, 
+/**
+ * Hours after device enrollment before `required` mode alerts on `no_report` (`1..=168`).
+ */
+no_report_grace_hours: number, };
+
+export type EvaluatedBackupJob = { 
+/**
+ * Duplicati's stable local integer ID (`Backup.ID`).
+ */
+job_id: number, 
+/**
+ * Evaluated job health (`BK-21`).
+ */
+health: BackupJobHealth, 
+/**
+ * Raw outcome from Duplicati (`BK-9`).
+ */
+outcome: BackupOutcome, 
+/**
+ * Effective unknown reason when applicable (`time_in_future`, `not_understood`, etc., `BK-18` item 11).
+ */
+reason: BackupUnknown | null, 
+/**
+ * Safe age in milliseconds since `last_completed_ms`, or `null` if none / future (`BK-20`).
+ */
+last_completed_age_ms: number | null, 
+/**
+ * Derived server-timeline reference timestamp (`now_ms - last_completed_age_ms`), or `null` (`BK-20.4`).
+ */
+estimated_last_completed_ms: number | null, 
+/**
+ * Safe age in milliseconds since `last_run.started_ms`, or `null` (`BK-20`).
+ */
+last_run_started_age_ms: number | null, 
+/**
+ * Derived server-timeline reference timestamp (`now_ms - last_run_started_age_ms`), or `null`.
+ */
+estimated_last_run_started_ms: number | null, 
+/**
+ * Safe age in milliseconds since `last_run.ended_ms`, or `null` (`BK-20`).
+ */
+last_run_ended_age_ms: number | null, 
+/**
+ * Derived server-timeline reference timestamp (`now_ms - last_run_ended_age_ms`), or `null`.
+ */
+estimated_last_run_ended_ms: number | null, 
+/**
+ * Run duration reported by Duplicati in milliseconds, or `null`.
+ */
+duration_ms: number | null, 
+/**
+ * Fixed error category classified locally on the agent (`BK-13`), or `null`.
+ */
+last_error_category: BackupErrorCategory | null, 
+/**
+ * Safe age in milliseconds since `last_error.at_ms`, or `null` (`BK-20`).
+ */
+last_error_age_ms: number | null, 
+/**
+ * Derived server-timeline reference timestamp (`now_ms - last_error_age_ms`), or `null`.
+ */
+estimated_last_error_ms: number | null, 
+/**
+ * `true` iff `last_completed_age_ms >= overdue_after_ms` (`BK-21.2`).
+ */
+is_overdue: boolean, 
+/**
+ * Explicit recovery verification status (`"untested"` unless a restore is verified, `BK-28`).
+ */
+recovery_status: BackupRecoveryStatus, };
+
+export type EvaluatedBackupInstallation = { 
+/**
+ * Stable 16-hex installation identifier without usernames (`BK-11`).
+ */
+source_id: string, 
+/**
+ * Folder category (`program_data`, `system_profile`, `user_local`, `user_roaming`, `BK-2`).
+ */
+place: BackupPlace, 
+/**
+ * Machine vs user scope (`"machine"` or `"user"`, displayed as "a user" without usernames, `Q-218`).
+ */
+scope_label: BackupScopeLabel, 
+/**
+ * Why this installation could not be read, or `null` (`BK-15`).
+ */
+unreadable: BackupUnknown | null, 
+/**
+ * Duplicati server SQLite schema version, or `null`.
+ */
+database_version: number | null, 
+/**
+ * Number of additional jobs omitted by report size caps (`BK-18` item 7).
+ */
+jobs_omitted: number, 
+/**
+ * Evaluated jobs in ascending `job_id` order.
+ */
+jobs: Array<EvaluatedBackupJob>, };
+
+export type MissingBackupJobInfo = { 
+/**
+ * Folder category where the job was last seen.
+ */
+place: BackupPlace, 
+/**
+ * Machine vs user scope label (`Q-218`).
+ */
+scope_label: BackupScopeLabel, 
+/**
+ * Installation `source_id`.
+ */
+source_id: string, 
+/**
+ * Local Duplicati `job_id`.
+ */
+job_id: number, 
+/**
+ * Server receipt timestamp (ms) when this job was last seen.
+ */
+last_seen_ms: number, 
+/**
+ * Last evaluated health before the report became incomplete.
+ */
+last_health: BackupJobHealth, };
+
+export type DeviceBackupAlertSummary = { 
+/**
+ * Active incident identifier.
+ */
+alert_id: string, 
+/**
+ * Persisted incident state (`open` or `acknowledged`).
+ */
+state: AlertState, 
+/**
+ * Derived operator-facing status (`open`, `acknowledged`, or `suppressed`).
+ */
+effective_status: AlertEffectiveStatus, 
+/**
+ * Current alert severity.
+ */
+severity: AlertSeverity, 
+/**
+ * Whether flapping suppression is active.
+ */
+flapping: boolean, 
+/**
+ * Whether observations are marked stale on the incident.
+ */
+observation_stale: boolean, 
+/**
+ * Static plain-text alert title.
+ */
+title: string, 
+/**
+ * Server timestamp (ms) when the incident opened.
+ */
+opened_ms: number, 
+/**
+ * Server timestamp (ms) when the failing condition was last seen.
+ */
+last_seen_ms: number, };
+
+export type DeviceBackupResponse = { 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Owning site identifier.
+ */
+site_id: string, 
+/**
+ * Endpoint hostname, or `null`.
+ */
+hostname: string | null, 
+/**
+ * Server timestamp (ms) at which this evaluation ran.
+ */
+evaluated_at_ms: number, 
+/**
+ * Tenant's active backup monitoring mode.
+ */
+monitor_mode: BackupMonitorMode, 
+/**
+ * Tenant's active backup monitor settings.
+ */
+settings: BackupMonitorSettingsResponse, 
+/**
+ * Evaluated device backup health (`BK-22`).
+ */
+status: BackupDeviceHealth, 
+/**
+ * Explicit recovery verification status (`"untested"` unless a restore is verified, `BK-28`).
+ */
+recovery_status: BackupRecoveryStatus, 
+/**
+ * Server receipt timestamp (ms) of the latest stored `backup.report`, or `null` if never reported.
+ */
+report_received_ms: number | null, 
+/**
+ * Collection timestamp (ms) reported by the agent, or `null`.
+ */
+report_collected_ms: number | null, 
+/**
+ * Clock source of `report_collected_ms`, or `null`.
+ */
+time_source: InventoryTimeSource | null, 
+/**
+ * Elapsed server time (ms) since `report_received_ms`, or `null`.
+ */
+report_age_ms: number | null, 
+/**
+ * `true` iff a stored report exists and `report_age_ms >= report_stale_after_hours * 3_600_000`.
+ */
+report_stale: boolean, 
+/**
+ * Raw top-level `BackupState` from the latest report, or `null`.
+ */
+report_state: BackupState | null, 
+/**
+ * Whether Duplicati's program folder was detected (`Q-219`, `BK-18` item 6).
+ */
+program_present: boolean, 
+/**
+ * Raw `incomplete` flag from the latest report.
+ */
+incomplete: boolean, 
+/**
+ * `true` iff `incomplete`, any `jobs_omitted > 0`, or any installation is `unreadable` (`BK-22.3`).
+ */
+coverage_incomplete: boolean, 
+/**
+ * Evaluated installations in ascending `(place, source_id)` order.
+ */
+installations: Array<EvaluatedBackupInstallation>, 
+/**
+ * Previously seen jobs absent from an incomplete report (`BK-18` item 8).
+ */
+missing_jobs: Array<MissingBackupJobInfo>, 
+/**
+ * Active non-resolved `backup_status` incident on this device, if any.
+ */
+active_alert: DeviceBackupAlertSummary | null, };
+
+export type DeviceBackupSummary = { 
+/**
+ * Evaluated device backup health (`BK-22`).
+ */
+status: BackupDeviceHealth, 
+/**
+ * Explicit recovery verification status (`"untested"` unless a restore is verified, `BK-28`).
+ */
+recovery_status: BackupRecoveryStatus, 
+/**
+ * Server receipt timestamp (ms) of the latest stored report, or `null`.
+ */
+report_received_ms: number | null, 
+/**
+ * Elapsed server time (ms) since `report_received_ms`, or `null`.
+ */
+report_age_ms: number | null, 
+/**
+ * `true` iff the latest stored report exceeded `report_stale_after_hours`.
+ */
+report_stale: boolean, 
+/**
+ * Whether Duplicati's program folder was detected (`Q-219`).
+ */
+program_present: boolean, 
+/**
+ * `true` iff coverage is incomplete (`BK-22.3`).
+ */
+coverage_incomplete: boolean, 
+/**
+ * Number of reported installations.
+ */
+installation_count: number, 
+/**
+ * Total number of reported jobs across installations.
+ */
+job_count: number, 
+/**
+ * Number of jobs in `failed` or `error`.
+ */
+failing_job_count: number, 
+/**
+ * Number of jobs with `is_overdue == true`.
+ */
+overdue_job_count: number, 
+/**
+ * Number of jobs in `warning`, `interrupted`, `unknown`, `stuck_*`, or `never_ran`.
+ */
+warning_job_count: number, 
+/**
+ * Number of jobs in `healthy`.
+ */
+healthy_job_count: number, 
+/**
+ * Distinct installation places reported, in ascending order (`Q-218`).
+ */
+places: Array<BackupPlace>, 
+/**
+ * Most recent valid `last_completed_age_ms` across reported jobs, or `null`.
+ */
+last_completed_age_ms: number | null, 
+/**
+ * Derived server-timeline reference timestamp for `last_completed_age_ms`, or `null`.
+ */
+estimated_last_completed_ms: number | null, 
+/**
+ * Active non-resolved `backup_status` incident identifier, if any.
+ */
+active_alert_id: string | null, };
+
+export type BackupStatusCounts = { 
+/**
+ * Total evaluated devices in scope.
+ */
+total_devices: number, 
+/**
+ * Devices in `healthy`.
+ */
+healthy: number, 
+/**
+ * Devices in `failed`.
+ */
+failed: number, 
+/**
+ * Devices in `overdue`.
+ */
+overdue: number, 
+/**
+ * Devices in `degraded`.
+ */
+degraded: number, 
+/**
+ * Devices in `in_progress`.
+ */
+in_progress: number, 
+/**
+ * Devices in `not_found` (both with and without `program_present`).
+ */
+not_found: number, 
+/**
+ * Subset of `not_found` devices where `program_present == true` (moved/unconfigured data folder, `Q-219`).
+ */
+program_present_not_found: number, 
+/**
+ * Devices in `unavailable`.
+ */
+unavailable: number, 
+/**
+ * Devices in `stale`.
+ */
+stale: number, 
+/**
+ * Devices in `no_report`.
+ */
+no_report: number, 
+/**
+ * Devices with an active non-resolved `backup_status` alert.
+ */
+active_alerts: number, };
+
+export type BackupTenantSummaryRow = { 
+/**
+ * Tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Tenant name.
+ */
+tenant_name: string, 
+/**
+ * Tenant's active backup monitoring mode.
+ */
+monitor_mode: BackupMonitorMode, 
+/**
+ * Per-state device counts for this tenant.
+ */
+counts: BackupStatusCounts, };
+
+export type BackupSiteSummaryRow = { 
+/**
+ * Owning tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Owning tenant name.
+ */
+tenant_name: string, 
+/**
+ * Site identifier.
+ */
+site_id: string, 
+/**
+ * Site name.
+ */
+site_name: string, 
+/**
+ * Per-state device counts for this site.
+ */
+counts: BackupStatusCounts, };
+
+export type BackupSummaryResponse = { 
+/**
+ * Server timestamp (ms) at which this summary was evaluated.
+ */
+evaluated_at_ms: number, 
+/**
+ * Explicit recovery verification status (`"untested"` unless restores are verified, `BK-28`).
+ */
+recovery_status: BackupRecoveryStatus, 
+/**
+ * Aggregate device counts across the requested scope.
+ */
+totals: BackupStatusCounts, 
+/**
+ * Per-tenant rollups in ascending `(tenant_name, tenant_id)` order.
+ */
+tenants: Array<BackupTenantSummaryRow>, 
+/**
+ * Per-site rollups (capped at `backup_summary_sites_max = 2000`).
+ */
+sites: Array<BackupSiteSummaryRow>, 
+/**
+ * `true` iff `sites` was capped at `backup_summary_sites_max`; `totals` and `tenants` remain exact.
+ */
+sites_truncated: boolean, };
+
+export type BackupDeviceRow = { 
+/**
+ * Owning tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Owning tenant name.
+ */
+tenant_name: string, 
+/**
+ * Owning site identifier.
+ */
+site_id: string, 
+/**
+ * Owning site name.
+ */
+site_name: string, 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Endpoint hostname, or `null`.
+ */
+hostname: string | null, 
+/**
+ * Whether the device currently holds a live channel on the active server epoch.
+ */
+connected: boolean, 
+/**
+ * Tenant's active backup monitoring mode.
+ */
+monitor_mode: BackupMonitorMode, 
+/**
+ * Evaluated device backup health (`BK-22`).
+ */
+status: BackupDeviceHealth, 
+/**
+ * Explicit recovery verification status (`"untested"` unless a restore is verified, `BK-28`).
+ */
+recovery_status: BackupRecoveryStatus, 
+/**
+ * Server receipt timestamp (ms) of the latest report, or `null`.
+ */
+report_received_ms: number | null, 
+/**
+ * Elapsed server time (ms) since `report_received_ms`, or `null`.
+ */
+report_age_ms: number | null, 
+/**
+ * `true` iff the latest stored report exceeded `report_stale_after_hours`.
+ */
+report_stale: boolean, 
+/**
+ * Whether Duplicati's program folder was detected (`Q-219`).
+ */
+program_present: boolean, 
+/**
+ * `true` iff coverage is incomplete (`BK-22.3`).
+ */
+coverage_incomplete: boolean, 
+/**
+ * Number of reported installations.
+ */
+installation_count: number, 
+/**
+ * Total number of reported jobs.
+ */
+job_count: number, 
+/**
+ * Number of jobs in `failed` or `error`.
+ */
+failing_job_count: number, 
+/**
+ * Number of jobs with `is_overdue == true`.
+ */
+overdue_job_count: number, 
+/**
+ * Number of jobs in `warning`, `interrupted`, `unknown`, `stuck_*`, or `never_ran`.
+ */
+warning_job_count: number, 
+/**
+ * Number of jobs in `healthy`.
+ */
+healthy_job_count: number, 
+/**
+ * Distinct installation places reported, in ascending order (`Q-218`).
+ */
+places: Array<BackupPlace>, 
+/**
+ * Most recent valid `last_completed_age_ms` across reported jobs, or `null`.
+ */
+last_completed_age_ms: number | null, 
+/**
+ * Derived server-timeline reference timestamp for `last_completed_age_ms`, or `null`.
+ */
+estimated_last_completed_ms: number | null, 
+/**
+ * Worst fixed error category reported among jobs, if any (`BK-13`).
+ */
+worst_error_category: BackupErrorCategory | null, 
+/**
+ * Active non-resolved `backup_status` incident identifier, if any.
+ */
+active_alert_id: string | null, 
+/**
+ * Active non-resolved `backup_status` incident effective status, if any.
+ */
+active_alert_status: AlertEffectiveStatus | null, };
+
+export type BackupDevicesResponse = { 
+/**
+ * Server timestamp (ms) at which this page was evaluated.
+ */
+evaluated_at_ms: number, 
+/**
+ * Explicit recovery verification status (`"untested"` unless restores are verified, `BK-28`).
+ */
+recovery_status: BackupRecoveryStatus, 
+/**
+ * Evaluated devices on this page, sorted by severity priority then `device_id`.
+ */
+items: Array<BackupDeviceRow>, 
+/**
+ * Opaque keyset cursor (`<priority>.<device_id>`) for the next page, or `null`.
+ */
+next_cursor: string | null, };

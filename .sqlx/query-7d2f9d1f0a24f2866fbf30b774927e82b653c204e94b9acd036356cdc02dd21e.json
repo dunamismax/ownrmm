@@ -1,0 +1,83 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT backup_monitor_mode,\n                      backup_overdue_after_hours,\n                      backup_report_stale_after_hours,\n                      backup_transient_after_hours,\n                      backup_no_report_grace_hours,\n                      round(extract(epoch FROM backup_settings_updated_at) * 1000)::bigint AS \"updated_ms?\"\n               FROM app.tenant_settings\n               WHERE tenant_id = $1 AND id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "backup_monitor_mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "backup_monitor_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "backup_overdue_after_hours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "backup_overdue_after_hours"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "backup_report_stale_after_hours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "backup_report_stale_after_hours"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "backup_transient_after_hours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "backup_transient_after_hours"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "backup_no_report_grace_hours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "backup_no_report_grace_hours"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "updated_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "7d2f9d1f0a24f2866fbf30b774927e82b653c204e94b9acd036356cdc02dd21e"
+}

@@ -10,13 +10,14 @@ use ownrmm_db::cross_tenant::{FLEET_PAGE, TENANTS_PAGE};
 use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
 use ownrmm_db::{
     ALERT_DELIVERIES_PAGE, ALERT_DELIVERIES_PAGE_MAX, ALERT_ROUTES_PAGE, ALERT_ROUTES_PER_TENANT, ALERTS_PAGE_MAX,
-    COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE, DEVICES_PER_TENANT, Db,
-    ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, EXPORT_DEFENDER_DIFFS_MAX, INVENTORY_HISTORY_PAGE,
-    INVENTORY_HISTORY_PER_SECTION, JOB_OUTPUT_PAGE, JOBS_PAGE, PATCH_COMPLIANCE_MAX_TENANTS, PATCH_COMPLIANCE_PAGE,
-    PATCH_COMPLIANCE_PAGE_MAX, PATCH_COMPLIANCE_SUMMARY_SITES_MAX, PATCH_HISTORY_OUTCOMES_MAX, POLICIES_PAGE,
-    POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, RULE_RUNS_PAGE, RULE_RUNS_PAGE_MAX, RULES_PAGE, RolloutTimes,
-    SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE, SITES_PER_TENANT,
-    SOFTWARE_SEARCH_PAGE, TAGS_PAGE, TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE, UNINSTALL_HISTORY_PAGE_MAX,
+    BACKUP_DEVICES_PAGE, BACKUP_DEVICES_PAGE_MAX, BACKUP_MAX_TENANTS, BACKUP_SUMMARY_SITES_MAX, COMPLIANCE_PAGE,
+    COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE, DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE,
+    ENROLLMENT_TOKENS_PER_TENANT, EXPORT_DEFENDER_DIFFS_MAX, INVENTORY_HISTORY_PAGE, INVENTORY_HISTORY_PER_SECTION,
+    JOB_OUTPUT_PAGE, JOBS_PAGE, PATCH_COMPLIANCE_MAX_TENANTS, PATCH_COMPLIANCE_PAGE, PATCH_COMPLIANCE_PAGE_MAX,
+    PATCH_COMPLIANCE_SUMMARY_SITES_MAX, PATCH_HISTORY_OUTCOMES_MAX, POLICIES_PAGE, POLICIES_PER_TENANT,
+    POLICY_ASSIGNMENTS_PAGE, RULE_RUNS_PAGE, RULE_RUNS_PAGE_MAX, RULES_PAGE, RolloutTimes, SCRIPT_VERSIONS_PAGE,
+    SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE,
+    TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE, UNINSTALL_HISTORY_PAGE_MAX,
 };
 use ownrmm_policy::DefenderBuiltins;
 use ownrmm_proto::api::{
@@ -44,6 +45,10 @@ use ownrmm_proto::uninstall::UNINSTALL_FEATURE;
 use ownrmm_proto::update::{DOWNLOAD_MS, UPDATE_FEATURE};
 
 use crate::alerts::ALERTS_PAGE_DEFAULT;
+use crate::backups::{
+    BackupMonitorSweeper, DEFAULT_BACKUP_REEVAL_QUEUE_MAX, DEFAULT_BACKUP_SWEEP_DEVICES_PAGE,
+    DEFAULT_BACKUP_SWEEP_INTERVAL, DEFAULT_BACKUP_SWEEP_MAX_PAGES_PER_TENANT, DEFAULT_BACKUP_SWEEP_TENANTS_PER_PASS,
+};
 use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
 use crate::delivery::{
@@ -645,6 +650,24 @@ pub struct Bounds {
     pub export_per_operator: usize,
     /// Maximum wait for a global export concurrency slot (`MT-299`: 10 s).
     pub export_wait: Duration,
+    /// Default page size for `/backups/devices` (`MT-306.3`, `MT-308.2`: 100).
+    pub backup_devices_page: u32,
+    /// Maximum page size (`limit`) for `/backups/devices` (`MT-306.3`, `MT-308.2`: 200).
+    pub backup_devices_page_max: u32,
+    /// Maximum site rollup rows returned in `/backups/summary` (`MT-306.3`, `MT-308.2`: 2,000).
+    pub backup_summary_sites_max: usize,
+    /// Maximum active tenants evaluated by an unscoped `super_admin` fleet backup query (`MT-306.2`, `MT-308.2`: 500).
+    pub backup_max_tenants: usize,
+    /// Periodic cadence for `BackupMonitorSweeper` (`MT-308.2`: 60 seconds).
+    pub backup_sweep_interval: Duration,
+    /// Maximum active tenants swept per periodic backup sweep pass (`MT-308.2`: 100).
+    pub backup_sweep_tenants_per_pass: u32,
+    /// Active devices listed per keyset page during backup sweeps (`MT-308.2`: 100).
+    pub backup_sweep_devices_page: u32,
+    /// Maximum device pages scanned per tenant per backup sweep pass (`MT-308.2`: 100 = 10,000 devices).
+    pub backup_sweep_max_pages_per_tenant: usize,
+    /// Maximum distinct tenants queued for backup monitor re-evaluation on settings updates (`MT-308.2`: 1,024).
+    pub backup_reeval_queue_max: usize,
 }
 
 impl Bounds {
@@ -934,6 +957,15 @@ impl Default for Bounds {
             export_concurrency: 4,
             export_per_operator: 2,
             export_wait: Duration::from_secs(10),
+            backup_devices_page: BACKUP_DEVICES_PAGE,
+            backup_devices_page_max: BACKUP_DEVICES_PAGE_MAX,
+            backup_summary_sites_max: BACKUP_SUMMARY_SITES_MAX,
+            backup_max_tenants: BACKUP_MAX_TENANTS,
+            backup_sweep_interval: DEFAULT_BACKUP_SWEEP_INTERVAL,
+            backup_sweep_tenants_per_pass: DEFAULT_BACKUP_SWEEP_TENANTS_PER_PASS,
+            backup_sweep_devices_page: DEFAULT_BACKUP_SWEEP_DEVICES_PAGE,
+            backup_sweep_max_pages_per_tenant: DEFAULT_BACKUP_SWEEP_MAX_PAGES_PER_TENANT,
+            backup_reeval_queue_max: DEFAULT_BACKUP_REEVAL_QUEUE_MAX,
         }
     }
 }
@@ -1034,6 +1066,8 @@ pub(crate) struct Shared {
     pub(crate) delivery: Arc<AlertDeliveryCoordinator>,
     /// Bounded background re-evaluation worker for `unapproved_remote_access` after tenant policy updates (`P2.6`, `MT-145.2`).
     pub(crate) remote_access_reeval: Arc<RemoteAccessReevaluator>,
+    /// Periodic freshness/overdue sweeper and settings-change re-evaluator for Duplicati backup monitors (`P4.2`, `BK-26`, `MT-308`).
+    pub(crate) backup_monitors: Arc<BackupMonitorSweeper>,
     /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
     pub(crate) output_hub: Arc<OutputHub>,
     /// Every terminal of this server, and what ends one from outside (`MT-240`).
@@ -1341,6 +1375,7 @@ impl AppState {
             ),
             delivery,
             remote_access_reeval: RemoteAccessReevaluator::new(bounds.remote_access_reeval_queue_max, log.clone()),
+            backup_monitors: BackupMonitorSweeper::new(bounds.backup_reeval_queue_max, log.clone()),
             output_hub: OutputHub::new(
                 bounds.operator_streams_total,
                 bounds.operator_streams_per_operator,
@@ -1762,6 +1797,26 @@ mod tests {
         assert_eq!(
             (bounds.export_concurrency, bounds.export_per_operator, bounds.export_wait),
             (4, 2, Duration::from_secs(10))
+        );
+        // `docs/spec/multi-tenancy.md`, MT-306, MT-308; `docs/security.md`, section 6.
+        assert_eq!(
+            (
+                bounds.backup_devices_page,
+                bounds.backup_devices_page_max,
+                bounds.backup_summary_sites_max,
+                bounds.backup_max_tenants,
+            ),
+            (100, 200, 2_000, 500)
+        );
+        assert_eq!(
+            (
+                bounds.backup_sweep_interval,
+                bounds.backup_sweep_tenants_per_pass,
+                bounds.backup_sweep_devices_page,
+                bounds.backup_sweep_max_pages_per_tenant,
+                bounds.backup_reeval_queue_max,
+            ),
+            (Duration::from_secs(60), 100, 100, 100, 1_024)
         );
     }
 

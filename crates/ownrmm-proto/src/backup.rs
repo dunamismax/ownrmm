@@ -35,6 +35,7 @@ pub fn backup_negotiated(agent_features: &[String], server_features: &[String]) 
 
 /// Whether Duplicati was found on the PC (`PR-261`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BackupState {
     /// At least one installation is in the report.
@@ -46,7 +47,8 @@ pub enum BackupState {
 }
 
 /// Which folder an installation was found in (`BK-2`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BackupPlace {
     /// The machine's folder for program data: the service, since 2.1.0.108.
@@ -60,7 +62,8 @@ pub enum BackupPlace {
 }
 
 /// Why something is not known (`BK-15`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BackupUnknown {
     /// Windows refused to open it.
@@ -129,7 +132,8 @@ impl BackupUnknown {
 }
 
 /// How a run ended (`BK-9`). Only [`Self::Success`] is good.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BackupOutcome {
     /// Duplicati says `Success`.
@@ -164,7 +168,8 @@ impl BackupOutcome {
 }
 
 /// Fixed error category classified locally on the agent from `Metadata.LastErrorMessage` (`BK-13`, `PR-261`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BackupErrorCategory {
     /// Passphrase, decryption, encryption, AESCrypt or GPG failure.

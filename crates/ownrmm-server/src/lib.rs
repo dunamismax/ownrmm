@@ -46,6 +46,7 @@ pub mod alert_routes;
 pub mod alerts;
 pub mod audit_log;
 pub mod authz;
+pub mod backups;
 pub mod ceremony;
 pub mod channel;
 pub mod cli;

@@ -139,6 +139,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_agent_rollout_connection_stop",
     "x_agent_rollout_places",
     "x_agent_rollout_tally",
+    "x_backup_sweep_tenants",
     "x_device_tenant",
     "x_drop_signature_withdrawals",
     "x_due_alert_delivery",

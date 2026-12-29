@@ -19,9 +19,9 @@ use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
-    account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, exports, fleet,
-    health, installs, inventory, jobs, library, operators, patch_compliance, policy_api, protection, releases,
-    remote_access, restarts, rollouts, rules, setup, signature_withdrawals, signed_mode, signin, signing,
+    account, alert_routes, alerts, audit_log, backups, channel, compliance, devices, enroll, enrollment_tokens,
+    exports, fleet, health, installs, inventory, jobs, library, operators, patch_compliance, policy_api, protection,
+    releases, remote_access, restarts, rollouts, rules, setup, signature_withdrawals, signed_mode, signin, signing,
     signing_rules, sites, stream, tenants, terminal_policy, terminal_route, trust_changes, update_decisions,
     update_views,
 };
@@ -853,6 +853,39 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::ExportReports),
             exports::tenant_inventory,
         ),
+        // Duplicati backup monitoring, device detail, fleet/tenant overviews, and settings (BK-18 to BK-28, AL-47, MT-304 to MT-309).
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/backup",
+            action(Action::SeeDevices),
+            backups::device,
+        ),
+        route(Verb::Get, "/api/v1/backups/summary", Session, backups::fleet_summary),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/backups/summary",
+            action(Action::SeeDevices),
+            backups::tenant_summary,
+        ),
+        route(Verb::Get, "/api/v1/backups/devices", Session, backups::fleet_devices),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/backups/devices",
+            action(Action::SeeDevices),
+            backups::tenant_devices,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/backups/settings",
+            action(Action::SeeDevices),
+            backups::get_settings,
+        ),
+        route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/backups/settings",
+            action(Action::ManageTenantObjects),
+            backups::put_settings,
+        ),
         // Incident tracking & operator alert routes (AL-9, AL-19, AL-20, MT-131, MT-133, MT-134).
         route(Verb::Get, "/api/v1/fleet/alerts", Session, alerts::fleet_list),
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/alerts", action(Action::SeeDevices), alerts::tenant_list),
@@ -1033,6 +1066,8 @@ mod tests {
                                     | "/api/v1/patch-compliance/export"
                                     | "/api/v1/fleet/compliance/defender/export"
                                     | "/api/v1/fleet/inventory/export"
+                                    | "/api/v1/backups/summary"
+                                    | "/api/v1/backups/devices"
                             ))
                         || (route.verb == Verb::Get
                             && (route.path == "/api/v1/scripts" || route.path.starts_with("/api/v1/scripts/"))),

@@ -1,0 +1,94 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id AS device_id,\n                      d.site_id,\n                      round(extract(epoch FROM d.enrolled_at) * 1000)::bigint AS \"enrolled_ms!\",\n                      r.report::text AS \"report_json?\",\n                      round(extract(epoch FROM r.received_at) * 1000)::bigint AS \"received_ms?\",\n                      ms.phase AS \"monitor_phase?\",\n                      ms.last_detail::text AS \"monitor_last_detail_json?\",\n                      a.severity AS \"alert_severity?\"\n               FROM app.devices AS d\n               LEFT JOIN app.device_backup_reports AS r\n                 ON r.tenant_id = d.tenant_id AND r.device_id = d.id\n               LEFT JOIN app.monitor_states AS ms\n                 ON ms.tenant_id = d.tenant_id AND ms.device_id = d.id AND ms.kind = 'backup_status'\n               LEFT JOIN app.alerts AS a\n                 ON a.tenant_id = d.tenant_id\n                AND a.device_id = d.id\n                AND a.kind = 'backup_status'\n                AND a.state <> 'resolved'\n               WHERE d.tenant_id = $1\n                 AND d.revoked_at IS NULL\n                 AND d.agent_removed_at IS NULL\n                 AND ($2::uuid IS NULL OR d.id > $2)\n               ORDER BY d.id ASC\n               LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "site_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "site_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "enrolled_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "report_json?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "received_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "monitor_phase?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "monitor_last_detail_json?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "alert_severity?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "severity"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null,
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "8ed4a5d500ffeccd5cdfce5b25586606e9cd203e5f5c7cad803268b7d73c6ba8"
+}

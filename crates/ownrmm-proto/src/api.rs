@@ -10,8 +10,11 @@
 //!
 //! This file starts with what every route shares. Routes add their types as they are built (`P1.1` onward).
 
+pub mod backups;
 pub mod patch_compliance;
 pub mod rollouts;
+
+pub use backups::*;
 
 pub use patch_compliance::*;
 
@@ -1125,6 +1128,10 @@ pub struct DeviceInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(any(test, feature = "typescript"), ts(optional = nullable))]
     pub remote_access: Option<DeviceRemoteAccessSummary>,
+    /// Latest evaluated Duplicati backup summary for this device (`MT-305.4`, `BK-18`–`BK-28`, `P4.2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional = nullable))]
+    pub backup: Option<DeviceBackupSummary>,
 }
 
 /// One remote-access or RMM product entry from the dated catalog (`docs/spec/remote-access-catalog.md`, `MT-145.1`).
@@ -7027,8 +7034,11 @@ pub fn typescript() -> String {
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\
          // cargo run -p ownrmm-proto --locked --features typescript --example generate-typescript > web/src/lib/api/types.ts\n",
     );
-    for declaration in
-        declarations.into_iter().chain(rollouts::declarations(&config)).chain(patch_compliance::declarations(&config))
+    for declaration in declarations
+        .into_iter()
+        .chain(rollouts::declarations(&config))
+        .chain(patch_compliance::declarations(&config))
+        .chain(backups::backup_declarations(&config))
     {
         out.push_str("\nexport ");
         out.push_str(&declaration);
@@ -8066,6 +8076,7 @@ mod tests {
             agent_removal: None,
             pending_uninstall_request: None,
             remote_access: None,
+            backup: None,
         };
         let info_json = serde_json::to_value(&info).expect("serialize DeviceInfo");
         assert_eq!(info_json.get("agent_removed_ms"), Some(&serde_json::Value::Null));

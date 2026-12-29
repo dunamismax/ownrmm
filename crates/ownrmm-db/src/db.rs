@@ -422,6 +422,46 @@ impl Db {
                 AND to_regclass('app.device_patch_outcomes_tenant_open') IS NOT NULL
                 AND to_regclass('app.monitor_states_tenant_pending_reboot') IS NOT NULL
                 AND to_regclass('app.device_inventory_current_tenant_patch_sections') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.tenant_settings') AND NOT attisdropped
+                      AND attname = 'backup_monitor_mode' AND attnotnull
+                      AND atttypid = 'text'::regtype
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.tenant_settings') AND NOT attisdropped
+                      AND attname = 'backup_overdue_after_hours' AND attnotnull
+                      AND atttypid = 'integer'::regtype
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.tenant_settings') AND NOT attisdropped
+                      AND attname = 'backup_report_stale_after_hours' AND attnotnull
+                      AND atttypid = 'integer'::regtype
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.tenant_settings') AND NOT attisdropped
+                      AND attname = 'backup_transient_after_hours' AND attnotnull
+                      AND atttypid = 'integer'::regtype
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.tenant_settings') AND NOT attisdropped
+                      AND attname = 'backup_no_report_grace_hours' AND attnotnull
+                      AND atttypid = 'integer'::regtype
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.tenant_settings') AND NOT attisdropped
+                      AND attname = 'backup_settings_updated_at' AND NOT attnotnull
+                      AND atttypid = 'timestamptz'::regtype
+                )
+                AND to_regclass('app.monitor_states_tenant_backup_status') IS NOT NULL
+                AND has_function_privilege(
+                    to_regprocedure('app.x_backup_sweep_tenants(uuid,integer)'), 'EXECUTE'
+                ) IS TRUE
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)
