@@ -1136,9 +1136,11 @@ fn run_service_body(
     // The package's last action has done this. An installation that was taken back has undone it (`PK-38`).
     let _ = super::msi::forget_source();
     // Reconcile SCM `ImagePath` back to `ownrmm-agent.exe` after a reboot restored it, or clean up leftover
-    // `ownrmm-agent.rollback.exe` once running from `ownrmm-agent.exe` (`PK-18`, item 3). If boot-time Windows
-    // Installer activity or a pending rename defers this, retry periodically in the loop below.
-    let mut rollback_reconciled = super::msi::reconcile_service_program(&cfg.service_name, &exe_path);
+    // `ownrmm-agent.exe.undone` / `ownrmm-agent.rollback.exe` once running from `ownrmm-agent.exe` (`PK-18`, items
+    // 2–3). Runs before `SERVICE_RUNNING` with brief patience for a just-exiting `UndoRemoval`; if boot-time Windows
+    // Installer activity or a held file defers cleanup, retry non-blockingly in the periodic loop below.
+    let mut rollback_reconciled =
+        super::msi::reconcile_service_program(&cfg.service_name, &exe_path, super::msi::STARTUP_UNDONE_WAIT);
     let mut last_reconcile_attempt_ms = WindowsMonotonicClock.now_ms();
     let reconcile_exe = exe_path.clone();
 
@@ -1265,7 +1267,8 @@ fn run_service_body(
         let now_ms = mono.now_ms();
         if !rollback_reconciled && now_ms.saturating_sub(last_reconcile_attempt_ms) >= 30_000 {
             last_reconcile_attempt_ms = now_ms;
-            rollback_reconciled = super::msi::reconcile_service_program(&cfg.service_name, &reconcile_exe);
+            rollback_reconciled =
+                super::msi::reconcile_service_program(&cfg.service_name, &reconcile_exe, Duration::ZERO);
         }
         if let Some(throttle) = &mut throttle {
             throttle.maybe_mark_healthy(now_ms, &storage, &OsRandom);

@@ -304,6 +304,7 @@ function Undo-Held($Run, [int]$Seconds, [switch]$KeepHeld) {
     try {
         $Run.Cancel(); Continue-Setup; $until = [DateTime]::UtcNow.AddSeconds($Seconds)
         while (-not $Run.Ended -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 100 }
+        if (-not $KeepHeld -and $held) { $held.Dispose(); $held = $null }
         Want $Run.Wait() 1602 "held for $Seconds s, the end"
         if ($KeepHeld) { $out = $held; $held = $null; return $out }
     } finally { if ($held) { $held.Dispose() } }

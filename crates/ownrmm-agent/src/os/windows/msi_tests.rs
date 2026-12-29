@@ -740,3 +740,56 @@ fn q246_pk_18_windows_immediate_rollback_staging_held_fallback_and_way_back_vali
     assert_eq!(fs::read_to_string(&way_back).expect("way_back survives until settle"), "previous-agent-bytes");
     assert!(verify_path_custody(&exe, AclPolicy::ProgramBinary, true).is_ok());
 }
+
+#[test]
+fn q246_pk_18_canonical_startup_reconciliation_removes_undone_and_rollback_and_refuses_reparse_points() {
+    let _shared = handle_activity_shared();
+    let folder = Folder::new();
+    let exe = folder.file("ownrmm-agent.exe", "canonical-agent-bytes", SDDL_PROGRAM_FILE);
+    let undone = exe.with_extension(UNDONE_EXTENSION);
+    let rollback = exe.with_file_name(ROLLBACK_PROGRAM_FILE);
+    let back = exe.with_extension(WAY_BACK_EXTENSION);
+    let kept = exe.with_extension(KEPT_EXTENSION);
+
+    // 1. Even while Windows Installer still holds `_MSIExecute` (`installer_busy = true`, as during `StopServices`
+    //    rollback), startup reconciliation removes a leftover regular `ownrmm-agent.exe.undone` (retrying briefly
+    //    while a just-exiting `UndoRemoval` finishes unmapping it) while preserving `ownrmm-agent.exe`.
+    folder.file("ownrmm-agent.exe.undone", "previous-mapped-image", SDDL_PROGRAM_FILE);
+    let releaser = scan(undone.clone(), 1, 150);
+    assert!(clean_canonical_leftovers(&exe, true, STARTUP_UNDONE_WAIT));
+    releaser.join().expect("releaser");
+    assert!(!undone.exists(), ".undone should be removed before SERVICE_RUNNING");
+    assert_eq!(fs::read_to_string(&exe).expect("canonical exe preserved"), "canonical-agent-bytes");
+
+    // 2. When `ownrmm-agent.exe.kept` is present (`KeptRestore::Unresolved`), `.undone` stays untouched.
+    folder.file("ownrmm-agent.exe.undone", "kept-sibling", SDDL_PROGRAM_FILE);
+    folder.file("ownrmm-agent.exe.kept", "intervening-agent", SDDL_PROGRAM_FILE);
+    assert!(!clean_canonical_leftovers(&exe, true, Duration::ZERO));
+    assert!(undone.is_file(), ".undone must stay while .kept exists");
+    fs::remove_file(&kept).expect("remove kept");
+
+    // 3. While `installer_busy = true`, `ownrmm-agent.rollback.exe` and `.back` wait for installer idle, while
+    //    `.undone` is still cleaned immediately; once `installer_busy = false`, all leftovers are removed.
+    folder.file(ROLLBACK_PROGRAM_FILE, "rollback-copy", SDDL_PROGRAM_FILE);
+    folder.file("ownrmm-agent.exe.back", "TB1234.tmp", SDDL_PROGRAM_FILE);
+    assert!(!clean_canonical_leftovers(&exe, true, Duration::ZERO));
+    assert!(!undone.exists());
+    assert!(rollback.is_file() && back.is_file(), "rollback/back wait while installer is busy");
+    assert!(clean_canonical_leftovers(&exe, false, Duration::ZERO));
+    assert!(!rollback.exists() && !back.exists());
+    assert_eq!(fs::read_to_string(&exe).expect("canonical exe preserved"), "canonical-agent-bytes");
+
+    // 4. Reparse points in place of `.undone` or `ownrmm-agent.rollback.exe` are refused (neither link nor target is
+    //    deleted or followed).
+    let other = Folder::new();
+    let victim = other.file("victim.txt", "do-not-delete", SDDL_FILE);
+    symlink_file(&victim, &undone).expect("symlink undone");
+    symlink_file(&victim, &rollback).expect("symlink rollback");
+    assert!(!clean_canonical_leftovers(&exe, false, Duration::ZERO));
+    assert!(fs::symlink_metadata(&undone).is_ok(), "reparse .undone must be refused, not deleted");
+    assert!(fs::symlink_metadata(&rollback).is_ok(), "reparse rollback must be refused, not deleted");
+    assert_eq!(fs::read_to_string(&victim).expect("target untouched"), "do-not-delete");
+    assert_eq!(fs::read_to_string(&exe).expect("canonical exe untouched"), "canonical-agent-bytes");
+    fs::remove_file(&undone).expect("remove symlink undone");
+    fs::remove_file(&rollback).expect("remove symlink rollback");
+}

@@ -14,7 +14,7 @@ use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ownrmm_agent_core::clock::{OsRandom, RandomSource as _, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{KeyCustody, KeySlot, PolicyCacheCustody, Storage, StorageError};
@@ -25,14 +25,14 @@ use ownrmm_agent_core::update::transaction::{NOTE_FILE, PackageNote};
 use ownrmm_proto::encoding::{Sha256Hex, Version};
 use ownrmm_proto::uninstall::{DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UninstallMechanism};
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    INVALID_HANDLE_VALUE,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_BEGIN, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAG_WRITE_THROUGH, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
-    FileBasicInfo, FlushFileBuffers, OPEN_EXISTING, READ_CONTROL, ReadFile, SetFileInformationByHandle,
-    SetFilePointerEx, WriteFile,
+    FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileBasicInfo, FlushFileBuffers, OPEN_EXISTING, READ_CONTROL, ReadFile,
+    SetFileInformationByHandle, SetFilePointerEx, WriteFile,
 };
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE, REPORT_EVENT_TYPE,
@@ -42,7 +42,7 @@ use windows_sys::Win32::System::EventLog::{
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
 
 use super::acl::{
-    AclPolicy, CustodyError, SDDL_PROGRAM_DIR, apply_protected_dacl, handle_is_directory,
+    AclPolicy, CustodyError, SDDL_PROGRAM_DIR, apply_protected_dacl, handle_is_directory, handle_is_reparse_point,
     is_current_process_local_system, map_win32_error, open_no_follow, verify_ancestors, verify_handle_custody,
     verify_path_custody,
 };
@@ -480,16 +480,112 @@ fn drop_scheduled_renames_on_removal(program_dir: Option<&Path>) {
     }
 }
 
-/// Reconciles `OwnRMMAgent`'s SCM `lpBinaryPathName` and cleans up leftover rollback files (`PK-18`, item 3):
+/// Brief patience window when `OwnRMMAgent` starts up and cleans a leftover `ownrmm-agent.exe.undone` that a
+/// just-exiting `UndoRemoval` process may still be unmapping (`PK-18`, item 2).
+pub(super) const STARTUP_UNDONE_WAIT: Duration = Duration::from_secs(2);
+
+/// Deletes a regular non-reparse file without following links, retrying briefly while another process (such as a
+/// just-exiting `UndoRemoval` custom action) finishes unmapping it (`PK-18`, items 2–3).
+///
+/// Refuses reparse points and directories with [`Stuck::NotOurs`] without deleting or following them.
+fn remove_regular_file_briefly(path: &Path, wait: Duration) -> Result<bool, Stuck> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let attempt = match open_no_follow(path, DELETE | FILE_READ_ATTRIBUTES) {
+            Err(CustodyError::NotFound) => Ok(false),
+            Err(CustodyError::PermissionDenied) => Err(why(path, ERROR_ACCESS_DENIED)),
+            Err(err) => Err(err.into()),
+            Ok(open) => {
+                if handle_is_reparse_point(open.raw()) != Ok(false) || handle_is_directory(open.raw()) != Ok(false) {
+                    Err(Stuck::NotOurs)
+                } else {
+                    let deleted = delete_by_handle(&open);
+                    drop(open);
+                    match deleted {
+                        Ok(()) => match fs::symlink_metadata(path) {
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                            _ => Err(Stuck::InUse),
+                        },
+                        Err(Stuck::Refused(code)) => Err(why(path, code)),
+                        Err(stuck) => Err(stuck),
+                    }
+                }
+            }
+        };
+        match attempt {
+            Ok(removed) => return Ok(removed),
+            Err(stuck) if stuck.in_use() && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(stuck) => return Err(stuck),
+        }
+    }
+}
+
+/// Removes canonical-mode rollback leftovers beside `exe_path` (`PK-18`, items 2–3):
+/// - Removes `ownrmm-agent.exe.undone` (with brief retry `undone_wait`) whenever `ownrmm-agent.exe.kept` is absent,
+///   including while Windows Installer still holds `_MSIExecute` during `StopServices` rollback.
+/// - Removes `ownrmm-agent.rollback.exe` and `ownrmm-agent.exe.back` only once `installer_busy` is `false`.
+/// - Refuses any reparse point or directory (leaving it untouched and returning `false`).
+///
+/// Callers must already have confirmed canonical `exe_path`, zero pending renames for `exe_path`, and that SCM
+/// targets canonical `ownrmm-agent.exe`.
+fn clean_canonical_leftovers(exe_path: &Path, installer_busy: bool, undone_wait: Duration) -> bool {
+    let rollback = exe_path.with_file_name(ROLLBACK_PROGRAM_FILE);
+    let back = exe_path.with_extension(WAY_BACK_EXTENSION);
+    let undone = exe_path.with_extension(UNDONE_EXTENSION);
+    let kept = exe_path.with_extension(KEPT_EXTENSION);
+
+    let mut all_clean = true;
+
+    let has_undone = match fs::symlink_metadata(&undone) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => {
+            all_clean = false;
+            false
+        }
+    };
+    if has_undone {
+        let kept_absent = matches!(fs::symlink_metadata(&kept), Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+        if kept_absent {
+            if remove_regular_file_briefly(&undone, undone_wait).is_err() {
+                all_clean = false;
+            }
+        } else {
+            all_clean = false;
+        }
+    }
+
+    let has_rollback = fs::symlink_metadata(&rollback).is_ok();
+    let has_back = fs::symlink_metadata(&back).is_ok();
+    if has_rollback || has_back {
+        if installer_busy {
+            all_clean = false;
+        } else {
+            if has_rollback && remove_regular_file_briefly(&rollback, Duration::ZERO).is_err() {
+                all_clean = false;
+            }
+            if has_back && remove_regular_file_briefly(&back, Duration::ZERO).is_err() {
+                all_clean = false;
+            }
+        }
+    }
+
+    all_clean
+}
+
+/// Reconciles `OwnRMMAgent`'s SCM `lpBinaryPathName` and cleans up leftover rollback files (`PK-18`, items 2–3):
 /// - When running from `ownrmm-agent.rollback.exe`, once Windows Installer is idle, no pending rename/deletion
 ///   references `ownrmm-agent.exe`, and `ownrmm-agent.exe` passes custody checks with the exact same SHA-256 as the
 ///   running rollback binary, retargets SCM back to `ownrmm-agent.exe` and removes `ownrmm-agent.exe.back`.
-/// - When running from `ownrmm-agent.exe`, once SCM confirms `OwnRMMAgent` targets `ownrmm-agent.exe`, Windows
-///   Installer is idle, and no pending rename/deletion references `ownrmm-agent.exe`, removes leftover
-///   `ownrmm-agent.rollback.exe` and `ownrmm-agent.exe.back` with no-follow deletion.
+/// - When running from `ownrmm-agent.exe`, once SCM confirms `OwnRMMAgent` targets `ownrmm-agent.exe` and no pending
+///   rename/deletion references `ownrmm-agent.exe`, removes leftover regular non-reparse `ownrmm-agent.exe.undone`
+///   (when `ownrmm-agent.exe.kept` is absent, even while `StopServices` rollback holds `_MSIExecute`) and, once
+///   Windows Installer is idle, `ownrmm-agent.rollback.exe` and `ownrmm-agent.exe.back`.
 ///
 /// Returns `true` when reconciliation is complete (no further periodic retry needed in this process).
-pub(super) fn reconcile_service_program(service_name: &str, exe_path: &Path) -> bool {
+pub(super) fn reconcile_service_program(service_name: &str, exe_path: &Path, undone_wait: Duration) -> bool {
     let Some(file_name) = exe_path.file_name().and_then(OsStr::to_str) else { return true };
     if file_name.eq_ignore_ascii_case(ROLLBACK_PROGRAM_FILE) {
         let canonical = exe_path.with_file_name(PROGRAM_FILE);
@@ -507,7 +603,7 @@ pub(super) fn reconcile_service_program(service_name: &str, exe_path: &Path) -> 
             return false;
         }
         if retarget_service_preserving_state_dir(service_name, &canonical, &canonical).is_ok() {
-            let _ = remove(&canonical.with_extension(WAY_BACK_EXTENSION));
+            let _ = remove_regular_file_briefly(&canonical.with_extension(WAY_BACK_EXTENSION), Duration::ZERO);
             return true;
         }
         return false;
@@ -515,10 +611,13 @@ pub(super) fn reconcile_service_program(service_name: &str, exe_path: &Path) -> 
     if file_name.eq_ignore_ascii_case(PROGRAM_FILE) {
         let rollback = exe_path.with_file_name(ROLLBACK_PROGRAM_FILE);
         let back = exe_path.with_extension(WAY_BACK_EXTENSION);
-        if fs::symlink_metadata(&rollback).is_err() && fs::symlink_metadata(&back).is_err() {
+        let undone = exe_path.with_extension(UNDONE_EXTENSION);
+        let not_found =
+            |path: &Path| matches!(fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+        if not_found(&rollback) && not_found(&back) && not_found(&undone) {
             return true;
         }
-        if installer_at_work() || !matches!(has_any_pending_for(exe_path), Ok(false)) {
+        if !matches!(has_any_pending_for(exe_path), Ok(false)) {
             return false;
         }
         let Some(canonical_str) = exe_path.to_str() else { return true };
@@ -529,9 +628,7 @@ pub(super) fn reconcile_service_program(service_name: &str, exe_path: &Path) -> 
         if !targets_canonical {
             return false;
         }
-        let r1 = remove(&rollback).is_ok();
-        let r2 = remove(&back).is_ok();
-        return r1 && r2;
+        return clean_canonical_leftovers(exe_path, installer_at_work(), undone_wait);
     }
     true
 }
@@ -1194,13 +1291,26 @@ fn undo_removal(before_stop: bool) -> Result<(), Stopped> {
     // `PendingFileRenameOperations` way back from the cut-off installation.
     let kept_outcome = put_kept_back(&exe);
     match kept_outcome {
-        KeptRestore::Identical | KeptRestore::Restored => {
+        KeptRestore::Identical => {
             if let Err(refusal) = protect_program_with_files(&exe, &[], &[])
                 && !quarantined
             {
                 return Err(refusal.into());
             }
-            if matches!(kept_outcome, KeptRestore::Restored) && !quarantined {
+            return Ok(());
+        }
+        KeptRestore::Restored => {
+            // `put_kept_back` moved our own running image `exe` -> `.undone`: clear everything else with `PK-28`
+            // patience, try deleting `.undone` once (succeeds if not self-mapped), and let `OwnRMMAgent`'s startup
+            // reconciliation remove `.undone` after this action exits.
+            let aside = exe.with_extension(UNDONE_EXTENSION);
+            if let Err(refusal) = protect_program_with_files(&exe, &[], std::slice::from_ref(&aside))
+                && !quarantined
+            {
+                return Err(refusal.into());
+            }
+            let _ = remove(&aside);
+            if !quarantined {
                 // Windows has started the other one, or none if none ran when that installation began.
                 start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
             }
@@ -1245,7 +1355,7 @@ fn undo_removal(before_stop: bool) -> Result<(), Stopped> {
     let rollback_exe = exe.with_file_name(ROLLBACK_PROGRAM_FILE);
     let mut ops = WindowsRollbackOps;
     match msi_setup::restore_waiting_program(&exe, &way_back, &aside, &rollback_exe, !already_waited, &mut ops) {
-        RollbackRestore::AlreadyCanonical | RollbackRestore::RestoredInPlace => {
+        RollbackRestore::AlreadyCanonical => {
             // Crash-safe order (`PK-18`, item 2): `exe` already holds the verified copy, so retarget/tune SCM first,
             // then clear both pending-rename values, and only after that delete `way_back` and rollback leftovers.
             protect_files(&exe)?;
@@ -1253,6 +1363,23 @@ fn undo_removal(before_stop: bool) -> Result<(), Stopped> {
                 retarget_and_tune_registered_service(DEFAULT_SERVICE_NAME, &exe, &exe).map_err(|_| Refusal::Service)?;
             }
             settle_with_schedule(&exe, &[], &[])?;
+            if !before_stop && !quarantined {
+                start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
+            }
+            Ok(())
+        }
+        RollbackRestore::RestoredInPlace => {
+            // Crash-safe order (`PK-18`, item 2): `restore_waiting_program` renamed our own running image `exe` ->
+            // `.undone` and staged the verified copy onto `exe`. Retarget/tune SCM and clear pending renames first,
+            // delete all other rollback leftovers with `PK-28` patience, try removing `.undone` once without burning
+            // 20 s on our own mapped image, and let `OwnRMMAgent`'s startup reconciliation remove `.undone` right
+            // after this custom action exits and before `StopServices` rollback reports `SERVICE_RUNNING`.
+            protect_files(&exe)?;
+            if !quarantined {
+                retarget_and_tune_registered_service(DEFAULT_SERVICE_NAME, &exe, &exe).map_err(|_| Refusal::Service)?;
+            }
+            settle_with_schedule(&exe, &[], std::slice::from_ref(&aside))?;
+            let _ = remove(&aside);
             if !before_stop && !quarantined {
                 start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
             }
