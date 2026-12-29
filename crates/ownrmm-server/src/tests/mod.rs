@@ -25,6 +25,7 @@ mod devices_fleet_presence;
 mod dispatch_recover;
 mod enroll;
 mod event_log_alerts;
+mod exports;
 mod factors;
 mod health;
 mod installs;

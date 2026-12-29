@@ -11,12 +11,12 @@ use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
 use ownrmm_db::{
     ALERT_DELIVERIES_PAGE, ALERT_DELIVERIES_PAGE_MAX, ALERT_ROUTES_PAGE, ALERT_ROUTES_PER_TENANT, ALERTS_PAGE_MAX,
     COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE, DEVICES_PER_TENANT, Db,
-    ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE, INVENTORY_HISTORY_PER_SECTION,
-    JOB_OUTPUT_PAGE, JOBS_PAGE, PATCH_COMPLIANCE_MAX_TENANTS, PATCH_COMPLIANCE_PAGE, PATCH_COMPLIANCE_PAGE_MAX,
-    PATCH_COMPLIANCE_SUMMARY_SITES_MAX, PATCH_HISTORY_OUTCOMES_MAX, POLICIES_PAGE, POLICIES_PER_TENANT,
-    POLICY_ASSIGNMENTS_PAGE, RULE_RUNS_PAGE, RULE_RUNS_PAGE_MAX, RULES_PAGE, RolloutTimes, SCRIPT_VERSIONS_PAGE,
-    SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE,
-    TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE, UNINSTALL_HISTORY_PAGE_MAX,
+    ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, EXPORT_DEFENDER_DIFFS_MAX, INVENTORY_HISTORY_PAGE,
+    INVENTORY_HISTORY_PER_SECTION, JOB_OUTPUT_PAGE, JOBS_PAGE, PATCH_COMPLIANCE_MAX_TENANTS, PATCH_COMPLIANCE_PAGE,
+    PATCH_COMPLIANCE_PAGE_MAX, PATCH_COMPLIANCE_SUMMARY_SITES_MAX, PATCH_HISTORY_OUTCOMES_MAX, POLICIES_PAGE,
+    POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, RULE_RUNS_PAGE, RULE_RUNS_PAGE_MAX, RULES_PAGE, RolloutTimes,
+    SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE, SITES_PER_TENANT,
+    SOFTWARE_SEARCH_PAGE, TAGS_PAGE, TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE, UNINSTALL_HISTORY_PAGE_MAX,
 };
 use ownrmm_policy::DefenderBuiltins;
 use ownrmm_proto::api::{
@@ -629,6 +629,22 @@ pub struct Bounds {
     pub remote_access_reeval_batch_limit: u32,
     /// Maximum device pages processed per pass before yielding during remote-access policy re-evaluation (`MT-145.2`: 25).
     pub remote_access_reeval_max_batches_per_pass: usize,
+    /// Maximum detail rows in a CSV export (`MT-299`, `WU-109`: 100,000).
+    pub export_csv_max_rows: usize,
+    /// Maximum detail rows in a PDF export (`MT-299`, `WU-109`: 5,000).
+    pub export_pdf_max_rows: usize,
+    /// Maximum serialized byte size of any export (`MT-299`: 64 MiB).
+    pub export_max_bytes: usize,
+    /// Maximum active tenants evaluated by an unscoped `super_admin` fleet export (`MT-299`: 500).
+    pub export_max_tenants: usize,
+    /// Maximum differing Defender settings loaded for one Defender export (`MT-303`: 250,000).
+    pub export_defender_diffs_max: usize,
+    /// Maximum concurrent frozen-scope exports server-wide (`MT-299`: 4).
+    pub export_concurrency: usize,
+    /// Maximum concurrent frozen-scope exports per operator (`MT-299`: 2).
+    pub export_per_operator: usize,
+    /// Maximum wait for a global export concurrency slot (`MT-299`: 10 s).
+    pub export_wait: Duration,
 }
 
 impl Bounds {
@@ -910,6 +926,14 @@ impl Default for Bounds {
             remote_access_reeval_queue_max: DEFAULT_REMOTE_ACCESS_REEVAL_QUEUE_MAX,
             remote_access_reeval_batch_limit: DEFAULT_REMOTE_ACCESS_REEVAL_BATCH_LIMIT,
             remote_access_reeval_max_batches_per_pass: DEFAULT_REMOTE_ACCESS_REEVAL_MAX_BATCHES_PER_PASS,
+            export_csv_max_rows: 100_000,
+            export_pdf_max_rows: 5_000,
+            export_max_bytes: 64 * 1024 * 1024,
+            export_max_tenants: 500,
+            export_defender_diffs_max: EXPORT_DEFENDER_DIFFS_MAX,
+            export_concurrency: 4,
+            export_per_operator: 2,
+            export_wait: Duration::from_secs(10),
         }
     }
 }
@@ -1016,6 +1040,12 @@ pub(crate) struct Shared {
     pub(crate) terminals: Arc<crate::terminal_registry::Terminals>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
     pub(crate) job_dispatch_slots: Arc<tokio::sync::Semaphore>,
+    /// Server-wide and per-operator concurrency gate for frozen-scope CSV/PDF exports (`MT-299`).
+    pub(crate) export_gate: Arc<crate::exports::ExportGate>,
+    /// Test-only deterministic synchronization hook for proving `MT-298` / `WU-109` snapshot isolation
+    /// and pre-send revocation checks.
+    #[cfg(test)]
+    pub(crate) export_hook: std::sync::Mutex<Option<crate::exports::ExportHook>>,
     /// Test-only deterministic synchronization hook for proving `PR-134` revocation races.
     #[cfg(test)]
     pub(crate) handshake_hook: std::sync::Mutex<Option<crate::channel::HandshakeHook>>,
@@ -1323,6 +1353,13 @@ impl AppState {
                 ownrmm_proto::terminal::TERMINALS_PER_DEVICE,
             ),
             job_dispatch_slots: Arc::new(tokio::sync::Semaphore::new(bounds.job_dispatch_concurrency.max(1))),
+            export_gate: crate::exports::ExportGate::new(
+                bounds.export_concurrency,
+                bounds.export_per_operator,
+                bounds.export_wait,
+            ),
+            #[cfg(test)]
+            export_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             terminal_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1718,6 +1755,14 @@ mod tests {
             ),
             (1_024, 100, 25)
         );
+        // `docs/spec/multi-tenancy.md`, MT-299, MT-303; `docs/security.md`, section 6.
+        assert_eq!((bounds.export_csv_max_rows, bounds.export_pdf_max_rows), (100_000, 5_000));
+        assert_eq!(bounds.export_max_bytes, 64 * 1024 * 1024);
+        assert_eq!((bounds.export_max_tenants, bounds.export_defender_diffs_max), (500, 250_000));
+        assert_eq!(
+            (bounds.export_concurrency, bounds.export_per_operator, bounds.export_wait),
+            (4, 2, Duration::from_secs(10))
+        );
     }
 
     #[test]
@@ -1773,9 +1818,12 @@ mod tests {
         // operator listener. With every queue, stream and stage full, the listener still accepts.
         let held = bounds.operator_waiting + bounds.operator_bodies + bounds.operator_upgrades + bounds.turn_waiting;
         assert_eq!(held, 352);
-        let held_with_streams =
-            held + bounds.operator_streams_total + bounds.update_previews_waiting + bounds.terminals_total;
-        assert_eq!(held_with_streams, 464);
+        let held_with_streams = held
+            + bounds.operator_streams_total
+            + bounds.update_previews_waiting
+            + bounds.terminals_total
+            + bounds.export_concurrency;
+        assert_eq!(held_with_streams, 468);
         assert!(
             held_with_streams < bounds.operator_connections,
             "{held_with_streams} of {}",

@@ -5,6 +5,8 @@
 //! operator. Neither ever says anything about the server's state, another tenant or the request that was
 //! refused.
 
+use std::borrow::Cow;
+
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
@@ -13,6 +15,22 @@ use ownrmm_proto::api::ApiError;
 use ownrmm_proto::enroll::ErrorBody;
 
 use crate::state::Listener;
+
+/// Why a frozen-scope export was refused as too large (`MT-299` item 2, `WU-109`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportLimitDetail {
+    /// Detail row count exceeded the format's row ceiling (`100,000` CSV / `5,000` PDF).
+    Rows {
+        /// Exact detail row count in scope.
+        count: usize,
+        /// Format ceiling that was exceeded.
+        limit: usize,
+        /// `true` for PDF, `false` for CSV.
+        is_pdf: bool,
+    },
+    /// Serialized output or Defender differing-settings count exceeded the 64 MiB size ceiling.
+    Bytes,
+}
 
 /// Why a rule was not saved (`MT-155`, item 5): each reason has its own code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,6 +437,8 @@ pub enum Refusal {
     Update(UpdateProblem),
     /// A request about a rollout of the agent (`MT-193`).
     Rollout(RolloutProblem),
+    /// Frozen-scope export exceeded its row or byte ceiling (`MT-299` item 2, `WU-109`).
+    ExportTooLarge(ExportLimitDetail),
     /// Something the server depends on did not answer.
     Unavailable,
     /// The server failed. The log says how; the answer does not.
@@ -444,7 +464,8 @@ impl Refusal {
             | Self::DeviceAlreadyRemoved
             | Self::DeviceAgentRemoved
             | Self::RustDeskUnavailable
-            | Self::RustDeskIdChanged => StatusCode::CONFLICT,
+            | Self::RustDeskIdChanged
+            | Self::ExportTooLarge(_) => StatusCode::CONFLICT,
             Self::Rule(problem) => problem.status(),
             Self::Signing(problem) => problem.status(),
             Self::Update(problem) => problem.status(),
@@ -492,43 +513,55 @@ impl Refusal {
             Self::Signing(problem) => problem.code(),
             Self::Update(problem) => problem.code(),
             Self::Rollout(problem) => problem.code(),
+            Self::ExportTooLarge(_) => "export_too_large",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
     }
 
-    fn message(self) -> &'static str {
+    fn message(self) -> Cow<'static, str> {
         match self {
-            Self::Forbidden => "This request was not accepted.",
-            Self::BadRequest => "This request could not be read.",
-            Self::RateLimited { .. } => "Too many requests. Try again shortly.",
-            Self::OriginRefused => "This request did not come from the console.",
-            Self::TooLarge => "This request is too large.",
-            Self::Timeout => "This request took too long to arrive.",
-            Self::NotFound => "There is nothing here.",
-            Self::MethodNotAllowed => "This cannot be done here.",
-            Self::Unauthenticated => "Sign in to continue.",
-            Self::SignInFailed => "The e-mail address, password or code is not right.",
-            Self::PermissionDenied => "Your role does not allow this.",
-            Self::StepUpRequired => "Confirm it is you to continue.",
-            Self::StepUpFailed => "That code was not accepted.",
-            Self::SetupRefused => "That setup token cannot be used. Ask for a new one.",
-            Self::PasskeyRefused => "That passkey was not accepted.",
-            Self::EnrollmentRefused => "Enrollment was refused.",
-            Self::Conflict => "This cannot be done as things stand.",
-            Self::AlertAlreadyAcknowledged => "This alert is already acknowledged.",
-            Self::AlertAlreadyResolved => "This alert is already resolved.",
-            Self::DeviceRevoked => "This device has been revoked.",
-            Self::DeviceAlreadyRemoved => "This device's agent has already been removed.",
-            Self::DeviceAgentRemoved => "This device's agent has been removed.",
-            Self::RustDeskUnavailable => "RustDesk is not available for this device right now.",
-            Self::RustDeskIdChanged => "This device's RustDesk ID changed. Review the updated details and try again.",
-            Self::Rule(problem) => problem.message(),
-            Self::Signing(problem) => problem.message(),
-            Self::Update(problem) => problem.message(),
-            Self::Rollout(problem) => problem.message(),
-            Self::Unavailable => "The server cannot do this right now. Try again shortly.",
-            Self::Internal => "The server failed to do this.",
+            Self::Forbidden => Cow::Borrowed("This request was not accepted."),
+            Self::BadRequest => Cow::Borrowed("This request could not be read."),
+            Self::RateLimited { .. } => Cow::Borrowed("Too many requests. Try again shortly."),
+            Self::OriginRefused => Cow::Borrowed("This request did not come from the console."),
+            Self::TooLarge => Cow::Borrowed("This request is too large."),
+            Self::Timeout => Cow::Borrowed("This request took too long to arrive."),
+            Self::NotFound => Cow::Borrowed("There is nothing here."),
+            Self::MethodNotAllowed => Cow::Borrowed("This cannot be done here."),
+            Self::Unauthenticated => Cow::Borrowed("Sign in to continue."),
+            Self::SignInFailed => Cow::Borrowed("The e-mail address, password or code is not right."),
+            Self::PermissionDenied => Cow::Borrowed("Your role does not allow this."),
+            Self::StepUpRequired => Cow::Borrowed("Confirm it is you to continue."),
+            Self::StepUpFailed => Cow::Borrowed("That code was not accepted."),
+            Self::SetupRefused => Cow::Borrowed("That setup token cannot be used. Ask for a new one."),
+            Self::PasskeyRefused => Cow::Borrowed("That passkey was not accepted."),
+            Self::EnrollmentRefused => Cow::Borrowed("Enrollment was refused."),
+            Self::Conflict => Cow::Borrowed("This cannot be done as things stand."),
+            Self::AlertAlreadyAcknowledged => Cow::Borrowed("This alert is already acknowledged."),
+            Self::AlertAlreadyResolved => Cow::Borrowed("This alert is already resolved."),
+            Self::DeviceRevoked => Cow::Borrowed("This device has been revoked."),
+            Self::DeviceAlreadyRemoved => Cow::Borrowed("This device's agent has already been removed."),
+            Self::DeviceAgentRemoved => Cow::Borrowed("This device's agent has been removed."),
+            Self::RustDeskUnavailable => Cow::Borrowed("RustDesk is not available for this device right now."),
+            Self::RustDeskIdChanged => {
+                Cow::Borrowed("This device's RustDesk ID changed. Review the updated details and try again.")
+            }
+            Self::Rule(problem) => Cow::Borrowed(problem.message()),
+            Self::Signing(problem) => Cow::Borrowed(problem.message()),
+            Self::Update(problem) => Cow::Borrowed(problem.message()),
+            Self::Rollout(problem) => Cow::Borrowed(problem.message()),
+            Self::ExportTooLarge(ExportLimitDetail::Rows { count, limit, is_pdf }) => {
+                let kind = if is_pdf { "PDF" } else { "CSV" };
+                Cow::Owned(format!(
+                    "This export has {count} rows, which exceeds the {limit}-row {kind} limit. Narrow the scope and try again."
+                ))
+            }
+            Self::ExportTooLarge(ExportLimitDetail::Bytes) => {
+                Cow::Borrowed("This export exceeds the 64 MiB size limit. Narrow the scope and try again.")
+            }
+            Self::Unavailable => Cow::Borrowed("The server cannot do this right now. Try again shortly."),
+            Self::Internal => Cow::Borrowed("The server failed to do this."),
         }
     }
 
@@ -538,7 +571,8 @@ impl Refusal {
         let body = match listener {
             Listener::Agent => ErrorBody { error: self.code().to_owned(), supported: None }.encode().ok(),
             Listener::Operator => {
-                serde_json::to_vec(&ApiError { error: self.code().to_owned(), message: self.message().to_owned() }).ok()
+                serde_json::to_vec(&ApiError { error: self.code().to_owned(), message: self.message().into_owned() })
+                    .ok()
             }
         };
         let mut response = json(self.status(), body);
@@ -586,7 +620,8 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 55] = [
+    const ALL: [Refusal; 56] = [
+        Refusal::ExportTooLarge(ExportLimitDetail::Rows { count: 5_001, limit: 5_000, is_pdf: true }),
         Refusal::Update(UpdateProblem::Reason),
         Refusal::Update(UpdateProblem::Limit),
         Refusal::Update(UpdateProblem::NotReported),

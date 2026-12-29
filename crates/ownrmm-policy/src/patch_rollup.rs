@@ -643,6 +643,7 @@ impl FoldedKeyChain {
 }
 
 fn fold_active_decisions_for_device(
+    tenant_id: &Id,
     device_id: &Id,
     ring: DeviceRing,
     active_decisions: &[ActiveDecisionInput],
@@ -655,7 +656,8 @@ fn fold_active_decisions_for_device(
     for d in active_decisions {
         by_id.insert(&d.id, d);
         let target = match d.level {
-            PolicyLevel::Global | PolicyLevel::Tenant | PolicyLevel::Builtin => None,
+            PolicyLevel::Global | PolicyLevel::Builtin => None,
+            PolicyLevel::Tenant => Some(tenant_id.as_str().to_owned()),
             _ => d.target_id.clone(),
         };
         let source = DecisionSource {
@@ -952,7 +954,8 @@ pub fn evaluate_device_patch_compliance(input: &DevicePatchEvalInput<'_>) -> Eva
     }
 
     // Fold active decisions covering this device (`WU-61`, `WU-62`, `WU-123`).
-    let folded_chains = fold_active_decisions_for_device(&input.device_id, input.ring, input.active_decisions);
+    let folded_chains =
+        fold_active_decisions_for_device(&input.tenant_id, &input.device_id, input.ring, input.active_decisions);
 
     // Group evidence rows by `update_id` (`MT-293` item 5).
     let mut grouped: BTreeMap<Id, Vec<&EvidenceRowInput>> = BTreeMap::new();
@@ -1927,5 +1930,33 @@ mod tests {
         assert_eq!(pr.reasons, vec![PendingRebootReason::Cbs, PendingRebootReason::WindowsUpdate]);
         assert_eq!(pr.snoozes_used, 2);
         assert_eq!(pr.problem, Some(RestartProblem::RestartNotObserved));
+    }
+
+    #[test]
+    fn wu_107_mt_296_tenant_level_hold_folds_with_tenant_id_target() {
+        let now = 1_780_000_000_000;
+        let tenant_id = id(10);
+        let device_id = id(30);
+        let dec_id = id(40);
+        let actor_id = id(50);
+        let hold = ActiveDecisionInput {
+            id: dec_id.clone(),
+            key: UpdateKey::parse("kb:5050002").expect("key"),
+            decision: UpdateDecision::Hold,
+            locked: false,
+            level: PolicyLevel::Tenant,
+            target_id: None,
+            tag_priority: None,
+            version: 1,
+            reason: "Tenant hold".to_owned(),
+            actor_id,
+            actor_display_name: Some("Admin".to_owned()),
+            decided_ms: now - 1_000,
+        };
+        let chains = fold_active_decisions_for_device(&tenant_id, &device_id, DeviceRing::Standard, &[hold]);
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].levels.len(), 1);
+        assert_eq!(chains[0].levels[0].0, UpdateDecision::Hold);
+        assert_eq!(chains[0].levels[0].1.id, dec_id);
     }
 }

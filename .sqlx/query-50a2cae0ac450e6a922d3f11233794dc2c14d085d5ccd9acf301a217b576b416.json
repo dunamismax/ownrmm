@@ -1,0 +1,361 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH batch AS (\n                       SELECT d.id,\n                              d.tenant_id,\n                              d.site_id,\n                              d.hostname,\n                              d.ring,\n                              (d.connected AND d.presence_epoch = ps.presence_epoch) AS connected,\n                              (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS last_seen_ms,\n                              (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS enrolled_ms,\n                              (extract(epoch FROM d.revoked_at) * 1000)::bigint AS revoked_ms,\n                              (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS agent_removed_ms,\n                              d.agent_version,\n                              d.arch,\n                              d.os_family,\n                              d.os_version\n                       FROM app.devices AS d\n                       CROSS JOIN app.platform_state AS ps\n                       WHERE d.tenant_id = $1\n                         AND ps.singleton\n                         AND ($2::boolean OR d.revoked_at IS NULL)\n                         AND ($3::uuid IS NULL OR d.site_id = $3)\n                         AND ($4::text IS NULL OR d.ring = $4)\n                         AND ($5::text IS NULL OR (d.hostname IS NOT NULL AND strpos(lower(d.hostname), lower($5)) > 0))\n                         AND ($6::uuid IS NULL OR d.id > $6)\n                       ORDER BY d.id ASC\n                       LIMIT 500\n                   ),\n                   inv AS (\n                       SELECT c.device_id,\n                              count(*)::integer AS sections_reported,\n                              max(round(extract(epoch FROM c.received_at) * 1000))::bigint AS last_inventory_received_ms,\n                              max(CASE WHEN c.section = 'os' AND jsonb_typeof(c.payload #> '{os,name}') = 'string'\n                                       THEN c.payload #>> '{os,name}' END) AS os_name,\n                              max(CASE WHEN c.section = 'os' AND jsonb_typeof(c.payload #> '{os,version}') = 'string'\n                                       THEN c.payload #>> '{os,version}' END) AS os_inv_version,\n                              max(CASE WHEN c.section = 'os' AND jsonb_typeof(c.payload #> '{os,display_version}') = 'string'\n                                       THEN c.payload #>> '{os,display_version}' END) AS os_display_version,\n                              max(CASE WHEN c.section = 'os' AND jsonb_typeof(c.payload #> '{os,build}') = 'string'\n                                       THEN c.payload #>> '{os,build}' END) AS os_build,\n                              max(CASE WHEN c.section = 'os' AND jsonb_typeof(c.payload #> '{os,edition}') = 'string'\n                                       THEN c.payload #>> '{os,edition}' END) AS os_edition,\n                              bool_or(CASE WHEN c.section = 'os'\n                                            AND c.payload #>> '{pending_reboot,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{pending_reboot,value,required}') = 'boolean'\n                                           THEN (c.payload #>> '{pending_reboot,value,required}')::boolean END) AS pending_reboot,\n                              max(CASE WHEN c.section = 'hardware'\n                                            AND c.payload #>> '{manufacturer,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{manufacturer,value}') = 'string'\n                                       THEN c.payload #>> '{manufacturer,value}' END) AS manufacturer,\n                              max(CASE WHEN c.section = 'hardware'\n                                            AND c.payload #>> '{model,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{model,value}') = 'string'\n                                       THEN c.payload #>> '{model,value}' END) AS model,\n                              max(CASE WHEN $7::boolean\n                                            AND c.section = 'hardware'\n                                            AND c.payload #>> '{serial_number,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{serial_number,value}') = 'string'\n                                       THEN c.payload #>> '{serial_number,value}' END) AS serial_number,\n                              max(CASE WHEN c.section = 'hardware'\n                                            AND c.payload #>> '{cpu,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{cpu,value,name}') = 'string'\n                                       THEN c.payload #>> '{cpu,value,name}' END) AS cpu_name,\n                              max(CASE WHEN c.section = 'hardware'\n                                            AND c.payload #>> '{memory,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{memory,value,total_kib}') = 'number'\n                                            AND (c.payload #>> '{memory,value,total_kib}') ~ '^[0-9]{1,18}$'\n                                       THEN ((c.payload #>> '{memory,value,total_kib}')::bigint / 1024) END) AS ram_mib,\n                              max(CASE WHEN c.section = 'hardware'\n                                            AND c.payload #>> '{disks,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{disks,value}') = 'array'\n                                       THEN jsonb_array_length(c.payload #> '{disks,value}')::bigint END) AS disk_count,\n                              max(CASE WHEN c.section = 'hardware'\n                                            AND c.payload #>> '{volumes,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{volumes,value}') = 'array'\n                                       THEN jsonb_array_length(c.payload #> '{volumes,value}')::bigint END) AS volume_count,\n                              max(CASE WHEN c.section = 'hardware' THEN\n                                       CASE\n                                           WHEN c.payload #>> '{volumes,status}' NOT IN ('ok', 'partial')\n                                             OR jsonb_typeof(c.payload #> '{volumes,value}') <> 'array'\n                                             OR jsonb_array_length(c.payload #> '{volumes,value}') = 0\n                                               THEN 'unknown'\n                                           WHEN EXISTS (\n                                               SELECT 1 FROM jsonb_array_elements(c.payload #> '{volumes,value}') AS v\n                                               WHERE v #>> '{bitlocker,status}' IN ('ok', 'partial')\n                                                 AND v #>> '{bitlocker,value,protection_status}' = 'on'\n                                           ) AND NOT EXISTS (\n                                               SELECT 1 FROM jsonb_array_elements(c.payload #> '{volumes,value}') AS v\n                                               WHERE v #>> '{bitlocker,status}' IN ('access_denied', 'unavailable')\n                                                  OR (v #>> '{bitlocker,status}' IN ('ok', 'partial')\n                                                      AND coalesce(v #>> '{bitlocker,value,protection_status}', '') <> 'on')\n                                           ) THEN 'protected'\n                                           WHEN EXISTS (\n                                               SELECT 1 FROM jsonb_array_elements(c.payload #> '{volumes,value}') AS v\n                                               WHERE v #>> '{bitlocker,status}' IN ('ok', 'partial')\n                                                 AND v #>> '{bitlocker,value,protection_status}' = 'on'\n                                           ) THEN 'partial'\n                                           WHEN EXISTS (\n                                               SELECT 1 FROM jsonb_array_elements(c.payload #> '{volumes,value}') AS v\n                                               WHERE v #>> '{bitlocker,status}' IN ('ok', 'partial')\n                                           ) THEN 'unprotected'\n                                           WHEN NOT EXISTS (\n                                               SELECT 1 FROM jsonb_array_elements(c.payload #> '{volumes,value}') AS v\n                                               WHERE coalesce(v #>> '{bitlocker,status}', '') <> 'not_applicable'\n                                           ) THEN 'not_applicable'\n                                           ELSE 'unknown'\n                                       END\n                                  END) AS bitlocker_status,\n                              bool_or(CASE WHEN c.section = 'hardware'\n                                            AND c.payload #>> '{tpm,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{tpm,value,present}') = 'boolean'\n                                           THEN (c.payload #>> '{tpm,value,present}')::boolean END) AS tpm_present,\n                              max(CASE WHEN c.section = 'hardware'\n                                            AND c.payload #>> '{tpm,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{tpm,value,spec_version}') = 'string'\n                                       THEN c.payload #>> '{tpm,value,spec_version}' END) AS tpm_spec_version,\n                              max(CASE WHEN c.section = 'hardware'\n                                            AND c.payload #>> '{firmware,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{firmware,value,secure_boot_enabled}') = 'string'\n                                       THEN c.payload #>> '{firmware,value,secure_boot_enabled}' END) AS secure_boot_enabled,\n                              max(CASE WHEN c.section = 'readiness'\n                                            AND jsonb_typeof(c.payload #> '{secure_boot_2023,firmware_capable}') = 'string'\n                                       THEN c.payload #>> '{secure_boot_2023,firmware_capable}' END) AS sb2023_firmware_capable,\n                              max(CASE WHEN c.section = 'readiness'\n                                            AND jsonb_typeof(c.payload #> '{secure_boot_2023,certificates_present}') = 'string'\n                                       THEN c.payload #>> '{secure_boot_2023,certificates_present}' END) AS sb2023_certs_present,\n                              max(CASE WHEN c.section = 'readiness'\n                                            AND jsonb_typeof(c.payload #> '{secure_boot_2023,servicing_status}') = 'string'\n                                       THEN c.payload #>> '{secure_boot_2023,servicing_status}' END) AS sb2023_servicing_status,\n                              max(CASE WHEN c.section = 'readiness'\n                                            AND jsonb_typeof(c.payload #> '{esu,status}') = 'string'\n                                       THEN c.payload #>> '{esu,status}' END) AS esu_status,\n                              max(CASE WHEN c.section = 'readiness'\n                                            AND jsonb_typeof(c.payload #> '{esu,licensed_year}') = 'number'\n                                            AND (c.payload #>> '{esu,licensed_year}') ~ '^[0-9]{1,4}$'\n                                       THEN (c.payload #>> '{esu,licensed_year}')::integer END) AS esu_licensed_year,\n                              max(CASE WHEN c.section = 'software'\n                                            AND c.payload #>> '{packages,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{packages,value}') = 'array'\n                                       THEN jsonb_array_length(c.payload #> '{packages,value}')::bigint END) AS software_count,\n                              max(CASE WHEN c.section = 'services'\n                                            AND c.payload #>> '{services,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{services,value}') = 'array'\n                                       THEN jsonb_array_length(c.payload #> '{services,value}')::bigint END) AS service_count,\n                              max(CASE WHEN c.section = 'accounts'\n                                            AND c.payload #>> '{local_administrators,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{local_administrators,value}') = 'array'\n                                       THEN jsonb_array_length(c.payload #> '{local_administrators,value}')::bigint END) AS local_admin_count,\n                              max(CASE WHEN c.section = 'network'\n                                            AND c.payload #>> '{adapters,status}' IN ('ok', 'partial')\n                                            AND jsonb_typeof(c.payload #> '{adapters,value}') = 'array'\n                                       THEN jsonb_array_length(c.payload #> '{adapters,value}')::bigint END) AS adapter_count\n                       FROM app.device_inventory_current AS c\n                       JOIN batch AS b ON b.id = c.device_id\n                       WHERE c.tenant_id = $1\n                       GROUP BY c.device_id\n                   )\n                   SELECT b.id AS \"device_id!\",\n                          b.site_id AS \"site_id!\",\n                          s.name AS \"site_name!\",\n                          b.hostname,\n                          b.ring AS \"ring!\",\n                          b.connected AS \"connected!\",\n                          b.last_seen_ms,\n                          b.enrolled_ms AS \"enrolled_ms!\",\n                          b.revoked_ms,\n                          b.agent_removed_ms,\n                          b.agent_version,\n                          b.arch,\n                          b.os_family,\n                          b.os_version,\n                          i.os_name,\n                          i.os_inv_version,\n                          i.os_display_version,\n                          i.os_build,\n                          i.os_edition,\n                          i.pending_reboot,\n                          i.manufacturer,\n                          i.model,\n                          i.serial_number,\n                          i.cpu_name,\n                          i.ram_mib,\n                          i.disk_count,\n                          i.volume_count,\n                          i.bitlocker_status,\n                          i.tpm_present,\n                          i.tpm_spec_version,\n                          i.secure_boot_enabled,\n                          i.sb2023_firmware_capable,\n                          i.sb2023_certs_present,\n                          i.sb2023_servicing_status,\n                          i.esu_status,\n                          i.esu_licensed_year,\n                          i.software_count,\n                          i.service_count,\n                          i.local_admin_count,\n                          i.adapter_count,\n                          coalesce(i.sections_reported, 0) AS \"sections_reported!\",\n                          i.last_inventory_received_ms\n                   FROM batch AS b\n                   JOIN app.sites AS s ON s.tenant_id = $1 AND s.id = b.site_id\n                   LEFT JOIN inv AS i ON i.device_id = b.id\n                   ORDER BY b.id ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "site_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "site_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "site_name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sites",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "ring!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "ring"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "connected!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "last_seen_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "enrolled_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "revoked_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "agent_removed_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "agent_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "agent_version"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "os_family",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "os_family"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "os_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "os_version"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "os_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "os_inv_version",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "os_display_version",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "os_build",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "os_edition",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "pending_reboot",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 20,
+        "name": "manufacturer",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 21,
+        "name": "model",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 22,
+        "name": "serial_number",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 23,
+        "name": "cpu_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 24,
+        "name": "ram_mib",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 25,
+        "name": "disk_count",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 26,
+        "name": "volume_count",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 27,
+        "name": "bitlocker_status",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 28,
+        "name": "tpm_present",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 29,
+        "name": "tpm_spec_version",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 30,
+        "name": "secure_boot_enabled",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 31,
+        "name": "sb2023_firmware_capable",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 32,
+        "name": "sb2023_certs_present",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 33,
+        "name": "sb2023_servicing_status",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 34,
+        "name": "esu_status",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 35,
+        "name": "esu_licensed_year",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 36,
+        "name": "software_count",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 37,
+        "name": "service_count",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 38,
+        "name": "local_admin_count",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 39,
+        "name": "adapter_count",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 40,
+        "name": "sections_reported!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 41,
+        "name": "last_inventory_received_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      true,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "50a2cae0ac450e6a922d3f11233794dc2c14d085d5ccd9acf301a217b576b416"
+}

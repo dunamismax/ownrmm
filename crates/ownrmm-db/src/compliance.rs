@@ -28,6 +28,66 @@ pub const COMPLIANCE_PAGE_MAX: u32 = 200;
 /// Maximum site rollup rows returned in one compliance matrix summary (`MT-129`).
 pub const COMPLIANCE_SUMMARY_SITES_MAX: usize = 2_000;
 
+/// Maximum differing Defender `app.compliance` rows loaded for one export (`MT-303` item 2).
+pub const EXPORT_DEFENDER_DIFFS_MAX: usize = 250_000;
+
+/// Lean differing-setting projection used by Defender compliance exports (`MT-300` item 3, `MT-303` item 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenderExportDiffRow {
+    /// Device identifier.
+    pub device_id: Id,
+    /// Canonical Defender setting name.
+    pub setting: String,
+    /// `DF-56` state (never `compliant` or `not_applicable`).
+    pub state: ComplianceState,
+    /// Controlling authority (`DF-39`, iff `state == ManagedElsewhere`).
+    pub owner: Option<PolicyOwner>,
+    /// Machine-readable reason, if any.
+    pub reason: Option<String>,
+}
+
+/// Complete single-snapshot tenant Defender compliance export dataset (`MT-300` item 3, `MT-303` item 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantDefenderExportSnapshot {
+    /// Tenant identifier.
+    pub tenant_id: Id,
+    /// Tenant display name.
+    pub tenant_name: String,
+    /// Whether the tenant is archived.
+    pub tenant_archived: bool,
+    /// Tenant `policy_revision` on this snapshot (`WU-109`).
+    pub policy_revision: u64,
+    /// Platform `global_policy_version` on this snapshot.
+    pub global_policy_version: u64,
+    /// Platform `builtin_policy_version` on this snapshot.
+    pub builtin_policy_version: u64,
+    /// Scoped site display name if `site_id` filter was supplied.
+    pub filtered_site_name: Option<String>,
+    /// All scoped device rows ordered by `device_id ASC`.
+    pub devices: Vec<ComplianceDeviceRow>,
+    /// Lean differing-setting rows for devices with `differing_count > 0`, ordered `(device_id ASC, setting ASC)`.
+    pub diffs: Vec<DefenderExportDiffRow>,
+}
+
+/// Outcome of [`TenantTx::load_defender_export_snapshot`] (`MT-299`, `MT-303` item 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TenantDefenderExportLoad {
+    /// Snapshot loaded within row and diff budgets.
+    Loaded(TenantDefenderExportSnapshot),
+    /// Explicit `site_id` does not belong to this tenant (`404`).
+    NotFound,
+    /// Matching device count exceeded `remaining_row_budget` (exact count returned, never truncated).
+    TooManyRows {
+        /// Exact matching device count in this tenant.
+        total_matching: usize,
+    },
+    /// Total differing settings exceeded `remaining_diff_budget` (prevents unbounded RAM/byte blowup).
+    TooManyDiffs {
+        /// Total differing settings summed across matching devices in this tenant.
+        total_diffs: usize,
+    },
+}
+
 /// Filter criteria for Defender compliance matrix device pages (`MT-127`, `MT-128`).
 #[derive(Debug, Clone, Default)]
 pub struct ComplianceDevicesQuery<'a> {
@@ -1090,6 +1150,172 @@ impl TenantTx {
             report,
             report_metrics,
             settings,
+        }))
+    }
+
+    /// Loads one tenant's Defender compliance export dataset inside the caller's single
+    /// `REPEATABLE READ, READ ONLY` snapshot (`MT-298`, `MT-299`, `MT-300` item 3, `MT-303` item 2).
+    ///
+    /// Reuses [`Self::defender_compliance_devices`] in 200-device keyset chunks so classification and
+    /// `DF-65.3` filtering are identical to `GET .../compliance/defender`, never buffering excess rows
+    /// past `remaining_row_budget` and projecting only `(device_id, setting, state, owner, reason)` from
+    /// `app.compliance` in 500-device chunks.
+    ///
+    /// # Errors
+    ///
+    /// A database or decoding error.
+    pub async fn load_defender_export_snapshot(
+        &mut self,
+        query: &ComplianceDevicesQuery<'_>,
+        include_revoked: bool,
+        remaining_row_budget: usize,
+        remaining_diff_budget: usize,
+    ) -> Result<TenantDefenderExportLoad, Error> {
+        let head = sqlx::query!(
+            r#"SELECT t.id AS "tenant_id!",
+                      t.name AS "tenant_name!",
+                      (t.archived_at IS NOT NULL) AS "archived!",
+                      t.policy_revision AS "policy_revision!",
+                      ps.global_policy_version AS "global_policy_version!",
+                      ps.builtin_policy_version AS "builtin_policy_version!"
+               FROM app.tenants AS t
+               CROSS JOIN app.platform_state AS ps
+               WHERE t.id = $1 AND ps.singleton"#,
+            self.tenant,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(head) = head else {
+            return Ok(TenantDefenderExportLoad::NotFound);
+        };
+
+        let filtered_site_name = if let Some(sid) = query.site_id {
+            let site_uuid = convert::uuid(sid)?;
+            let name = sqlx::query_scalar!(
+                r#"SELECT name AS "name!" FROM app.sites WHERE tenant_id = $1 AND id = $2"#,
+                self.tenant,
+                site_uuid,
+            )
+            .fetch_optional(&mut *self.tx)
+            .await?;
+            let Some(name) = name else {
+                return Ok(TenantDefenderExportLoad::NotFound);
+            };
+            Some(name)
+        } else {
+            None
+        };
+
+        let mut devices: Vec<ComplianceDeviceRow> = Vec::new();
+        let mut total_matching = 0usize;
+        let mut total_diffs = 0usize;
+        let mut overflowed_rows = false;
+        let mut cursor: Option<Id> = None;
+
+        loop {
+            let chunk_query = ComplianceDevicesQuery {
+                now_ms: query.now_ms,
+                site_id: query.site_id,
+                status: query.status,
+                df56_state: query.df56_state,
+                owner: query.owner,
+                query: query.query,
+                after: cursor.as_ref(),
+                limit: COMPLIANCE_PAGE_MAX,
+            };
+            let chunk = self.defender_compliance_devices(&chunk_query, include_revoked).await?;
+            let count = chunk.len();
+            if count == 0 {
+                break;
+            }
+            cursor = chunk.last().map(|d| d.device_id.clone());
+            total_matching = total_matching.saturating_add(count);
+            if !overflowed_rows {
+                if total_matching > remaining_row_budget {
+                    overflowed_rows = true;
+                    devices.clear();
+                    devices.shrink_to_fit();
+                } else {
+                    for row in &chunk {
+                        total_diffs =
+                            total_diffs.saturating_add(usize::try_from(row.differing_count).unwrap_or(usize::MAX));
+                    }
+                    devices.extend(chunk);
+                }
+            }
+            if count < usize::try_from(COMPLIANCE_PAGE_MAX).unwrap_or(200) {
+                break;
+            }
+        }
+
+        if overflowed_rows {
+            return Ok(TenantDefenderExportLoad::TooManyRows { total_matching });
+        }
+        if total_diffs > remaining_diff_budget {
+            return Ok(TenantDefenderExportLoad::TooManyDiffs { total_diffs });
+        }
+
+        let diff_device_uuids: Vec<sqlx::types::Uuid> = devices
+            .iter()
+            .filter(|d| d.differing_count > 0)
+            .map(|d| convert::uuid(&d.device_id))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut diffs = Vec::with_capacity(total_diffs.min(4096));
+        for batch in diff_device_uuids.chunks(500) {
+            let rows = sqlx::query!(
+                r#"SELECT c.device_id AS "device_id!",
+                          c.setting AS "setting!",
+                          c.state AS "state!",
+                          c.owner,
+                          c.reason
+                   FROM app.devices AS d
+                   JOIN app.compliance AS c
+                     ON c.tenant_id = d.tenant_id
+                    AND c.device_id = d.id
+                    AND c.family = 'defender'
+                    AND c.state NOT IN ('compliant', 'not_applicable')
+                   WHERE d.tenant_id = $1
+                     AND d.id = ANY($2::uuid[])
+                     AND ($3::boolean OR d.revoked_at IS NULL)
+                   ORDER BY c.device_id ASC, c.setting ASC"#,
+                self.tenant,
+                batch,
+                include_revoked,
+            )
+            .fetch_all(&mut *self.tx)
+            .await?;
+
+            for row in rows {
+                let state = ComplianceState::parse(&row.state)
+                    .ok_or_else(|| Error::new(ErrorKind::Invalid, "stored compliance state is invalid"))?;
+                let owner = row
+                    .owner
+                    .as_deref()
+                    .map(|o| {
+                        PolicyOwner::parse(o).ok_or_else(|| Error::new(ErrorKind::Invalid, "stored owner is invalid"))
+                    })
+                    .transpose()?;
+                diffs.push(DefenderExportDiffRow {
+                    device_id: convert::id(row.device_id),
+                    setting: row.setting,
+                    state,
+                    owner,
+                    reason: row.reason,
+                });
+            }
+        }
+
+        Ok(TenantDefenderExportLoad::Loaded(TenantDefenderExportSnapshot {
+            tenant_id: convert::id(head.tenant_id),
+            tenant_name: head.tenant_name,
+            tenant_archived: head.archived,
+            policy_revision: convert::unsigned(head.policy_revision)?,
+            global_policy_version: convert::unsigned(head.global_policy_version)?,
+            builtin_policy_version: convert::unsigned(head.builtin_policy_version)?,
+            filtered_site_name,
+            devices,
+            diffs,
         }))
     }
 }

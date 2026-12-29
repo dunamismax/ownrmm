@@ -8,7 +8,8 @@
 
 use std::fmt;
 
-use ownrmm_proto::encoding::{Id, Sha256Hex};
+use ownrmm_proto::api::DeviceRing;
+use ownrmm_proto::encoding::{Arch, Id, OsFamily, Sha256Hex};
 use ownrmm_proto::inventory::{
     CompletedSection, INVENTORY_HISTORY_PER_SECTION as PROTO_HISTORY_PER_SECTION, InventorySection,
     InventorySectionData, InventoryTimeSource, SoftwareArch, SoftwarePackage, SoftwareScope, SoftwareSource,
@@ -17,7 +18,9 @@ use ownrmm_proto::inventory::{
 
 use crate::authority::{Hold, Place};
 use crate::convert;
+use crate::devices::parse_os_family;
 use crate::error::{Error, ErrorKind};
+use crate::policy::parse_ring;
 use crate::scope::TenantTx;
 
 /// Default number of historical revisions retained per `(device_id, section)` (MT-109, Q-97).
@@ -220,6 +223,146 @@ impl fmt::Debug for SoftwareSearchRow {
             .field("received_at_ms", &self.received_at_ms)
             .finish_non_exhaustive()
     }
+}
+
+/// One device row projected for inventory CSV/PDF exports (`MT-300` item 4, `MT-303` item 3, `IN-12`, `IN-13`).
+///
+/// `Debug` omits endpoint strings per `IN-13`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InventoryExportDeviceRow {
+    /// Owning tenant identifier.
+    pub tenant_id: Id,
+    /// Owning tenant display name.
+    pub tenant_name: String,
+    /// Site identifier.
+    pub site_id: Id,
+    /// Site display name.
+    pub site_name: String,
+    /// Device identifier.
+    pub device_id: Id,
+    /// Endpoint hostname, if known.
+    pub hostname: Option<String>,
+    /// Update ring.
+    pub ring: DeviceRing,
+    /// Whether the device is connected on the current presence epoch.
+    pub connected: bool,
+    /// Last heartbeat/activity timestamp (Unix ms).
+    pub last_seen_ms: Option<u64>,
+    /// Enrollment timestamp (Unix ms).
+    pub enrolled_ms: u64,
+    /// Revocation timestamp (Unix ms), if revoked.
+    pub revoked_ms: Option<u64>,
+    /// Agent removal timestamp (Unix ms), if confirmed removed.
+    pub agent_removed_ms: Option<u64>,
+    /// Reported agent version string, if known.
+    pub agent_version: Option<String>,
+    /// CPU architecture, if known.
+    pub arch: Option<Arch>,
+    /// OS family column on `app.devices`.
+    pub os_family: Option<OsFamily>,
+    /// OS product name from `os` inventory.
+    pub os_name: Option<String>,
+    /// OS version string (from `os` inventory or `devices.os_version` fallback).
+    pub os_version: Option<String>,
+    /// Feature display version (e.g. `24H2`), if present.
+    pub os_display_version: Option<String>,
+    /// OS build number text, if present.
+    pub os_build: Option<String>,
+    /// OS edition text, if present.
+    pub os_edition: Option<String>,
+    /// System manufacturer (`hardware.manufacturer.value`).
+    pub manufacturer: Option<String>,
+    /// System model (`hardware.model.value`).
+    pub model: Option<String>,
+    /// System serial number (`None` on fleet exports per `IN-13`).
+    pub serial_number: Option<String>,
+    /// Processor model (`hardware.cpu.value.name`).
+    pub cpu_name: Option<String>,
+    /// Installed physical memory in MiB (`hardware.memory.value.total_kib / 1024`).
+    pub ram_mib: Option<u64>,
+    /// Count of physical disks (`hardware.disks.value`).
+    pub disk_count: Option<u64>,
+    /// Count of logical volumes (`hardware.volumes.value`).
+    pub volume_count: Option<u64>,
+    /// Multi-volume BitLocker rollup (`protected` | `partial` | `unprotected` | `not_applicable` | `unknown`).
+    pub bitlocker_status: String,
+    /// Whether TPM is present (`hardware.tpm.value.present`), `None` if unavailable/denied.
+    pub tpm_present: Option<bool>,
+    /// TPM specification version (`hardware.tpm.value.spec_version`).
+    pub tpm_spec_version: Option<String>,
+    /// Firmware Secure Boot enabled (`hardware.firmware.value.secure_boot_enabled`).
+    pub secure_boot_enabled: Option<String>,
+    /// Secure Boot 2023 firmware capability (`readiness.secure_boot_2023.firmware_capable`, `IN-11`).
+    pub secure_boot_2023_firmware_capable: Option<String>,
+    /// Secure Boot 2023 2023-certificate presence (`readiness.secure_boot_2023.certificates_present`, `IN-11`).
+    pub secure_boot_2023_certs_present: Option<String>,
+    /// Secure Boot 2023 servicing status (`readiness.secure_boot_2023.servicing_status`, `IN-11`).
+    pub secure_boot_2023_servicing_status: Option<String>,
+    /// Commercial ESU status (`readiness.esu.status`).
+    pub esu_status: Option<String>,
+    /// Commercial ESU licensed year (`readiness.esu.licensed_year`).
+    pub esu_licensed_year: Option<u32>,
+    /// OS pending reboot boolean (`os.pending_reboot.value.required`), `None` if unavailable/denied.
+    pub pending_reboot: Option<bool>,
+    /// Installed software package count (`software.packages.value`).
+    pub software_count: Option<u64>,
+    /// Service count (`services.services.value`).
+    pub service_count: Option<u64>,
+    /// Local administrator count (`accounts.local_administrators.value`).
+    pub local_admin_count: Option<u64>,
+    /// Network adapter count (`network.adapters.value`).
+    pub adapter_count: Option<u64>,
+    /// Number of inventory sections currently stored for this device (`0..=7`).
+    pub sections_reported: u32,
+    /// Most recent inventory section server receipt time (Unix ms).
+    pub last_inventory_received_ms: Option<u64>,
+}
+
+impl fmt::Debug for InventoryExportDeviceRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InventoryExportDeviceRow")
+            .field("tenant_id", &self.tenant_id)
+            .field("device_id", &self.device_id)
+            .field("ring", &self.ring)
+            .field("connected", &self.connected)
+            .field("sections_reported", &self.sections_reported)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Complete single-snapshot tenant inventory export dataset (`MT-300` item 4, `MT-303` item 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantInventoryExportSnapshot {
+    /// Tenant identifier.
+    pub tenant_id: Id,
+    /// Tenant display name.
+    pub tenant_name: String,
+    /// Whether the tenant is archived.
+    pub tenant_archived: bool,
+    /// Tenant `policy_revision` on this snapshot (`WU-109`).
+    pub policy_revision: u64,
+    /// Platform `global_policy_version` on this snapshot.
+    pub global_policy_version: u64,
+    /// Platform `builtin_policy_version` on this snapshot.
+    pub builtin_policy_version: u64,
+    /// Scoped site display name if `site_id` filter was supplied.
+    pub filtered_site_name: Option<String>,
+    /// All scoped device inventory summary rows ordered by `device_id ASC`.
+    pub devices: Vec<InventoryExportDeviceRow>,
+}
+
+/// Outcome of [`TenantTx::load_inventory_export_snapshot`] (`MT-299`, `MT-303` item 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TenantInventoryExportLoad {
+    /// Snapshot loaded within row budget.
+    Loaded(TenantInventoryExportSnapshot),
+    /// Explicit `site_id` does not belong to this tenant (`404`).
+    NotFound,
+    /// Matching device count exceeded `remaining_row_budget` (exact count returned, never truncated).
+    TooManyRows {
+        /// Exact matching device count in this tenant.
+        total_matching: usize,
+    },
 }
 
 /// Escapes SQL `LIKE` wildcards (`\`, `%`, `_`) using `\` as the escape character (MT-107).
@@ -1193,5 +1336,383 @@ impl TenantTx {
         };
 
         Ok(rows)
+    }
+
+    /// Loads one tenant's inventory export dataset inside the caller's single `REPEATABLE READ, READ ONLY`
+    /// snapshot (`MT-298`, `MT-299`, `MT-300` item 4, `MT-303` item 3, `IN-12`, `IN-13`).
+    ///
+    /// Projects strictly compact non-secret summary scalars in SQL so full `software.packages`,
+    /// `services.services`, `accounts.local_administrators`, and `network.adapters` arrays are never
+    /// transferred across the wire, and omits `serial_number` in SQL whenever `include_serial` is `false`
+    /// (`IN-13`).
+    ///
+    /// # Errors
+    ///
+    /// A database or decoding error.
+    pub async fn load_inventory_export_snapshot(
+        &mut self,
+        site_id: Option<&Id>,
+        ring: Option<DeviceRing>,
+        query: Option<&str>,
+        include_revoked: bool,
+        include_serial: bool,
+        remaining_row_budget: usize,
+    ) -> Result<TenantInventoryExportLoad, Error> {
+        let head = sqlx::query!(
+            r#"SELECT t.id AS "tenant_id!",
+                      t.name AS "tenant_name!",
+                      (t.archived_at IS NOT NULL) AS "archived!",
+                      t.policy_revision AS "policy_revision!",
+                      ps.global_policy_version AS "global_policy_version!",
+                      ps.builtin_policy_version AS "builtin_policy_version!"
+               FROM app.tenants AS t
+               CROSS JOIN app.platform_state AS ps
+               WHERE t.id = $1 AND ps.singleton"#,
+            self.tenant,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(head) = head else {
+            return Ok(TenantInventoryExportLoad::NotFound);
+        };
+
+        let site_uuid = site_id.map(convert::uuid).transpose()?;
+        let filtered_site_name = if let Some(sid) = site_uuid {
+            let name = sqlx::query_scalar!(
+                r#"SELECT name AS "name!" FROM app.sites WHERE tenant_id = $1 AND id = $2"#,
+                self.tenant,
+                sid,
+            )
+            .fetch_optional(&mut *self.tx)
+            .await?;
+            let Some(name) = name else {
+                return Ok(TenantInventoryExportLoad::NotFound);
+            };
+            Some(name)
+        } else {
+            None
+        };
+
+        let ring_text = ring.map(|r| match r {
+            DeviceRing::Canary => "canary",
+            DeviceRing::Standard => "standard",
+            DeviceRing::Critical => "critical",
+        });
+
+        let total_i64 = sqlx::query_scalar!(
+            r#"SELECT count(*)::bigint AS "count!"
+               FROM app.devices AS d
+               WHERE d.tenant_id = $1
+                 AND ($2::boolean OR d.revoked_at IS NULL)
+                 AND ($3::uuid IS NULL OR d.site_id = $3)
+                 AND ($4::text IS NULL OR d.ring = $4)
+                 AND ($5::text IS NULL OR (d.hostname IS NOT NULL AND strpos(lower(d.hostname), lower($5)) > 0))"#,
+            self.tenant,
+            include_revoked,
+            site_uuid,
+            ring_text,
+            query,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        let total_matching = usize::try_from(total_i64).unwrap_or(usize::MAX);
+        if total_matching > remaining_row_budget {
+            return Ok(TenantInventoryExportLoad::TooManyRows { total_matching });
+        }
+
+        let mut devices = Vec::with_capacity(total_matching.min(4096));
+        let mut cursor: Option<sqlx::types::Uuid> = None;
+
+        loop {
+            let rows = sqlx::query!(
+                r#"WITH batch AS (
+                       SELECT d.id,
+                              d.tenant_id,
+                              d.site_id,
+                              d.hostname,
+                              d.ring,
+                              (d.connected AND d.presence_epoch = ps.presence_epoch) AS connected,
+                              (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS last_seen_ms,
+                              (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS enrolled_ms,
+                              (extract(epoch FROM d.revoked_at) * 1000)::bigint AS revoked_ms,
+                              (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS agent_removed_ms,
+                              d.agent_version,
+                              d.arch,
+                              d.os_family,
+                              d.os_version
+                       FROM app.devices AS d
+                       CROSS JOIN app.platform_state AS ps
+                       WHERE d.tenant_id = $1
+                         AND ps.singleton
+                         AND ($2::boolean OR d.revoked_at IS NULL)
+                         AND ($3::uuid IS NULL OR d.site_id = $3)
+                         AND ($4::text IS NULL OR d.ring = $4)
+                         AND ($5::text IS NULL OR (d.hostname IS NOT NULL AND strpos(lower(d.hostname), lower($5)) > 0))
+                         AND ($6::uuid IS NULL OR d.id > $6)
+                       ORDER BY d.id ASC
+                       LIMIT 500
+                   ),
+                   inv AS (
+                       SELECT c.device_id,
+                              count(*)::integer AS sections_reported,
+                              max(round(extract(epoch FROM c.received_at) * 1000))::bigint AS last_inventory_received_ms,
+                              max(CASE WHEN c.section = 'os' AND jsonb_typeof(c.payload #> '{os,name}') = 'string'
+                                       THEN c.payload #>> '{os,name}' END) AS os_name,
+                              max(CASE WHEN c.section = 'os' AND jsonb_typeof(c.payload #> '{os,version}') = 'string'
+                                       THEN c.payload #>> '{os,version}' END) AS os_inv_version,
+                              max(CASE WHEN c.section = 'os' AND jsonb_typeof(c.payload #> '{os,display_version}') = 'string'
+                                       THEN c.payload #>> '{os,display_version}' END) AS os_display_version,
+                              max(CASE WHEN c.section = 'os' AND jsonb_typeof(c.payload #> '{os,build}') = 'string'
+                                       THEN c.payload #>> '{os,build}' END) AS os_build,
+                              max(CASE WHEN c.section = 'os' AND jsonb_typeof(c.payload #> '{os,edition}') = 'string'
+                                       THEN c.payload #>> '{os,edition}' END) AS os_edition,
+                              bool_or(CASE WHEN c.section = 'os'
+                                            AND c.payload #>> '{pending_reboot,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{pending_reboot,value,required}') = 'boolean'
+                                           THEN (c.payload #>> '{pending_reboot,value,required}')::boolean END) AS pending_reboot,
+                              max(CASE WHEN c.section = 'hardware'
+                                            AND c.payload #>> '{manufacturer,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{manufacturer,value}') = 'string'
+                                       THEN c.payload #>> '{manufacturer,value}' END) AS manufacturer,
+                              max(CASE WHEN c.section = 'hardware'
+                                            AND c.payload #>> '{model,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{model,value}') = 'string'
+                                       THEN c.payload #>> '{model,value}' END) AS model,
+                              max(CASE WHEN $7::boolean
+                                            AND c.section = 'hardware'
+                                            AND c.payload #>> '{serial_number,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{serial_number,value}') = 'string'
+                                       THEN c.payload #>> '{serial_number,value}' END) AS serial_number,
+                              max(CASE WHEN c.section = 'hardware'
+                                            AND c.payload #>> '{cpu,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{cpu,value,name}') = 'string'
+                                       THEN c.payload #>> '{cpu,value,name}' END) AS cpu_name,
+                              max(CASE WHEN c.section = 'hardware'
+                                            AND c.payload #>> '{memory,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{memory,value,total_kib}') = 'number'
+                                            AND (c.payload #>> '{memory,value,total_kib}') ~ '^[0-9]{1,18}$'
+                                       THEN ((c.payload #>> '{memory,value,total_kib}')::bigint / 1024) END) AS ram_mib,
+                              max(CASE WHEN c.section = 'hardware'
+                                            AND c.payload #>> '{disks,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{disks,value}') = 'array'
+                                       THEN jsonb_array_length(c.payload #> '{disks,value}')::bigint END) AS disk_count,
+                              max(CASE WHEN c.section = 'hardware'
+                                            AND c.payload #>> '{volumes,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{volumes,value}') = 'array'
+                                       THEN jsonb_array_length(c.payload #> '{volumes,value}')::bigint END) AS volume_count,
+                              max(CASE WHEN c.section = 'hardware' THEN
+                                       CASE
+                                           WHEN c.payload #>> '{volumes,status}' NOT IN ('ok', 'partial')
+                                             OR jsonb_typeof(c.payload #> '{volumes,value}') <> 'array'
+                                             OR jsonb_array_length(c.payload #> '{volumes,value}') = 0
+                                               THEN 'unknown'
+                                           WHEN EXISTS (
+                                               SELECT 1 FROM jsonb_array_elements(c.payload #> '{volumes,value}') AS v
+                                               WHERE v #>> '{bitlocker,status}' IN ('ok', 'partial')
+                                                 AND v #>> '{bitlocker,value,protection_status}' = 'on'
+                                           ) AND NOT EXISTS (
+                                               SELECT 1 FROM jsonb_array_elements(c.payload #> '{volumes,value}') AS v
+                                               WHERE v #>> '{bitlocker,status}' IN ('access_denied', 'unavailable')
+                                                  OR (v #>> '{bitlocker,status}' IN ('ok', 'partial')
+                                                      AND coalesce(v #>> '{bitlocker,value,protection_status}', '') <> 'on')
+                                           ) THEN 'protected'
+                                           WHEN EXISTS (
+                                               SELECT 1 FROM jsonb_array_elements(c.payload #> '{volumes,value}') AS v
+                                               WHERE v #>> '{bitlocker,status}' IN ('ok', 'partial')
+                                                 AND v #>> '{bitlocker,value,protection_status}' = 'on'
+                                           ) THEN 'partial'
+                                           WHEN EXISTS (
+                                               SELECT 1 FROM jsonb_array_elements(c.payload #> '{volumes,value}') AS v
+                                               WHERE v #>> '{bitlocker,status}' IN ('ok', 'partial')
+                                           ) THEN 'unprotected'
+                                           WHEN NOT EXISTS (
+                                               SELECT 1 FROM jsonb_array_elements(c.payload #> '{volumes,value}') AS v
+                                               WHERE coalesce(v #>> '{bitlocker,status}', '') <> 'not_applicable'
+                                           ) THEN 'not_applicable'
+                                           ELSE 'unknown'
+                                       END
+                                  END) AS bitlocker_status,
+                              bool_or(CASE WHEN c.section = 'hardware'
+                                            AND c.payload #>> '{tpm,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{tpm,value,present}') = 'boolean'
+                                           THEN (c.payload #>> '{tpm,value,present}')::boolean END) AS tpm_present,
+                              max(CASE WHEN c.section = 'hardware'
+                                            AND c.payload #>> '{tpm,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{tpm,value,spec_version}') = 'string'
+                                       THEN c.payload #>> '{tpm,value,spec_version}' END) AS tpm_spec_version,
+                              max(CASE WHEN c.section = 'hardware'
+                                            AND c.payload #>> '{firmware,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{firmware,value,secure_boot_enabled}') = 'string'
+                                       THEN c.payload #>> '{firmware,value,secure_boot_enabled}' END) AS secure_boot_enabled,
+                              max(CASE WHEN c.section = 'readiness'
+                                            AND jsonb_typeof(c.payload #> '{secure_boot_2023,firmware_capable}') = 'string'
+                                       THEN c.payload #>> '{secure_boot_2023,firmware_capable}' END) AS sb2023_firmware_capable,
+                              max(CASE WHEN c.section = 'readiness'
+                                            AND jsonb_typeof(c.payload #> '{secure_boot_2023,certificates_present}') = 'string'
+                                       THEN c.payload #>> '{secure_boot_2023,certificates_present}' END) AS sb2023_certs_present,
+                              max(CASE WHEN c.section = 'readiness'
+                                            AND jsonb_typeof(c.payload #> '{secure_boot_2023,servicing_status}') = 'string'
+                                       THEN c.payload #>> '{secure_boot_2023,servicing_status}' END) AS sb2023_servicing_status,
+                              max(CASE WHEN c.section = 'readiness'
+                                            AND jsonb_typeof(c.payload #> '{esu,status}') = 'string'
+                                       THEN c.payload #>> '{esu,status}' END) AS esu_status,
+                              max(CASE WHEN c.section = 'readiness'
+                                            AND jsonb_typeof(c.payload #> '{esu,licensed_year}') = 'number'
+                                            AND (c.payload #>> '{esu,licensed_year}') ~ '^[0-9]{1,4}$'
+                                       THEN (c.payload #>> '{esu,licensed_year}')::integer END) AS esu_licensed_year,
+                              max(CASE WHEN c.section = 'software'
+                                            AND c.payload #>> '{packages,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{packages,value}') = 'array'
+                                       THEN jsonb_array_length(c.payload #> '{packages,value}')::bigint END) AS software_count,
+                              max(CASE WHEN c.section = 'services'
+                                            AND c.payload #>> '{services,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{services,value}') = 'array'
+                                       THEN jsonb_array_length(c.payload #> '{services,value}')::bigint END) AS service_count,
+                              max(CASE WHEN c.section = 'accounts'
+                                            AND c.payload #>> '{local_administrators,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{local_administrators,value}') = 'array'
+                                       THEN jsonb_array_length(c.payload #> '{local_administrators,value}')::bigint END) AS local_admin_count,
+                              max(CASE WHEN c.section = 'network'
+                                            AND c.payload #>> '{adapters,status}' IN ('ok', 'partial')
+                                            AND jsonb_typeof(c.payload #> '{adapters,value}') = 'array'
+                                       THEN jsonb_array_length(c.payload #> '{adapters,value}')::bigint END) AS adapter_count
+                       FROM app.device_inventory_current AS c
+                       JOIN batch AS b ON b.id = c.device_id
+                       WHERE c.tenant_id = $1
+                       GROUP BY c.device_id
+                   )
+                   SELECT b.id AS "device_id!",
+                          b.site_id AS "site_id!",
+                          s.name AS "site_name!",
+                          b.hostname,
+                          b.ring AS "ring!",
+                          b.connected AS "connected!",
+                          b.last_seen_ms,
+                          b.enrolled_ms AS "enrolled_ms!",
+                          b.revoked_ms,
+                          b.agent_removed_ms,
+                          b.agent_version,
+                          b.arch,
+                          b.os_family,
+                          b.os_version,
+                          i.os_name,
+                          i.os_inv_version,
+                          i.os_display_version,
+                          i.os_build,
+                          i.os_edition,
+                          i.pending_reboot,
+                          i.manufacturer,
+                          i.model,
+                          i.serial_number,
+                          i.cpu_name,
+                          i.ram_mib,
+                          i.disk_count,
+                          i.volume_count,
+                          i.bitlocker_status,
+                          i.tpm_present,
+                          i.tpm_spec_version,
+                          i.secure_boot_enabled,
+                          i.sb2023_firmware_capable,
+                          i.sb2023_certs_present,
+                          i.sb2023_servicing_status,
+                          i.esu_status,
+                          i.esu_licensed_year,
+                          i.software_count,
+                          i.service_count,
+                          i.local_admin_count,
+                          i.adapter_count,
+                          coalesce(i.sections_reported, 0) AS "sections_reported!",
+                          i.last_inventory_received_ms
+                   FROM batch AS b
+                   JOIN app.sites AS s ON s.tenant_id = $1 AND s.id = b.site_id
+                   LEFT JOIN inv AS i ON i.device_id = b.id
+                   ORDER BY b.id ASC"#,
+                self.tenant,
+                include_revoked,
+                site_uuid,
+                ring_text,
+                query,
+                cursor,
+                include_serial,
+            )
+            .fetch_all(&mut *self.tx)
+            .await?;
+
+            let count = rows.len();
+            if count == 0 {
+                break;
+            }
+            cursor = rows.last().map(|r| r.device_id);
+            let tenant_id = convert::id(head.tenant_id);
+
+            for row in rows {
+                let arch = row.arch.as_deref().and_then(|a| match a {
+                    "x86_64" => Some(Arch::X86_64),
+                    "aarch64" => Some(Arch::Aarch64),
+                    _ => None,
+                });
+                let os_family = row.os_family.as_deref().map(parse_os_family).transpose()?;
+                devices.push(InventoryExportDeviceRow {
+                    tenant_id: tenant_id.clone(),
+                    tenant_name: head.tenant_name.clone(),
+                    site_id: convert::id(row.site_id),
+                    site_name: row.site_name,
+                    device_id: convert::id(row.device_id),
+                    hostname: row.hostname,
+                    ring: parse_ring(&row.ring)?,
+                    connected: row.connected,
+                    last_seen_ms: row.last_seen_ms.map(convert::unsigned).transpose()?,
+                    enrolled_ms: convert::unsigned(row.enrolled_ms)?,
+                    revoked_ms: row.revoked_ms.map(convert::unsigned).transpose()?,
+                    agent_removed_ms: row.agent_removed_ms.map(convert::unsigned).transpose()?,
+                    agent_version: row.agent_version,
+                    arch,
+                    os_family,
+                    os_name: row.os_name,
+                    os_version: row.os_inv_version.or(row.os_version),
+                    os_display_version: row.os_display_version,
+                    os_build: row.os_build,
+                    os_edition: row.os_edition,
+                    manufacturer: row.manufacturer,
+                    model: row.model,
+                    serial_number: if include_serial { row.serial_number } else { None },
+                    cpu_name: row.cpu_name,
+                    ram_mib: row.ram_mib.map(convert::unsigned).transpose()?,
+                    disk_count: row.disk_count.map(convert::unsigned).transpose()?,
+                    volume_count: row.volume_count.map(convert::unsigned).transpose()?,
+                    bitlocker_status: row.bitlocker_status.unwrap_or_else(|| "unknown".to_owned()),
+                    tpm_present: row.tpm_present,
+                    tpm_spec_version: row.tpm_spec_version,
+                    secure_boot_enabled: row.secure_boot_enabled,
+                    secure_boot_2023_firmware_capable: row.sb2023_firmware_capable,
+                    secure_boot_2023_certs_present: row.sb2023_certs_present,
+                    secure_boot_2023_servicing_status: row.sb2023_servicing_status,
+                    esu_status: row.esu_status,
+                    esu_licensed_year: row.esu_licensed_year.and_then(|y| u32::try_from(y).ok()),
+                    pending_reboot: row.pending_reboot,
+                    software_count: row.software_count.map(convert::unsigned).transpose()?,
+                    service_count: row.service_count.map(convert::unsigned).transpose()?,
+                    local_admin_count: row.local_admin_count.map(convert::unsigned).transpose()?,
+                    adapter_count: row.adapter_count.map(convert::unsigned).transpose()?,
+                    sections_reported: u32::try_from(row.sections_reported).unwrap_or(0),
+                    last_inventory_received_ms: row.last_inventory_received_ms.map(convert::unsigned).transpose()?,
+                });
+            }
+
+            if count < 500 {
+                break;
+            }
+        }
+
+        Ok(TenantInventoryExportLoad::Loaded(TenantInventoryExportSnapshot {
+            tenant_id: convert::id(head.tenant_id),
+            tenant_name: head.tenant_name,
+            tenant_archived: head.archived,
+            policy_revision: convert::unsigned(head.policy_revision)?,
+            global_policy_version: convert::unsigned(head.global_policy_version)?,
+            builtin_policy_version: convert::unsigned(head.builtin_policy_version)?,
+            filtered_site_name,
+            devices,
+        }))
     }
 }

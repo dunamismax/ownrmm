@@ -19,10 +19,11 @@ use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
-    account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    installs, inventory, jobs, library, operators, patch_compliance, policy_api, protection, releases, remote_access,
-    restarts, rollouts, rules, setup, signature_withdrawals, signed_mode, signin, signing, signing_rules, sites,
-    stream, tenants, terminal_policy, terminal_route, trust_changes, update_decisions, update_views,
+    account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, exports, fleet,
+    health, installs, inventory, jobs, library, operators, patch_compliance, policy_api, protection, releases,
+    remote_access, restarts, rollouts, rules, setup, signature_withdrawals, signed_mode, signin, signing,
+    signing_rules, sites, stream, tenants, terminal_policy, terminal_route, trust_changes, update_decisions,
+    update_views,
 };
 
 /// The methods a route may take.
@@ -830,6 +831,28 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::SeeDevices),
             patch_compliance::device_history,
         ),
+        // Frozen-scope CSV & PDF exports (MT-298 to MT-303, WU-109, TM-36, IN-12, IN-13).
+        route(Verb::Get, "/api/v1/patch-compliance/export", Session, exports::fleet_patch_compliance),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/patch-compliance/export",
+            action(Action::ExportReports),
+            exports::tenant_patch_compliance,
+        ),
+        route(Verb::Get, "/api/v1/fleet/compliance/defender/export", Session, exports::fleet_defender_compliance),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/compliance/defender/export",
+            action(Action::ExportReports),
+            exports::tenant_defender_compliance,
+        ),
+        route(Verb::Get, "/api/v1/fleet/inventory/export", Session, exports::fleet_inventory),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/inventory/export",
+            action(Action::ExportReports),
+            exports::tenant_inventory,
+        ),
         // Incident tracking & operator alert routes (AL-9, AL-19, AL-20, MT-131, MT-133, MT-134).
         route(Verb::Get, "/api/v1/fleet/alerts", Session, alerts::fleet_list),
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/alerts", action(Action::SeeDevices), alerts::tenant_list),
@@ -1007,6 +1030,9 @@ mod tests {
                                 "/api/v1/patch-compliance/summary"
                                     | "/api/v1/patch-compliance/devices"
                                     | "/api/v1/patch-compliance/pending-reboots"
+                                    | "/api/v1/patch-compliance/export"
+                                    | "/api/v1/fleet/compliance/defender/export"
+                                    | "/api/v1/fleet/inventory/export"
                             ))
                         || (route.verb == Verb::Get
                             && (route.path == "/api/v1/scripts" || route.path.starts_with("/api/v1/scripts/"))),

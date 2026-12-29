@@ -846,6 +846,87 @@ impl PlatformTx {
         self.note_view_use(view, name, now_ms).await
     }
 
+    /// Records a cross-tenant `super_admin` view (`sa_view_uses` at place 7 + `super_admin.view` audit
+    /// once per `(session, view, UTC hour)`, `MT-94`, `MT-298` item 5, `MT-303` item 1).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when operator/session rows are not held exclusively or a lock below
+    /// place 7 is held, or a database error.
+    pub async fn record_super_admin_view(
+        &mut self,
+        view: &SuperAdminView,
+        name: &'static str,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        self.note_view(view, name, now_ms).await
+    }
+
+    /// Reads `(global_policy_version, builtin_policy_version)` from `app.platform_state` on this
+    /// transaction's snapshot (`MT-303` item 1).
+    ///
+    /// # Errors
+    ///
+    /// A database or decoding error.
+    pub async fn global_and_builtin_policy_versions(&mut self) -> Result<(u64, u64), Error> {
+        let row = sqlx::query!(
+            r#"SELECT global_policy_version AS "global_policy_version!",
+                      builtin_policy_version AS "builtin_policy_version!"
+               FROM app.platform_state
+               WHERE singleton"#
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok((convert::unsigned(row.global_policy_version)?, convert::unsigned(row.builtin_policy_version)?))
+    }
+
+    /// Read-only resolution of active (non-archived) tenant scope for a `super_admin` export via
+    /// `app.x_sa_active_tenant_scope` with **0** `sa_view_uses` / audit writes (`MT-94`, `MT-298` item 4,
+    /// `MT-303` item 1). Refused exports never leave a `super_admin.view` audit entry; successful exports
+    /// record `sa_view_uses` in the pre-send commit transaction (`MT-298` item 5).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Denied`] when the operator is not an active `super_admin`, or another database error.
+    pub async fn sa_active_tenant_scope_read(
+        &mut self,
+        operator_id: &Id,
+        tenant_id: Option<&Id>,
+        site_id: Option<&Id>,
+        max_tenants: usize,
+    ) -> Result<SaPatchComplianceScope, Error> {
+        let operator_uuid = convert::uuid(operator_id)?;
+        let tenant_uuid = tenant_id.map(convert::uuid).transpose()?;
+        let site_uuid = site_id.map(convert::uuid).transpose()?;
+        let probe_limit = i32::try_from(max_tenants.saturating_add(1).min(501)).unwrap_or(501);
+
+        let rows = match sqlx::query_scalar!(
+            r#"SELECT tenant_id AS "tenant_id!"
+               FROM app.x_sa_active_tenant_scope($1, $2, $3, $4)"#,
+            operator_uuid,
+            tenant_uuid,
+            site_uuid,
+            probe_limit,
+        )
+        .fetch_all(&mut *self.tx)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                let mapped = Error::from(err);
+                if mapped.sqlstate() == Some("P0002") {
+                    return Ok(SaPatchComplianceScope::NotFound);
+                }
+                return Err(mapped);
+            }
+        };
+
+        if rows.len() > max_tenants {
+            return Ok(SaPatchComplianceScope::TooManyTenants);
+        }
+        Ok(SaPatchComplianceScope::Ready(rows.into_iter().map(convert::id).collect()))
+    }
+
     /// MT-44, MT-95, MT-103, MT-105: every tenant with its counts, ordered `(name ASC, id ASC)`, after the
     /// tenant `after` names (UUID cursor; unknown UUID returns empty), at most 200 at a time.
     ///

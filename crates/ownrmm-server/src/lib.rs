@@ -58,6 +58,7 @@ pub mod discord;
 pub mod enroll;
 pub mod enrollment_tokens;
 pub mod entropy;
+pub mod exports;
 pub mod fleet;
 pub mod guard;
 pub mod headers;

@@ -77,8 +77,9 @@ pub use authority::{Hold, LockedSession, Renewable};
 pub use backup::{CommitBackupReportInput, CommitBackupReportOutcome, StoredBackupReport};
 pub use compliance::{
     COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, ComplianceDeviceRow, ComplianceDevicesQuery,
-    ComplianceDiffRow, ComplianceSiteRollupRow, ComplianceSummaryRows, DeviceComplianceDetailRow,
-    StoredReportRollupMetrics,
+    ComplianceDiffRow, ComplianceSiteRollupRow, ComplianceSummaryRows, DefenderExportDiffRow,
+    DeviceComplianceDetailRow, EXPORT_DEFENDER_DIFFS_MAX, StoredReportRollupMetrics, TenantDefenderExportLoad,
+    TenantDefenderExportSnapshot,
 };
 pub use db::{Db, RolledBack, validate_database_url};
 pub use deliveries::{
@@ -102,8 +103,9 @@ pub use error::{Error, ErrorKind};
 pub use install_jobs::{BegunOutcome, NewInstallJob, names_value};
 pub use inventory::{
     CommitInventoryInput, CommitInventoryOutcome, DeviceInventoryHeader, INVENTORY_HISTORY_PAGE,
-    INVENTORY_HISTORY_PER_SECTION, InventoryHistoryRow, SOFTWARE_SEARCH_PAGE, SectionCheck, SoftwareSearchFilter,
-    SoftwareSearchRow, StoredInventorySnapshot,
+    INVENTORY_HISTORY_PER_SECTION, InventoryExportDeviceRow, InventoryHistoryRow, SOFTWARE_SEARCH_PAGE, SectionCheck,
+    SoftwareSearchFilter, SoftwareSearchRow, StoredInventorySnapshot, TenantInventoryExportLoad,
+    TenantInventoryExportSnapshot,
 };
 pub use jobs::{
     CLAIM_UNREADABLE_MAX_PASSES, CancelJobOutcome, ClaimedJobs, ClaimedOffer, DEVICE_MAX_ACTIVE_JOBS,

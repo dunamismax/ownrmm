@@ -1,0 +1,83 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id AS \"tenant_id!\",\n                      t.name AS \"tenant_name!\",\n                      (t.archived_at IS NOT NULL) AS \"archived!\",\n                      t.policy_revision AS \"policy_revision!\",\n                      ps.global_policy_version AS \"global_policy_version!\",\n                      ps.builtin_policy_version AS \"builtin_policy_version!\"\n               FROM app.tenants AS t\n               CROSS JOIN app.platform_state AS ps\n               WHERE t.id = $1 AND ps.singleton",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tenant_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tenants",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tenants",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "archived!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "policy_revision!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tenants",
+            "name": "policy_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "global_policy_version!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "global_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "builtin_policy_version!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "builtin_policy_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "8107f8ee3263bce20b82028b24030b6f6d964ea5430b4d5f950e91ae2edd7a26"
+}

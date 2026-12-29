@@ -2087,7 +2087,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 182] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 188] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2223,6 +2223,12 @@ mod integration {
                 (Verb::Get, "/api/v1/patch-compliance/pending-reboots"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/patch-compliance/pending-reboots"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/patch-history"),
+                (Verb::Get, "/api/v1/patch-compliance/export"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/patch-compliance/export"),
+                (Verb::Get, "/api/v1/fleet/compliance/defender/export"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/compliance/defender/export"),
+                (Verb::Get, "/api/v1/fleet/inventory/export"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/inventory/export"),
                 (Verb::Get, "/api/v1/fleet/alerts"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/alerts"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/alerts/{alert_id}"),
@@ -4755,6 +4761,102 @@ mod integration {
                                 }
                                 GateExpect::StepUpRequired => {
                                     assert_eq!((r.status, error_code(&r).as_str()), (403, "step_up_required"));
+                                }
+                            }
+                        }
+                    }
+                    // --- Routes: Frozen-scope CSV & PDF exports (MT-298..MT-303) ---
+                    for (fleet_tmpl, tenant_tmpl, expected_view) in [
+                        (
+                            "/api/v1/patch-compliance/export",
+                            "/api/v1/tenants/{tenant_id}/patch-compliance/export",
+                            "patch_compliance_export",
+                        ),
+                        (
+                            "/api/v1/fleet/compliance/defender/export",
+                            "/api/v1/tenants/{tenant_id}/compliance/defender/export",
+                            "defender_compliance_export",
+                        ),
+                        (
+                            "/api/v1/fleet/inventory/export",
+                            "/api/v1/tenants/{tenant_id}/inventory/export",
+                            "inventory_export",
+                        ),
+                    ] {
+                        let verb = Verb::Get;
+                        let _ = access_of(verb, fleet_tmpl);
+                        walked_seen.insert((verb, fleet_tmpl));
+                        let fleet_csv = format!("{fleet_tmpl}?format=csv");
+                        assert_unauth(&world.call("GET", &fleet_csv, None, None).await, verb, fleet_tmpl);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+
+                        for m in &mut members {
+                            for proof in basic_proofs {
+                                let (s, _) =
+                                    session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                                let bad = world.call("GET", fleet_tmpl, Some(&s), None).await;
+                                assert_eq!((bad.status, error_code(&bad).as_str()), (400, "bad_request"));
+                                let (p0, t0) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(p0.is_empty() && t0.is_empty(), "{fleet_tmpl} missing format must write 0 audits");
+
+                                let r = world.call("GET", &fleet_csv, Some(&s), None).await;
+                                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(t.is_empty(), "fleet export never audits in tenant chain");
+                                assert_eq!(r.status, 200, "{fleet_tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                assert_eq!(r.header("content-type"), Some("text/csv; charset=utf-8"));
+                                assert!(
+                                    r.header("content-disposition")
+                                        .is_some_and(|v| v.starts_with("attachment; filename=\"ownrmm-")),
+                                    "{fleet_tmpl} missing attachment Content-Disposition"
+                                );
+                                if m.is_super_admin {
+                                    if !p.is_empty() {
+                                        assert_eq!(actions(&p), ["super_admin.view"]);
+                                        assert_eq!(detail_str(&p[0], "view"), Some(expected_view));
+                                    }
+                                } else {
+                                    assert!(p.is_empty(), "non-super_admin fleet export writes 0 platform audits");
+                                }
+                            }
+                        }
+
+                        // Tenant export route (`Action::ExportReports`)
+                        let access = access_of(verb, tenant_tmpl);
+                        walked_seen.insert((verb, tenant_tmpl));
+                        let tenant_base = tenant_tmpl.replace("{tenant_id}", cast.tenant_a.as_str());
+                        let tenant_csv = format!("{tenant_base}?format=csv");
+                        let tenant_pdf = format!("{tenant_base}?format=pdf");
+                        assert_unauth(&world.call("GET", &tenant_csv, None, None).await, verb, tenant_tmpl);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+
+                        for m in &mut members {
+                            for proof in basic_proofs {
+                                let (s, _) =
+                                    session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                                let r = world.call("GET", &tenant_csv, Some(&s), None).await;
+                                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(p.is_empty() && t.is_empty());
+                                match gate_expect(access, m, proof) {
+                                    GateExpect::Allow => {
+                                        assert_eq!(r.status, 200, "{tenant_tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                        assert_eq!(r.header("content-type"), Some("text/csv; charset=utf-8"));
+                                        let r_pdf = world.call("GET", &tenant_pdf, Some(&s), None).await;
+                                        let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                        assert!(p2.is_empty() && t2.is_empty());
+                                        assert_eq!(r_pdf.status, 200, "{tenant_pdf} {} {proof:?}", m.account.email);
+                                        assert_eq!(r_pdf.header("content-type"), Some("application/pdf"));
+                                    }
+                                    GateExpect::NotFound => {
+                                        assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"));
+                                    }
+                                    GateExpect::PermissionDenied => {
+                                        assert_eq!((r.status, error_code(&r).as_str()), (403, "permission_denied"));
+                                    }
+                                    GateExpect::StepUpRequired => {
+                                        assert_eq!((r.status, error_code(&r).as_str()), (403, "step_up_required"));
+                                    }
                                 }
                             }
                         }
