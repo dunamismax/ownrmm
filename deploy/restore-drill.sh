@@ -447,10 +447,14 @@ start_pg_cluster() {
   local name="$1" port="$2"
   local data_dir="$PG_CLUSTER_BASE/${name}-data"
   local sock_dir="$PG_CLUSTER_BASE/${name}-sock"
+  local init_log="$WORK/${name}-init.log"
   local log_file="$PG_CLUSTER_BASE/${name}.log"
   pg_run mkdir -p "$sock_dir"
   pg_run chmod 0700 "$sock_dir"
-  pg_run initdb -D "$data_dir" -A trust -U postgres --encoding=UTF8 --locale=C > "$log_file" 2>&1
+  if ! pg_run initdb -D "$data_dir" -A trust -U postgres --encoding=UTF8 --locale=C > "$init_log" 2>&1; then
+    cat "$init_log" >&2 || true
+    die "initdb failed for scratch cluster '$name'"
+  fi
   PG_DATA_DIRS+=("$data_dir")
   if ! pg_run pg_ctl -D "$data_dir" -l "$log_file" \
     -o "-k $sock_dir -h 127.0.0.1 -p $port -c listen_addresses=127.0.0.1" \

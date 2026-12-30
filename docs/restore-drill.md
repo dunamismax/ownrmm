@@ -63,23 +63,15 @@ Restoring a database backup rewinds every state transition committed after the s
 
 ---
 
-## 3. `Q-17` off-host audit anchor contract for nightly host backups (owner gate `Q-7`)
+## 3. `Q-17` off-host audit anchor in nightly host backups (wired 2026-12-29, `Q-7`)
 
-The host's nightly backup system (`ubuntu-vm-backup.timer`, daily at `07:30 UTC ± 15m`) already dumps every PostgreSQL database (`pg_dump --format=custom --create --dbname=ownrmm`), uploads encrypted off-site archives via restic, verifies PostgreSQL restores locally and from off-site storage before publishing, and excludes `/var/lib/ownrmm-keys/sealing.env` (`Q-48`, verified via `deploy/check-backup-separation.sh`).
+The host's nightly backup system (`ubuntu-vm-backup.timer`, daily at `07:30 UTC ± 15m`, updated at `ubuntu-vm-backup` commit `088ac63` with owner approval `Q-7`) captures `ownrmm` and its independent off-host audit anchor from the **identical** `REPEATABLE READ READ ONLY` PostgreSQL snapshot:
 
-To close `Q-17` on the live host (an **owner gate** per `Q-7`, because modifying `ubuntu-vm-backup` changes a shared host service):
-
-1. When dumping `ownrmm` inside the backup collector, capture the database archive and its independent audit anchor from the **identical** `REPEATABLE READ READ ONLY` PostgreSQL snapshot using the staged `ownrmm-cli` binary (bridging `/etc/web-apps/ownrmm/migration.env`'s `DATABASE_URL` into `OWNRMM_MIGRATION_DATABASE_URL` in memory):
-
-   ```sh
-   OWNRMM_MIGRATION_DATABASE_URL="$MIG_URL" \
-     /srv/www/ownrmm-server/current/ownrmm-cli backup snapshot \
-       "$data/postgresql/ownrmm.dump" \
-       "$data/postgresql/ownrmm-anchor.json"
-   ```
-
-2. Archive `ownrmm-anchor.json` inside the off-site backup snapshot where `ownrmm_web`'s credentials cannot alter it (`Q-17`, `R-10`), while keeping `/var/lib/ownrmm-keys/sealing.env` strictly excluded (`Q-48`).
-3. Periodically (and once immediately after wiring) pull `ownrmm.dump` + `ownrmm-anchor.json` from off-site storage into a temporary mode-`0700` directory and execute `deploy/restore-drill.sh --dump ... --anchor ... --sealing-keys-file /var/lib/ownrmm-keys/sealing.env --check-perms --max-anchor-age-secs 129600` to measure live-host off-host RPO and RTO.
+1. In `ubuntu-vm-backup/bin/backup` (`dump_ownrmm_with_anchor`), a short-lived `psql` session as `ownrmm_migration` (`SET ROLE ownrmm_owner`, credentials read from `/etc/web-apps/ownrmm/migration.env` without shell execution or argv exposure) exports a `REPEATABLE READ READ ONLY` snapshot via `pg_export_snapshot()`.
+2. While that snapshot stays open, `bin/backup` runs `pg_dump --format=custom --create --snapshot=<id> --dbname=ownrmm` into `data/postgresql/ownrmm.dump` (keeping `--create` so `bin/postgres-verify` verifies every database uniformly) and `/srv/www/ownrmm-server/current/ownrmm-cli audit verify --snapshot <id> --write-anchor data/postgresql/ownrmm-anchor.json` (verifying every audit chain end-to-end inside that exact snapshot and refusing the backup if any chain is broken).
+3. Both `data/postgresql/ownrmm.dump` and `data/postgresql/ownrmm-anchor.json` are encrypted and uploaded to off-site storage via restic (with their SHA-256 digests recorded in `inventory/offsite.tsv`) where `ownrmm_web` cannot alter them (`Q-17`, `R-10`), while `/var/lib/ownrmm-keys/sealing.env` stays strictly excluded (`Q-48`, verified by `deploy/check-backup-separation.sh` and `bin/coverage`).
+4. For standalone or pre-migration snapshots outside `ubuntu-vm-backup`, `ownrmm-cli backup snapshot <dump> <anchor>` performs the same single-snapshot dump (`--schema=app`) and anchor capture in one command.
+5. Periodically (and verified live on 2026-12-29 below), pull `data/postgresql/ownrmm.dump` and `data/postgresql/ownrmm-anchor.json` from off-site storage into a mode-`0700` temporary directory and run `deploy/restore-drill.sh --dump ... --anchor ... --sealing-keys-file /var/lib/ownrmm-keys/sealing.env --check-perms --max-anchor-age-secs 129600` to verify live off-host RPO and RTO.
 
 ---
 
@@ -125,3 +117,29 @@ To close `Q-17` on the live host (an **owner gate** per `Q-7`, because modifying
 | 2 | **Missing sealing key** (and wrong key / synthetic checks) | (2a) Missing key version `v2` only; (2b) Wrong `v1` key bytes; (2c) Wrong synthetic SHA-256 digest; (2d) `--min-rows 999` underflow | `1`, `1`, `1`, `1` | `reason=missing_key_version` (no false `missing_row`); `reason=decrypt_failed`; `reason=digest_mismatch`; `min_rows_not_met`; zero secret/digest bytes leaked |
 | 3 | **Stale anchor** (and future-skewed anchor) | (3a) Anchor aged `> 129600` s on `audit verify` and `restore release`; (3b) Anchor `+600` s in future (`>= 300` s skew limit) | `1`, `1`, `1` | `ANCHOR FRESHNESS`, `ahead of current UTC clock`, `BLOCKED  anchor_freshness:`; `quarantine.json` remained armed and platform audit `seq` unchanged |
 | 4 | **Gap since capture** | (4a) Unanchored post-capture entries (`Exact`); (4b) Truncated tail (`PrefixExtension`); (4c) Consistent whole-chain + head-row rewrite (`TM-33`) | `1`, `1`, `1` | `entry count mismatch`; `entry count mismatch`; plain `audit verify` exited `0`, anchored `audit verify --anchor-prefix` exited `1` with `hash mismatch at seq 1` |
+
+---
+
+## 5. Live-host off-site pull restore drill record (`P6.3c`, 2026-12-29)
+
+- **Date:** 2026-12-29 (23:53–23:59 UTC)
+- **Environment:** `ubuntu-vm` (Ubuntu 26.04 LTS, `x86_64`, PostgreSQL `18.7 (Ubuntu 18.7-0ubuntu0.26.04.1)`, live `ownrmm-server` & `ownrmm-cli` at `edaad07`)
+- **Off-site capture:** `systemctl start ubuntu-vm-backup.service` (`ubuntu-vm-backup` `088ac63` -> snapshot commit `81bc562`, `4m 0.56s`, off-site restic snapshot `f845510c`, `7/7` DBs `postgres-verify` PASS, `14/14` artifacts `applications-verify` PASS, `bin/coverage` `0` gaps). Uploaded `data/postgresql/ownrmm.dump` (`1,373,642` B, SHA-256 `1888d58ce775...`) and `data/postgresql/ownrmm-anchor.json` (`462` B, SHA-256 `1117c54a88f1...`) to off-site storage while keeping `/var/lib/ownrmm-keys/sealing.env` strictly absent (`Q-48`, verified on config, `offsite.tsv`, restic snapshot `f845510c` listing, and pulled dump).
+- **Pull & isolated scratch drill:** Pulled `ownrmm.dump` and `ownrmm-anchor.json` from off-site restic snapshot `f845510c` into a mode-`0700` temp directory (SHA-256 verified against `inventory/offsite.tsv`), captured a live reference anchor, and ran `deploy/restore-drill.sh --dump ... --anchor ... --sealing-keys-file /var/lib/ownrmm-keys/sealing.env --check-perms --max-anchor-age-secs 129600 --min-sealed-rows 1 --reference-anchor ... --server-bin /srv/www/ownrmm-server/current/ownrmm-server --cli-bin /srv/www/ownrmm-server/current/ownrmm-cli`.
+
+| Metric | Measured value | Notes |
+| --- | --- | --- |
+| Off-site pull (`rto_offsite_pull_ms`) | `4,241 ms` (`4.24 s`) | Restic restore of `ownrmm.dump` (`1.31 MiB`) + `ownrmm-anchor.json` (`462 B`) from off-site storage |
+| `rpo_anchor_age_secs` / `rpo_time_secs` | `305 s` (`5m 5s`) | Elapsed interval from off-site capture to live reference anchor (scheduled nightly RPO ceiling: `<= 24 h`) |
+| `rpo_entries_lost` / `rpo_tenants_missing_from_backup` | `0` / `0` | Exact match across all `3` live audit chains (`platform` `25`, 2 tenants `12` & `14`) |
+| `rto_cluster_ms` | `602 ms` | Fresh isolated `UTF8`/`C` PG 18.7 `initdb` + `pg_ctl start` + 3-role provision |
+| `rto_pg_restore_ms` | `438 ms` | `pg_restore --schema=app --no-comments --exit-on-error` from off-site `--create` archive |
+| `rto_audit_verify_ms` | `21 ms` | `audit verify --anchor --max-anchor-age-secs 129600` (`Exact`, `3` chains, `0` broken, `age_secs=307`) |
+| `rto_sealing_verify_ms` | `19 ms` | `sealing verify --min-rows 1` across all `5` columns (`operator_totp.seed_sealed`: `2` rows, `0` failures) |
+| `rto_quarantine_db_ms` | `38 ms` | `restore quarantine-db` (`6` sessions voided, `0` unfinished jobs) |
+| `rto_release_ms` | `28 ms` | `restore release` (`chains=3`, `sealed_rows=2`, `watermark_seq=27`, full §6 item 12 checklist) |
+| `rto_server_ready_ms` | `268 ms` | `ownrmm-server serve --candidate` startup to operator `/healthz` `200 OK` & agent `/healthz` `404` |
+| Isolated restore RTO (`rto_total_ms`) | **`1,595 ms` (`1.60 s`)** | Includes `TM-53` quarantine exit-`3` verification (both listeners closed) |
+| **Combined live off-site pull + restore RTO** | **`5,836 ms` (`5.84 s`)** | End-to-end from off-site pull start to verified zero-outbound `--candidate` readiness |
+
+- **Post-drill host cleanliness:** Scratch PG 18.7 cluster and pulled temporary files deleted automatically on exit; live `ownrmm-server` untouched (`NRestarts=0`, `0` warnings/errors), Caddy and PostgreSQL untouched, `host-alert.service` passed (`checks=45 down=0 failed_units=0`, `heartbeat=ok sent`), and `systemctl --failed` reported `0` failed units. (Running `deploy/restore-drill.sh` as `root` on `ubuntu-vm` also uncovered and fixed a root-owned `initdb` log-file permission snag before `pg_ctl` started as `postgres`.)
