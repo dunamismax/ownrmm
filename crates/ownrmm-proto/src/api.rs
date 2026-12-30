@@ -7614,7 +7614,43 @@ mod tests {
         }
         assert!(!is_reserved_env_name("TARGET_SERVICE"));
         assert!(!is_reserved_env_name("API_TOKEN"));
+    }
 
+    #[test]
+    fn pr_150_tm_15_tm_49_coreclr_and_no_default_cwd_env_names_are_reserved() {
+        for reserved in [
+            "CORECLR_",
+            "CORECLR_ENABLE_PROFILING",
+            "CORECLR_PROFILER",
+            "CORECLR_PROFILER_PATH",
+            "CORECLR_PROFILER_PATH_32",
+            "CORECLR_PROFILER_PATH_64",
+            "CoreCLR_Profiler",
+            "coreclr_profiler_path",
+            "NoDefaultCurrentDirectoryInExePath",
+            "NODEFAULTCURRENTDIRECTORYINEXEPATH",
+            "nodefaultcurrentdirectoryinexepath",
+        ] {
+            assert!(is_reserved_env_name(reserved), "{reserved} must be reserved under PR-150");
+            let param = ScriptParameter {
+                name: reserved.to_owned(),
+                kind: ParameterType::String,
+                description: "Test".to_owned(),
+                required: false,
+                secret: false,
+                default: None,
+                min: None,
+                max: None,
+                max_len: None,
+                choices: None,
+            };
+            assert!(param.validate().is_err(), "ScriptParameter::validate must reject {reserved}");
+        }
+        assert!(!is_reserved_env_name("MY_CORECLR_SETTING"));
+    }
+
+    #[test]
+    fn pr_150_os_and_parameter_checks_still_run() {
         // OS / interpreter compatibility.
         assert!(validate_script_os_families(Interpreter::Powershell, &[OsFamily::Windows]).is_ok());
         assert!(validate_script_os_families(Interpreter::Powershell, &[OsFamily::Linux]).is_err());

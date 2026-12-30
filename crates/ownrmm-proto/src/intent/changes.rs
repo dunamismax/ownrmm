@@ -15,7 +15,7 @@ use crate::encoding::{Id, require};
 use crate::error::{DecodeError, EncodeError};
 use crate::json;
 use crate::limits::KIB;
-use crate::sign::{Envelope, PublicKey, Purpose};
+use crate::sign::{Envelope, KeyFamily, PublicKey, Purpose};
 
 /// The PCs of the file that the console offers (`SI-91`).
 pub const TRUST_PCS: usize = 10_000;
@@ -75,11 +75,17 @@ impl TrustPcsFile {
         if file.format != 1 {
             return Err(Refusal::Unsupported);
         }
+        if file.pcs.len() > TRUST_PCS {
+            return Err(Refusal::Malformed);
+        }
         let (mut devices, mut keys) = (BTreeSet::new(), BTreeSet::new());
         let once = file.pcs.iter().all(|pc| {
-            pc.target.is_valid() && devices.insert(&pc.target.device_id) && keys.insert(pc.target.device_key.0)
+            pc.target.is_valid()
+                && PublicKey::from_bytes(KeyFamily::Device, &pc.target.device_key.0).is_ok()
+                && devices.insert(&pc.target.device_id)
+                && keys.insert(pc.target.device_key.0)
         });
-        if once && file.pcs.len() <= TRUST_PCS { Ok(file) } else { Err(Refusal::Malformed) }
+        if once { Ok(file) } else { Err(Refusal::Malformed) }
     }
 }
 

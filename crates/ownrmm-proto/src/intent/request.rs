@@ -45,6 +45,12 @@ impl fmt::Debug for SigningCode {
     }
 }
 
+impl Drop for SigningCode {
+    fn drop(&mut self) {
+        crate::wipe_string(&mut self.0);
+    }
+}
+
 impl SigningCode {
     /// A code from 5 random bytes that the caller drew.
     #[must_use]
@@ -119,6 +125,12 @@ pub struct CodeText(pub String);
 impl fmt::Debug for CodeText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("CodeText(..)")
+    }
+}
+
+impl Drop for CodeText {
+    fn drop(&mut self) {
+        crate::wipe_string(&mut self.0);
     }
 }
 
@@ -247,6 +259,57 @@ impl fmt::Debug for SignedRequest {
     }
 }
 
+impl SignedRequest {
+    /// Overwrites the signing code, secret parameter values, and target salts in place (`TM-50`, `SI-18`).
+    /// Also run automatically on [`Drop`].
+    pub fn wipe(&mut self) {
+        crate::wipe_string(&mut self.code.0);
+        for value in self.secrets.values_mut() {
+            crate::wipe_string(value);
+        }
+        for target in &mut self.signatures {
+            if let Some(salt) = &mut target.salt {
+                salt.wipe();
+            }
+        }
+    }
+}
+
+impl Drop for SignedRequest {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+/// Drops a temporary [`Script`] while wiping any secret values copied into `script.env` (`TM-50`, `SI-18`).
+struct WipedScript(Script);
+
+impl Drop for WipedScript {
+    fn drop(&mut self) {
+        self.0.wipe_secrets();
+    }
+}
+
+/// Drops a temporary [`FullOffer`] while wiping any secret values copied into `offer.script.env` (`TM-50`, `SI-18`).
+struct WipedOffer(FullOffer);
+
+impl Drop for WipedOffer {
+    fn drop(&mut self) {
+        self.0.script.wipe_secrets();
+    }
+}
+
+/// Drops a secret parameter map while wiping every value on early error return (`TM-50`, `SI-18`).
+struct WipedSecrets(BTreeMap<String, String>);
+
+impl Drop for WipedSecrets {
+    fn drop(&mut self) {
+        for value in self.0.values_mut() {
+            crate::wipe_string(value);
+        }
+    }
+}
+
 /// The signature for one PC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -327,16 +390,16 @@ impl SigningRequest {
     }
 
     fn check_script(&self, script: &Script) -> Result<(), RequestProblem> {
-        let offer = FullOffer {
+        let offer = WipedOffer(FullOffer {
             job_id: self.request_id.clone(),
             created_ms: self.expires_ms.saturating_sub(JOB_LIFE_MS),
             expires_ms: self.expires_ms,
             timeout_s: self.timeout_s,
             output_cap_bytes: self.output_cap_bytes,
             script: script.clone(),
-        };
+        });
         let on_windows = interpreter_supports_os(self.interpreter, OsFamily::Windows);
-        if offer.validate().is_err() || (on_windows && script.check_for(OsFamily::Windows).is_err()) {
+        if offer.0.validate().is_err() || (on_windows && script.check_for(OsFamily::Windows).is_err()) {
             return Err(RequestProblem::Form);
         }
         Ok(())
@@ -370,8 +433,8 @@ impl SigningRequest {
     ) -> Result<Vec<ScriptStatement>, RequestProblem> {
         self.check(signed_ms)?;
         self.check_secrets(secrets)?;
-        let script = self.script(secrets);
-        self.check_script(&script)?;
+        let script = WipedScript(self.script(secrets));
+        self.check_script(&script.0)?;
         if salts.len() != self.targets.len() {
             return Err(RequestProblem::Signatures);
         }
@@ -381,9 +444,9 @@ impl SigningRequest {
         }
         let first = salts.first().copied().flatten();
         let of_first =
-            Action::of(&script, self.timeout_s, self.output_cap_bytes, first).map_err(|_| RequestProblem::Form)?;
+            Action::of(&script.0, self.timeout_s, self.output_cap_bytes, first).map_err(|_| RequestProblem::Form)?;
         for (target, salt) in self.targets.iter().zip(salts) {
-            let action = of_first.with_salt(&script, *salt).map_err(|_| RequestProblem::Form)?;
+            let action = of_first.with_salt(&script.0, *salt).map_err(|_| RequestProblem::Form)?;
             statements.push(ScriptStatement {
                 tenant_id: self.tenant_id.clone(),
                 target: target.target.clone(),
@@ -411,11 +474,12 @@ impl SigningRequest {
         secrets: BTreeMap<String, String>,
         salts: &[SecretSalt],
     ) -> Result<SignedRequest, RequestProblem> {
+        let mut secrets = WipedSecrets(secrets);
         if salts.len() != self.targets.len() {
             return Err(RequestProblem::Signatures);
         }
-        let used: Vec<Option<&SecretSalt>> = salts.iter().map(|salt| (!secrets.is_empty()).then_some(salt)).collect();
-        let statements = self.statements(signed_ms, &secrets, &used)?;
+        let used: Vec<Option<&SecretSalt>> = salts.iter().map(|salt| (!secrets.0.is_empty()).then_some(salt)).collect();
+        let statements = self.statements(signed_ms, &secrets.0, &used)?;
         let mut signatures = Vec::with_capacity(statements.len());
         for (statement, salt) in statements.iter().zip(used) {
             let envelope = statement.sign(key).map_err(|_| RequestProblem::Form)?;
@@ -431,7 +495,7 @@ impl SigningRequest {
             key_id: key.public_key().key_id(),
             signed_ms,
             signatures,
-            secrets,
+            secrets: std::mem::take(&mut secrets.0),
         })
     }
 

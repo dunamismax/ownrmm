@@ -51,3 +51,25 @@ pub mod update;
 pub mod webauthn;
 
 pub use error::{DecodeError, EncodeError};
+
+/// Best-effort in-place wipe of secret bytes without `unsafe` (`TM-50`, `SI-18`).
+///
+/// `ownrmm-proto` forbids `unsafe` and keeps its dependency tree minimal (no `zeroize` crate), so this writes zeros
+/// over the buffer, passes the slice through [`std::hint::black_box`] to prevent dead-store elimination, and issues a
+/// `SeqCst` compiler fence.
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Best-effort in-place wipe of a secret `String` (both live bytes and spare capacity) without `unsafe`
+/// (`TM-50`, `SI-18`).
+pub(crate) fn wipe_string(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    bytes.fill(0);
+    let capacity = bytes.capacity();
+    bytes.resize(capacity, 0);
+    std::hint::black_box(bytes.as_mut_slice());
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}

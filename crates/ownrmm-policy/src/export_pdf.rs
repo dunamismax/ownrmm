@@ -558,13 +558,19 @@ pub fn verify_and_extract_pdf(bytes: &[u8]) -> Result<ParsedPdf, String> {
             body_str[abs_len..].find(" >>\nstream\n").ok_or_else(|| "malformed stream header".to_owned())?;
         let declared_len: usize = body_str[abs_len..abs_len + digits_end].parse().map_err(|_| "bad /Length")?;
         let stream_start = abs_len + digits_end + " >>\nstream\n".len();
-        let stream_end = stream_start + declared_len;
-        if stream_end > body_str.len() || !body_str[stream_end..].starts_with("endstream\nendobj\n") {
+        let stream_end =
+            stream_start.checked_add(declared_len).ok_or_else(|| format!("stream /Length {declared_len} overflow"))?;
+        let Some(stream_body) = body_str.get(stream_start..stream_end) else {
+            return Err(format!("stream /Length {declared_len} mismatch"));
+        };
+        if !body_str.get(stream_end..).is_some_and(|rest| rest.starts_with("endstream\nendobj\n")) {
             return Err(format!("stream /Length {declared_len} mismatch"));
         }
-        extract_tj_literals(&body_str[stream_start..stream_end], &mut text_lines)?;
+        extract_tj_literals(stream_body, &mut text_lines)?;
         streams_found += 1;
-        cursor = stream_end + "endstream\nendobj\n".len();
+        cursor = stream_end
+            .checked_add("endstream\nendobj\n".len())
+            .ok_or_else(|| format!("stream /Length {declared_len} overflow"))?;
     }
     if streams_found != page_count {
         return Err(format!("stream count {streams_found} != page count {page_count}"));
@@ -734,5 +740,98 @@ mod tests {
             }
         }
         assert!(hit_err, "oversized PDF must abort incrementally");
+    }
+
+    #[test]
+    fn tm_45_verify_and_extract_pdf_rejects_overflowing_stream_length() {
+        let mut pdf = PdfBuilder::new("Overflow Test", 1_780_000_000_000, 64 * 1024).expect("init");
+        pdf.add_section("SECTION: TEST").expect("sec");
+        pdf.add_kv("Key", "Value").expect("kv");
+        let valid = pdf.finish().expect("finish");
+        let header = &valid[..15];
+        let valid_str = std::str::from_utf8(&valid[15..]).expect("ascii body");
+
+        // Replace the first stream's `/Length <n>` with `usize::MAX`, keeping xref offsets updated so the
+        // parser reaches the stream length check.
+        let len_marker = "<< /Length ";
+        let pos = valid_str.find(len_marker).expect("stream length marker");
+        let digits_start = pos + len_marker.len();
+        let digits_end = valid_str[digits_start..].find(" >>\nstream\n").expect("stream header end");
+        let huge = usize::MAX.to_string();
+        let delta = huge.len() - digits_end;
+
+        // Rebuild body up to `xref` with the overflowing `/Length` and adjust xref offsets for objects after it.
+        let xref_pos = valid_str.rfind("\nxref\n").expect("xref") + 1;
+        let mut crafted_body = String::new();
+        crafted_body.push_str(&valid_str[..digits_start]);
+        crafted_body.push_str(&huge);
+        crafted_body.push_str(&valid_str[digits_start + digits_end..xref_pos]);
+
+        let new_xref_offset = header.len() + crafted_body.len();
+        let mut lines = valid_str[xref_pos..].lines();
+        crafted_body.push_str(lines.next().expect("xref"));
+        crafted_body.push('\n');
+        crafted_body.push_str(lines.next().expect("range"));
+        crafted_body.push('\n');
+        crafted_body.push_str(lines.next().expect("obj 0"));
+        crafted_body.push('\n');
+        for line in lines {
+            if line.len() == 19 && line.ends_with(" 00000 n ") {
+                let off: usize = line[0..10].parse().expect("offset");
+                let adj = if off > header.len() + digits_start { off + delta } else { off };
+                crafted_body.push_str(&format!("{adj:010} 00000 n \n"));
+            } else if line == "startxref" {
+                crafted_body.push_str("startxref\n");
+                crafted_body.push_str(&format!("{new_xref_offset}\n"));
+                crafted_body.push_str("%%EOF\n");
+                break;
+            } else {
+                crafted_body.push_str(line);
+                crafted_body.push('\n');
+            }
+        }
+        let mut crafted = Vec::with_capacity(header.len() + crafted_body.len());
+        crafted.extend_from_slice(header);
+        crafted.extend_from_slice(crafted_body.as_bytes());
+
+        let err = verify_and_extract_pdf(&crafted).expect_err("overflowing /Length must error, not panic");
+        assert!(err.contains("overflow") || err.contains("mismatch"), "unexpected error: {err}");
+
+        // Also verify a wrapping `/Length` (`usize::MAX - stream_start + 1`, which wraps to 0 on release builds)
+        // is rejected cleanly rather than panicking on slice bounds.
+        let mut crafted_wrap = Vec::new();
+        let wrap_len = (usize::MAX - (digits_start + 1) + 1).to_string();
+        let wrap_delta = wrap_len.len() - digits_end;
+        let mut wrap_body = String::new();
+        wrap_body.push_str(&valid_str[..digits_start]);
+        wrap_body.push_str(&wrap_len);
+        wrap_body.push_str(&valid_str[digits_start + digits_end..xref_pos]);
+        let wrap_xref_offset = header.len() + wrap_body.len();
+        let mut wrap_lines = valid_str[xref_pos..].lines();
+        wrap_body.push_str(wrap_lines.next().expect("xref"));
+        wrap_body.push('\n');
+        wrap_body.push_str(wrap_lines.next().expect("range"));
+        wrap_body.push('\n');
+        wrap_body.push_str(wrap_lines.next().expect("obj 0"));
+        wrap_body.push('\n');
+        for line in wrap_lines {
+            if line.len() == 19 && line.ends_with(" 00000 n ") {
+                let off: usize = line[0..10].parse().expect("offset");
+                let adj = if off > header.len() + digits_start { off + wrap_delta } else { off };
+                wrap_body.push_str(&format!("{adj:010} 00000 n \n"));
+            } else if line == "startxref" {
+                wrap_body.push_str("startxref\n");
+                wrap_body.push_str(&format!("{wrap_xref_offset}\n"));
+                wrap_body.push_str("%%EOF\n");
+                break;
+            } else {
+                wrap_body.push_str(line);
+                wrap_body.push('\n');
+            }
+        }
+        crafted_wrap.extend_from_slice(header);
+        crafted_wrap.extend_from_slice(wrap_body.as_bytes());
+        let wrap_err = verify_and_extract_pdf(&crafted_wrap).expect_err("wrapping /Length must error, not panic");
+        assert!(wrap_err.contains("overflow") || wrap_err.contains("mismatch"), "unexpected error: {wrap_err}");
     }
 }

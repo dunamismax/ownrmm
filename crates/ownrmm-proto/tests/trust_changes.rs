@@ -19,8 +19,9 @@ fn id(number: u16) -> Id {
 }
 
 fn target(number: u16, hostname: String) -> Target {
-    let mut key = [0; 32];
-    key[..2].copy_from_slice(&number.to_be_bytes());
+    let mut seed = [0x42; 32];
+    seed[..2].copy_from_slice(&number.to_be_bytes());
+    let key = SigningKey::from_seed(KeyFamily::Device, &seed).public_key().to_bytes();
     Target { device_id: id(number), device_key: FixedBytes(key), hostname }
 }
 
@@ -139,7 +140,17 @@ fn si_91_a_file_of_pcs_has_each_pc_once() {
     for bad in [same_id, same_key, no_name, TrustPcsFile { format: 2, ..good.clone() }] {
         assert!(read(&bad).is_err(), "{bad:?}");
     }
-    let most = file((0..10_001).map(pc).collect());
+    let template = pc(1);
+    let most = file(
+        (0..10_001)
+            .map(|number| {
+                let mut entry = template.clone();
+                entry.target.device_id = id(number);
+                entry.target.hostname = format!("PC-{number}");
+                entry
+            })
+            .collect(),
+    );
     assert!(most.to_text().is_ok_and(|text| text.len() < TRUST_PCS_FILE_BYTES && TrustPcsFile::parse(&text).is_err()));
     let more = good.to_text().expect("a text").replacen('{', "{\"more\":1,", 1);
     assert!(TrustPcsFile::parse(&more).is_err());
@@ -168,4 +179,23 @@ fn print_the_seeds() {
     };
     let file = TrustPcsFile { format: 1, tenant_id: Id::from_bytes([9; 16]), made_ms: NOW, pcs: vec![pc] };
     println!("{}", file.to_text().expect("a file"));
+}
+
+#[test]
+fn si_91_pr_20_trust_pcs_file_rejects_invalid_device_key() {
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let invalid_keys =
+        [("all-zero small-order point", [0u8; 32]), ("identity point", identity), ("non-canonical y >= p", [0xff; 32])];
+
+    for (label, bad_key) in invalid_keys {
+        let pc = TrustPc {
+            target: Target { device_id: id(1), device_key: FixedBytes(bad_key), hostname: "PC-1".to_owned() },
+            site: "Front desk".to_owned(),
+            root_key_id: root(1).public_key().key_id(),
+        };
+        let file = TrustPcsFile { format: 1, tenant_id: Id::from_bytes([9; 16]), made_ms: NOW, pcs: vec![pc] };
+        let text = file.to_text().expect("serializes");
+        assert_eq!(TrustPcsFile::parse(&text), Err(Refusal::Malformed), "TrustPcsFile must reject {label}");
+    }
 }

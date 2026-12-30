@@ -604,3 +604,68 @@ fn mt_288_si_118_to_si_120_protection_signing_request_and_opened_request_discrim
     let pc_env = pc_exceptions(tenant).sign(&mallory()).expect("sign pc");
     assert_eq!(TenantExceptions::decode_unverified_envelope(&pc_env), Err(Refusal::Mismatch(Field::Kind)));
 }
+
+#[test]
+fn si_119_si_120_pr_20_protection_signing_request_rejects_invalid_device_key() {
+    use ownrmm_proto::encoding::Sha256Hex;
+    use ownrmm_proto::intent::{ProtectionSigningAct, ProtectionSigningRequest, RequestProblem};
+    use ownrmm_proto::policy::DEFENDER_FAMILY;
+
+    let tenant = id(0x10);
+    let key_list_env = KeyListDraft {
+        tenant_id: tenant.clone(),
+        serial: 1,
+        signed_ms: NOW - DAY,
+        expires_ms: NOW + 10 * DAY,
+        keys: vec![KeyEntry::for_scripts(&alice().public_key(), "Alice")],
+    }
+    .sign(&root())
+    .expect("sign key list");
+
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let invalid_keys =
+        [("all-zero small-order point", [0u8; 32]), ("identity point", identity), ("non-canonical y >= p", [0xff; 32])];
+
+    for (label, bad_key) in invalid_keys {
+        let bad_target = Target {
+            device_id: id(0x20),
+            device_key: ownrmm_proto::encoding::FixedBytes(bad_key),
+            hostname: "LAB-PC".to_owned(),
+        };
+        let req_pc = ProtectionSigningRequest {
+            request_id: id(0x61),
+            tenant_id: tenant.clone(),
+            server_ms: NOW,
+            key_list: key_list_env.clone(),
+            protection_act: ProtectionSigningAct::PcException {
+                target: bad_target.clone(),
+                site: "HQ".to_owned(),
+                statement_id: id(0x62),
+                policy_sha256: Sha256Hex([0xab; 32]),
+                exceptions: vec![Exception {
+                    family: DEFENDER_FAMILY.to_owned(),
+                    setting: "pua_protection".to_owned(),
+                    value: Value::Str("off".to_owned()),
+                    until_ms: None,
+                }],
+                expires_ms: NOW + DAY,
+            },
+        };
+        assert_eq!(req_pc.check(NOW), Err(RequestProblem::Form), "PcException must reject {label}");
+
+        let req_remove = ProtectionSigningRequest {
+            request_id: id(0x63),
+            tenant_id: tenant.clone(),
+            server_ms: NOW,
+            key_list: key_list_env.clone(),
+            protection_act: ProtectionSigningAct::RemoveAgent {
+                target: bad_target,
+                site: "HQ".to_owned(),
+                uninstall_request_id: id(0x64),
+                expires_ms: NOW + DAY,
+            },
+        };
+        assert_eq!(req_remove.check(NOW), Err(RequestProblem::Form), "RemoveAgent must reject {label}");
+    }
+}

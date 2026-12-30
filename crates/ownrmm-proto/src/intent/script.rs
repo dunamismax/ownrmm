@@ -204,6 +204,11 @@ impl fmt::Debug for SecretSalt {
 }
 
 impl SecretSalt {
+    /// Overwrites the 32 salt bytes in place (`TM-50`, `SI-18`). Also run automatically on [`Drop`].
+    pub fn wipe(&mut self) {
+        crate::wipe_bytes(&mut self.0.0);
+    }
+
     /// The commitment to one secret parameter. A name holds no zero byte, so no two pairs of a name and a value
     /// give the same input.
     #[must_use]
@@ -215,6 +220,12 @@ impl SecretSalt {
         hash.update([0]);
         hash.update(value.as_bytes());
         Sha256Hex(hash.finalize().into())
+    }
+}
+
+impl Drop for SecretSalt {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 

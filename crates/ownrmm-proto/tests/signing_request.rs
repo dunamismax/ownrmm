@@ -116,7 +116,8 @@ fn si_50_a_key_of_another_family_or_off_the_list_signs_nothing() {
     let other = request.sign(&key(KeyFamily::Operator, 5), &code(), NOW, BTreeMap::new(), &salts(1)).expect("signed");
     assert_eq!(request.accept(&other, &list()).err(), Some(RequestProblem::Signer(Refusal::UnknownSigner)));
     // Naming a key that is on the list does not make it that key's signature.
-    let forged = SignedRequest { key_id: key(KeyFamily::Operator, 2).public_key().key_id(), ..other };
+    let mut forged = other;
+    forged.key_id = key(KeyFamily::Operator, 2).public_key().key_id();
     assert_eq!(request.accept(&forged, &list()).err(), Some(RequestProblem::Mismatch));
 }
 
@@ -236,6 +237,35 @@ fn si_111_device_pin_code_is_deterministic_independent_of_device_id_and_strict_o
     // Wire form of Target is unchanged (SI-111 item 5).
     let encoded = serde_json::to_string(&t1).expect("json");
     assert!(!encoded.contains("pin_code"));
+}
+
+#[test]
+fn tm_50_si_18_secret_salt_and_signed_request_have_zeroizing_drop() {
+    assert!(std::mem::needs_drop::<SecretSalt>(), "SecretSalt must implement Drop to wipe salt bytes");
+    assert!(std::mem::needs_drop::<SignedRequest>(), "SignedRequest must implement Drop to wipe secret parameters");
+    assert!(std::mem::needs_drop::<CodeText>(), "CodeText must implement Drop to wipe signing code text");
+    assert!(std::mem::needs_drop::<SigningCode>(), "SigningCode must implement Drop to wipe signing code");
+
+    // Explicit wipe clears salt bytes, secret parameter values, code text, and Script secret_env values.
+    let mut salt = SecretSalt(FixedBytes([0xA5; 32]));
+    salt.wipe();
+    assert_eq!(salt.0.0, [0u8; 32]);
+
+    let req = request(2);
+    let secrets = BTreeMap::from([("S".to_owned(), "hunter22-secret".to_owned())]);
+    let mut signed = req.sign(&key(KeyFamily::Operator, 2), &code(), NOW + 5, secrets, &salts(2)).expect("signed");
+    signed.wipe();
+    assert!(signed.code.0.is_empty());
+    assert!(signed.secrets.values().all(String::is_empty));
+    assert!(signed.signatures.iter().all(|sig| sig.salt.as_ref().is_some_and(|s| s.0.0 == [0u8; 32])));
+
+    let mut script = ownrmm_proto::job::Script::new(Interpreter::Powershell, "Write-Output 1".to_owned());
+    script.env.insert("PUBLIC".to_owned(), "keep-me".to_owned());
+    script.env.insert("SECRET".to_owned(), "wipe-me".to_owned());
+    script.secret_env = vec!["SECRET".to_owned()];
+    script.wipe_secrets();
+    assert_eq!(script.env.get("PUBLIC").map(String::as_str), Some("keep-me"));
+    assert_eq!(script.env.get("SECRET").map(String::as_str), Some(""));
 }
 
 proptest! {

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use ownrmm_proto::DecodeError;
+use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::intent::protection::in_order;
 use ownrmm_proto::intent::{
@@ -535,13 +536,28 @@ impl Values {
             }
         }
 
-        // A PC sees only its own ring (`PF-11`). One that is not known counts as `manual` (`WU-55`).
-        let own = ring.as_known().map(|ring| ring_name(*ring));
-        let approval = own.and_then(|own| ring_approval.get(own)).map(|merged| one(merged, |v| text(v.as_str())));
-        let manual = Setting::One { value: text("manual"), operator_set: true };
-        self.set(WINDOWS_UPDATE_FAMILY, "own_ring_approval", approval.unwrap_or(manual));
-        if let Some(wait) = own.and_then(|own| ring_wait_days.get(own)) {
-            self.set(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days", one(wait, number));
+        // A PC sees only its own ring (`PF-11`). A ring this version does not know is an unknown value and
+        // below every floor (`PF-4`, item 1): never collapse it to `"manual"` (which an exception could cover)
+        // or pass through a raw unknown ring string (which could spell `"automatic"` or `"manual"`).
+        match ring.as_known() {
+            Some(known_ring) => {
+                let own = ring_name(*known_ring);
+                let approval =
+                    ring_approval.get(own).map_or(Setting::One { value: Value::Null, operator_set: true }, |merged| {
+                        one(merged, |v| text(v.as_str()))
+                    });
+                self.set(WINDOWS_UPDATE_FAMILY, "own_ring_approval", approval);
+                if let Some(wait) = ring_wait_days.get(own) {
+                    self.set(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days", one(wait, number));
+                }
+            }
+            None => {
+                self.set(
+                    WINDOWS_UPDATE_FAMILY,
+                    "own_ring_approval",
+                    Setting::One { value: Value::Null, operator_set: true },
+                );
+            }
         }
 
         let mut held = BTreeSet::new();
@@ -1250,30 +1266,79 @@ impl Floor {
             );
         }
 
-        // 3. `own_ring_approval` for `ring_name`.
-        if let Some(merged) = enforced.ring_approval.get_mut(ring_name) {
-            raise_scalar(
-                WINDOWS_UPDATE_FAMILY,
-                "own_ring_approval",
-                merged,
-                &floor_now,
-                |v| text(v.as_str()),
-                parse_ring_approval,
-                &mut raised,
-            );
-        }
+        // 3 & 4. `own_ring_approval` and `own_ring_wait_days` (`PF-5`, `PF-11`, `PF-16`).
+        // Defense-in-depth: if `enforced.ring` is unknown (`schema_version "1.1"`) while the active floor
+        // requires `own_ring_approval = "automatic"`, raise `enforced.ring` to a known ring (`DeviceRing::Standard`)
+        // so `UpdateSettings::read` cannot remain permanently frozen at `RingRule::Manual("ring")`.
+        let approval_name = SettingName::new(WINDOWS_UPDATE_FAMILY, "own_ring_approval");
+        let wait_name = SettingName::new(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days");
+        let floor_requires_automatic = matches!(
+            floor_now.get(&approval_name),
+            Some(Setting::One { value, .. }) if parse_ring_approval(value) == Some(RingApproval::Automatic)
+        );
+        let effective_ring = match enforced.ring.as_known() {
+            Some(known_ring) => {
+                if ring_name.is_empty() {
+                    crate::updates::ring_name(*known_ring)
+                } else {
+                    ring_name
+                }
+            }
+            None if floor_requires_automatic => {
+                enforced.ring = PolicyValue::Known(DeviceRing::Standard);
+                raised.push(approval_name.clone());
+                crate::updates::ring_name(DeviceRing::Standard)
+            }
+            None => ring_name,
+        };
+        if !effective_ring.is_empty() {
+            if let Some(merged) = enforced.ring_approval.get_mut(effective_ring) {
+                raise_scalar(
+                    WINDOWS_UPDATE_FAMILY,
+                    "own_ring_approval",
+                    merged,
+                    &floor_now,
+                    |v| text(v.as_str()),
+                    parse_ring_approval,
+                    &mut raised,
+                );
+            } else if floor_requires_automatic {
+                enforced.ring_approval.insert(
+                    effective_ring.to_owned(),
+                    MergedScalar {
+                        value: PolicyValue::Known(RingApproval::Automatic),
+                        source: floor_operator_source(),
+                        lock: None,
+                        refused: Vec::new(),
+                    },
+                );
+                raised.push(approval_name);
+            }
 
-        // 4. `own_ring_wait_days` for `ring_name` (clamped down to `floor_wait_days`).
-        if let Some(merged) = enforced.ring_wait_days.get_mut(ring_name) {
-            raise_scalar(
-                WINDOWS_UPDATE_FAMILY,
-                "own_ring_wait_days",
-                merged,
-                &floor_now,
-                number,
-                parse_u64,
-                &mut raised,
-            );
+            if let Some(merged) = enforced.ring_wait_days.get_mut(effective_ring) {
+                raise_scalar(
+                    WINDOWS_UPDATE_FAMILY,
+                    "own_ring_wait_days",
+                    merged,
+                    &floor_now,
+                    number,
+                    parse_u64,
+                    &mut raised,
+                );
+            } else if let Some(Setting::One { value, .. }) = floor_now.get(&wait_name)
+                && let Some(days) = parse_u64(value)
+            {
+                enforced.ring_wait_days.insert(
+                    effective_ring.to_owned(),
+                    MergedScalar {
+                        value: PolicyValue::Known(days),
+                        source: floor_operator_source(),
+                        lock: None,
+                        refused: Vec::new(),
+                    },
+                );
+                raised.push(wait_name);
+            }
         }
 
         // 5. `held_updates` (strip any hold/decline/unknown decision not allowed by floor; preserve approvals).

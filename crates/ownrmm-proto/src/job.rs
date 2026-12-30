@@ -64,6 +64,7 @@ pub const RESERVED_ENV_NAMES: &[&str] = &[
     // Search & interpreter
     "PATH",
     "PATHEXT",
+    "NODEFAULTCURRENTDIRECTORYINEXEPATH",
     "COMSPEC",
     "SHELL",
     "ENV",
@@ -128,8 +129,19 @@ pub const RESERVED_ENV_NAMES: &[&str] = &[
 ];
 
 /// Environment variable name prefixes reserved by PR-150 (compared case-insensitively after ASCII uppercasing).
-pub const RESERVED_ENV_PREFIXES: &[&str] =
-    &["LD_", "DYLD_", "PYTHON", "PSMODULE", "POWERSHELL_", "COR_", "COMPLUS_", "DOTNET_", "BASH_", "OWNRMM_"];
+pub const RESERVED_ENV_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "PSMODULE",
+    "POWERSHELL_",
+    "COR_",
+    "CORECLR_",
+    "COMPLUS_",
+    "DOTNET_",
+    "BASH_",
+    "OWNRMM_",
+];
 
 /// Whether `name` is reserved by PR-150 and must be refused when saving a script or queueing a job.
 #[must_use]
@@ -209,6 +221,15 @@ impl Script {
             env: BTreeMap::new(),
             stdin: None,
             secret_env: Vec::new(),
+        }
+    }
+
+    /// Overwrites every secret environment parameter named in `secret_env` in place (`TM-50`, `SI-18`).
+    pub fn wipe_secrets(&mut self) {
+        for name in &self.secret_env {
+            if let Some(value) = self.env.get_mut(name) {
+                crate::wipe_string(value);
+            }
         }
     }
 

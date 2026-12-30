@@ -18,7 +18,7 @@ use crate::encoding::{Id, Sha256Hex, is_name, require};
 use crate::error::{DecodeError, EncodeError};
 use crate::json::{self, Value};
 use crate::limits::KIB;
-use crate::sign::{Envelope, Purpose, SigningKey};
+use crate::sign::{Envelope, KeyFamily, PublicKey, Purpose, SigningKey};
 
 /// The name of the check that a PC with a floor reports, beside [`super::trust::USE_SCRIPT`] (`PF-22`).
 pub const ENFORCES_PROTECTION: &str = "protection";
@@ -535,7 +535,7 @@ impl ProtectionSigningRequest {
                 exceptions,
                 expires_ms,
             } => {
-                if !target.is_valid() {
+                if !target.is_valid() || PublicKey::from_bytes(KeyFamily::Device, &target.device_key.0).is_err() {
                     return Err(RequestProblem::Form);
                 }
                 if !(1..=EXCEPTION_ITEMS).contains(&exceptions.len()) {
@@ -563,7 +563,7 @@ impl ProtectionSigningRequest {
                 }
             }
             ProtectionSigningAct::RemoveAgent { target, site: _, uninstall_request_id, expires_ms } => {
-                if !target.is_valid() {
+                if !target.is_valid() || PublicKey::from_bytes(KeyFamily::Device, &target.device_key.0).is_err() {
                     return Err(RequestProblem::Form);
                 }
                 if *expires_ms <= now_ms {

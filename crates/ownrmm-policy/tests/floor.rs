@@ -1881,3 +1881,64 @@ fn pf_10_pf_11_pf_13_pf_15_required_for_transition_covers_all_rules_and_never_fl
     assert!(!covers_refused_settings(&pol, &refused, &[], &at(NOW)));
     assert!(covers_refused_settings(&pol, &refused, &[list_items[4].clone()], &at(NOW)));
 }
+
+#[test]
+fn pf_4_pf_5_pf_16_tm_60_unknown_ring_cannot_freeze_updates_via_manual_exception() {
+    use ownrmm_policy::{RingRule, UpdateSettings};
+
+    let start = Floor::start(BOTH);
+    let expired_manual = [item(WINDOWS_UPDATE_FAMILY, "own_ring_approval", text("manual"), Some(NOW - 1))];
+    let live_timed_manual = [item(WINDOWS_UPDATE_FAMILY, "own_ring_approval", text("manual"), Some(NOW + DAY))];
+    let permanent_manual = [item(WINDOWS_UPDATE_FAMILY, "own_ring_approval", text("manual"), None)];
+
+    // Unknown rings (including strings that happen to spell `"manual"` or `"automatic"`) must be
+    // refused unconditionally under PF-4 item 1, even when a live, permanent, or expired
+    // `own_ring_approval = "manual"` exception is present.
+    for unknown_ring in ["frozen", "nightly", "manual", "automatic"] {
+        let doc = update_policy(DeviceRing::Standard, WindowsUpdatePolicyDocument::default(), Vec::new(), |s| {
+            s.ring = PolicyValue::Unknown(UnknownPolicyValue::String(unknown_ring.to_owned()));
+        });
+        let values = Values::of(&doc);
+        for (label, excs) in [
+            ("none", &[][..]),
+            ("expired_manual", &expired_manual[..]),
+            ("live_timed_manual", &live_timed_manual[..]),
+            ("permanent_manual", &permanent_manual[..]),
+        ] {
+            assert_eq!(
+                refused(&start, &values, excs, NOW),
+                ["windows_update.own_ring_approval"],
+                "unknown ring {unknown_ring:?} with exception set {label} must be refused"
+            );
+        }
+    }
+
+    // Defense-in-depth (`PF-5`, `PF-16`): even if a held policy carries an unknown ring while the
+    // active floor requires `own_ring_approval = "automatic"`, `apply_to_windows_update` must raise
+    // it to a known automatic ring and report `windows_update.own_ring_approval` in `raised`.
+    let mut unknown_wu = compiled_update_settings(
+        WindowsUpdatePolicyDocument {
+            ring_approval: BTreeMap::from([(DeviceRing::Standard, ScalarOverride::unlocked(RingApproval::Manual))]),
+            ring_wait_days: BTreeMap::from([(DeviceRing::Standard, ScalarOverride::unlocked(21))]),
+            ..WindowsUpdatePolicyDocument::default()
+        },
+        Vec::new(),
+    );
+    unknown_wu.ring = PolicyValue::Unknown(UnknownPolicyValue::String("frozen".to_owned()));
+
+    let (enforced, raised) = start.apply_to_windows_update(&unknown_wu, "", &at(NOW));
+    assert!(
+        raised.contains(&SettingName::new(WINDOWS_UPDATE_FAMILY, "own_ring_approval")),
+        "raised must report own_ring_approval, got {raised:?}"
+    );
+    assert!(
+        raised.contains(&SettingName::new(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days")),
+        "raised must also clamp own_ring_wait_days, got {raised:?}"
+    );
+    let effective = UpdateSettings::of(Some(&enforced));
+    assert_eq!(
+        effective.ring,
+        RingRule::After(14),
+        "automatic Windows Updates must not stay frozen when floor requires automatic"
+    );
+}
