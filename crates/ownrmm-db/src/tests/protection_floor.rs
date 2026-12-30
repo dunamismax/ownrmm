@@ -21,7 +21,7 @@ use super::{ADMIN, ADMIN_SESSION, T0, id, new_id, seed_platform};
 use crate::cross_tenant::Claimed;
 use crate::testing::{TestDatabase, run};
 use crate::{
-    CommitPatchReportInput, CommitPolicyReportInput, ConfirmUninstallInput, Hold, NewDevice, PlatformTx,
+    CommitPatchReportInput, CommitPolicyReportInput, ConfirmUninstallInput, Hold, NewDevice, PlatformTx, PolicyTarget,
     RecordHelloPolicyOutcome, RecordPolicyAckOutcome, RequestUninstallOutcome, SaveCompiledPolicyInput,
     StorePolicyStatementOutcome, SuperAdminView, TenantScope,
 };
@@ -398,6 +398,7 @@ fn mt_283_mt_284_signed_uninstall_lifecycle_and_withdrawal_clearing() {
         {
             let mut tx = scope.begin(&db).await.expect("tx");
             tx.lock_tenant(Hold::Exclusive).await.expect("lock");
+            let _ = tx.lock_active_devices_for_policy_target(&PolicyTarget::Tenant).await.expect("lock devices");
             for (d, k) in [(&dev1, 1u8), (&dev2, 2u8)] {
                 tx.save_compiled_policy(&SaveCompiledPolicyInput {
                     row_id: new_id(u32::from(k) + 90),

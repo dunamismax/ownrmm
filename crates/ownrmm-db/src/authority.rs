@@ -338,6 +338,16 @@ impl Held {
         Ok(())
     }
 
+    /// Notes one individual row locked by a batch statement already recorded with [`Held::take_batch`], so
+    /// subsequent guarded statements at lower places can prove via [`Held::require_exclusive`] or
+    /// [`Held::require_held`] that this specific row is held while keeping the `ALL` sentinel in place.
+    pub(crate) fn note_batch_row(&mut self, place: Place, key: Uuid, hold: Hold) {
+        debug_assert!(self.held(place, ALL).is_some_and(|have| have >= hold));
+        if self.held(place, key).is_none() {
+            self.rows.push((place, key, hold));
+        }
+    }
+
     /// Notes an operator this transaction is about to insert: the address, which is what another
     /// transaction can hold or wait for, and the new row, which is this transaction's own.
     ///
@@ -1073,15 +1083,22 @@ mod tests {
             held.take(Place::Device, id(8), Hold::Exclusive).expect("ascending device");
         }
 
-        // After a batch lock at an ordered place, no individual row at that place may follow.
+        // After a batch lock at an ordered place, no individual row at that place may follow, while rows
+        // actually locked by the batch can satisfy `require_exclusive` for guarded writes at lower places.
         let mut held = Held::default();
         held.take(Place::Tenant, id(1), Hold::Exclusive).expect("exclusive tenant");
+        let mark = held.mark();
         held.take_batch(Place::Device, Hold::Exclusive).expect("ordered device batch");
+        held.note_batch_row(Place::Device, id(5), Hold::Exclusive);
+        held.require_exclusive(Place::Device, id(5)).expect("noted batch device satisfies guard");
+        assert!(refused(held.require_exclusive(Place::Device, id(9))), "unnoted device does not satisfy guard");
         assert!(refused(held.take(Place::Device, id(9), Hold::Exclusive)));
         assert!(refused(held.take_batch(Place::Device, Hold::Exclusive)));
         held.take_batch(Place::Job, Hold::Exclusive).expect("jobs after devices");
         held.take_batch(Place::Alert, Hold::Exclusive).expect("alerts after jobs");
         held.take(Place::TenantHead, ONE, Hold::Exclusive).expect("tenant head");
         held.take(Place::PlatformHead, ONE, Hold::Exclusive).expect("platform head");
+        held.rewind(mark);
+        assert!(refused(held.require_exclusive(Place::Device, id(5))), "rewind drops batch rows too");
     }
 }

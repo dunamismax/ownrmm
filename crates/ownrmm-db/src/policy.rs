@@ -766,12 +766,16 @@ impl TenantTx {
                 .await?
             }
         };
+        for &uuid in &rows {
+            self.held.note_batch_row(Place::Device, uuid, Hold::Exclusive);
+        }
         Ok(rows.into_iter().map(convert::id).collect())
     }
 
     /// Persists one device's compiled effective policy (`MT-62`, `PR-95`, `PR-175` item 2, `MT-114`).
     /// Preserves `version` when `sha256` is unchanged while still refreshing `global_policy_version`,
     /// `builtin_policy_version`, `unsupported_families`, `compiled_at`, and clearing `devices.policy_lease_until`.
+    /// The caller holds the device's row exclusively at place 11 (`MT-95`).
     ///
     /// # Errors
     ///
@@ -782,6 +786,7 @@ impl TenantTx {
     ) -> Result<SaveCompiledPolicyOutcome, Error> {
         let device_uuid = convert::uuid(&input.device_id)?;
         let row_uuid = convert::uuid(&input.row_id)?;
+        self.held.require_exclusive(Place::Device, device_uuid)?;
         self.held.take(Place::CompiledPolicy, device_uuid, Hold::Exclusive)?;
 
         let existing = sqlx::query!(
@@ -907,6 +912,7 @@ impl TenantTx {
     /// [`ErrorKind::LockOrder`] or a database error.
     pub async fn mark_policy_due(&mut self, device_id: &Id) -> Result<(), Error> {
         let device_uuid = convert::uuid(device_id)?;
+        self.held.require_exclusive(Place::Device, device_uuid)?;
         self.held.take(Place::CompiledPolicy, device_uuid, Hold::Exclusive)?;
         // The platform's version begins at 1.
         sqlx::query!(

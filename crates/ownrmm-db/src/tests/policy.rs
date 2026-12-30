@@ -1957,3 +1957,109 @@ fn pr_175_4_mt_114_3_mt_122_3_locked_reads_see_post_wait_compiled_policy() {
         database.destroy().await;
     });
 }
+
+/// `MT-95`: `save_compiled_policy` (which updates `app.devices.policy_lease_until` after `Place::CompiledPolicy`)
+/// and `mark_policy_due` must require `Place::Device` held exclusively for the target device — refusing callers
+/// that hold only the tenant row or that batch-locked a disjoint device set.
+#[test]
+fn mt_95_save_compiled_policy_and_mark_policy_due_require_exclusive_device_lock() {
+    run(async {
+        let Some((database, admin)) = two_tenants().await else { return };
+        let db = database.connect(4).await;
+        let tenant1 = id(&fixture_id(1, 1));
+        let site1 = id(&fixture_id(1, 2));
+        let dev1 = id(&fixture_id(1, 6));
+        let dev2 = new_id(950);
+        let admin_id = id(ADMIN);
+        let scope1 = TenantScope::for_operator(&db, &admin_id, &tenant1).await.expect("scope").expect("found");
+
+        // Add a second active device in tenant 1 so we can prove batch-locking dev1 alone does not authorize dev2.
+        let mut seed = scope1.begin(&db).await.expect("seed tx");
+        assert_eq!(seed.lock_tenant(Hold::Exclusive).await.expect("tenant"), Some(false));
+        assert!(
+            seed.insert_device(&crate::NewDevice {
+                id: dev2.clone(),
+                site: site1.clone(),
+                public_key: [0x95; 32],
+                enrollment_token: None,
+                enrolled_ms: T0,
+                hostname: Some("dev2".to_owned()),
+                os_family: Some(ownrmm_proto::encoding::OsFamily::Windows),
+                os_version: Some("10.0.26100".to_owned()),
+                arch: Some(ownrmm_proto::encoding::Arch::X86_64),
+                agent_version: Some("0.1.0".to_owned()),
+            })
+            .await
+            .expect("insert dev2")
+        );
+        seed.commit().await.expect("commit seed");
+
+        for mode in [Hold::Shared, Hold::Exclusive] {
+            let mut tx = scope1.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(mode).await.expect("tenant"), Some(false));
+            let err = tx
+                .save_compiled_policy(&SaveCompiledPolicyInput {
+                    row_id: new_id(951),
+                    device_id: dev1.clone(),
+                    sha256: [0xab; 32],
+                    document: b"{}",
+                    unsupported_families: &[],
+                    global_policy_version: 0,
+                    builtin_policy_version: 1,
+                    compiled_ms: T0,
+                })
+                .await
+                .expect_err("save_compiled_policy without device lock must be refused");
+            assert_eq!(err.kind(), ErrorKind::LockOrder);
+            let err = tx.mark_policy_due(&dev1).await.expect_err("mark_policy_due without device lock must be refused");
+            assert_eq!(err.kind(), ErrorKind::LockOrder);
+            let _ = tx.rollback().await;
+        }
+
+        // Batch-locking dev1 via `lock_active_devices_for_targets` authorizes dev1 and still refuses dev2.
+        let mut tx = scope1.begin(&db).await.expect("batch tx");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant"), Some(false));
+        let locked =
+            tx.lock_active_devices_for_targets(&[PolicyTarget::Device(dev1.clone())]).await.expect("lock target");
+        assert_eq!(locked.len(), 1);
+        assert_eq!(locked[0].device_id, dev1);
+
+        let err = tx
+            .save_compiled_policy(&SaveCompiledPolicyInput {
+                row_id: new_id(952),
+                device_id: dev2.clone(),
+                sha256: [0xcd; 32],
+                document: b"{}",
+                unsupported_families: &[],
+                global_policy_version: 0,
+                builtin_policy_version: 1,
+                compiled_ms: T0,
+            })
+            .await
+            .expect_err("unlocked dev2 must be refused");
+        assert_eq!(err.kind(), ErrorKind::LockOrder);
+        assert_eq!(
+            tx.mark_policy_due(&dev2).await.expect_err("unlocked dev2 mark_policy_due").kind(),
+            ErrorKind::LockOrder
+        );
+
+        tx.save_compiled_policy(&SaveCompiledPolicyInput {
+            row_id: new_id(953),
+            device_id: dev1.clone(),
+            sha256: [0xef; 32],
+            document: b"{}",
+            unsupported_families: &[],
+            global_policy_version: 0,
+            builtin_policy_version: 1,
+            compiled_ms: T0,
+        })
+        .await
+        .expect("locked dev1 save_compiled_policy");
+        tx.mark_policy_due(&dev1).await.expect("locked dev1 mark_policy_due");
+        tx.commit().await.expect("commit batch tx");
+
+        admin.close().await.expect("close admin");
+        db.close().await;
+        database.destroy().await;
+    });
+}

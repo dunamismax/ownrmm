@@ -841,6 +841,7 @@ impl TenantTx {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
+            self.held.note_batch_row(Place::Device, row.id, Hold::Exclusive);
             out.push(ActiveDevicePolicyInput {
                 device_id: convert::id(row.id),
                 site_id: convert::id(row.site_id),

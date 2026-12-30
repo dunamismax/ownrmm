@@ -165,14 +165,24 @@ async fn save_compiled(world: &World, scope: &TenantScope, device_id: &Id, drift
     let (bytes, hash) = compiled_defender_doc(drift_interval_minutes);
     let mut tx = scope.begin(&world.db).await.expect("begin save_compiled");
     assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+    let (global_policy_version, builtin_policy_version) =
+        match tx.lock_device_for_recompile(device_id).await.expect("lock device") {
+            ownrmm_db::RecompileDeviceCheck::Due { global_policy_version, builtin_policy_version }
+            | ownrmm_db::RecompileDeviceCheck::AlreadyCurrent {
+                global_policy_version, builtin_policy_version, ..
+            } => (global_policy_version, builtin_policy_version),
+            ownrmm_db::RecompileDeviceCheck::RevokedOrMissing => {
+                panic!("save_compiled called for revoked or missing device")
+            }
+        };
     tx.save_compiled_policy(&SaveCompiledPolicyInput {
         row_id: new_id().expect("compiled row id"),
         device_id: device_id.clone(),
         sha256: hash,
         document: &bytes,
         unsupported_families: &[],
-        global_policy_version: 0,
-        builtin_policy_version: 1,
+        global_policy_version,
+        builtin_policy_version,
         compiled_ms: world.now_ms(),
     })
     .await
