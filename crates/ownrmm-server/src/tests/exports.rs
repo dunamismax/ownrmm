@@ -2382,3 +2382,131 @@ fn p3_3_criteria_1_to_3_dashboard_csv_pdf_reconciliation_win10_esu_and_latency_e
         owned.stop().await;
     });
 }
+
+#[test]
+fn tm_57_mt_299_q_300_slow_export_client_holds_export_permit_and_is_cut_off_at_idle_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds {
+            export_per_operator: 1,
+            export_concurrency: 2,
+            export_wait: Duration::from_millis(100),
+            export_time: Duration::from_secs(5),
+            export_idle: Duration::from_millis(350),
+            ..roomy_bounds()
+        };
+        let Some(owned) = World::start(bounds).await else { return };
+        let world = &owned;
+        let now = eval_now_ms();
+        world.wall().set_ms(now);
+        world.wall().stop();
+
+        let admin = world.operator("slow-exp-admin", true).await;
+        let admin_cookie = world.session(&admin).await;
+        let tenant = world.tenant(&admin_cookie, "Slow Export Clinic").await;
+        let auditor = world.operator("slow-exp-auditor", false).await;
+        world.give(&tenant, &admin, &auditor, Role::Auditor).await;
+        let aud_cookie = world.session(&auditor).await;
+
+        let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.unwrap().unwrap();
+        let site = create_site(world, &scope, "Primary Clinic Site").await;
+
+        // Seed 32 devices with 120 patch updates each (~3,840 rows -> ~2+ MiB CSV) to saturate loopback send buffers.
+        for d in 0..32u8 {
+            let dev = seed_device(
+                world,
+                &scope,
+                &site,
+                &format!("SLOW-EXP-WORKSTATION-{d:02}"),
+                DeviceRing::Standard,
+                100 + d,
+                now - 30 * DAY_MS,
+            )
+            .await;
+            let mut updates: Vec<OfferedUpdate> = (0..120u32)
+                .map(|k| {
+                    make_offered_update(
+                        new_id().expect("upd id"),
+                        5_000_000 + u32::from(d) * 1000 + k,
+                        &format!("2026-06 Cumulative Security Update for Windows 11 Version 24H2 ({d:02}-{k:04})"),
+                        Some(PatchSeverity::Important),
+                        now - 5 * DAY_MS,
+                    )
+                })
+                .collect();
+            updates.sort_by(|a, b| a.identity.cmp(&b.identity));
+            store_patch_report(
+                world,
+                &scope,
+                &dev,
+                &make_snapshot_report(1, now - 60_000, updates, Vec::new()),
+                now - 60_000,
+            )
+            .await;
+        }
+
+        let path = format!("/api/v1/tenants/{tenant}/patch-compliance/export?format=csv");
+        let addr = world.server.address(Listener::Operator);
+        let raw_req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             host: rmm.example.test\r\n\
+             x-ownrmm-proxy: {OPERATOR_MARK}\r\n\
+             x-ownrmm-client-address: {CLIENT}\r\n\
+             cookie: {aud_cookie}\r\n\r\n"
+        );
+
+        // Connection 1: open export, read only 256 bytes (status + headers), then stop reading.
+        let mut slow = TcpStream::connect(addr).await.expect("connect slow export");
+        slow.write_all(raw_req.as_bytes()).await.expect("write slow export req");
+        let mut head_buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(5), slow.read(&mut head_buf))
+            .await
+            .expect("export headers arrive")
+            .expect("read export headers");
+        assert!(
+            n > 0 && std::str::from_utf8(&head_buf[..n]).unwrap_or("").starts_with("HTTP/1.1 200 "),
+            "expected 200 on first export"
+        );
+
+        // While connection 1 is stalled mid-stream, a second concurrent export by the same auditor MUST
+        // observe `export_per_operator = 1` (`429 rate_limited`) because ExportPermit is held by the body stream!
+        let second = world.call("GET", &path, Some(&aud_cookie), None).await;
+        assert_eq!(
+            second.status, 429,
+            "TM-57 / MT-299: stalled export must retain ExportPermit until write completes or aborts (got {})",
+            second.status
+        );
+
+        // Wait past `export_idle = 350 ms` so the server cuts off connection 1 and drops its ExportPermit.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let mut drained = n;
+        let mut buf = [0u8; 16_384];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), slow.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(k)) => drained += k,
+                Err(_) => break,
+            }
+        }
+        drop(slow);
+
+        // Once the stalled export is cut off, the auditor's permit is released and a normal export succeeds,
+        // and we verify the stalled client received strictly fewer bytes than the full export.
+        let third = world.call("GET", &path, Some(&aud_cookie), None).await;
+        assert_eq!(third.status, 200, "permit must be released after slow export cutoff");
+        assert!(
+            third.body.len() > 1_000_000,
+            "fixture must exceed 1 MiB to saturate loopback buffers, got {} B",
+            third.body.len()
+        );
+        assert!(
+            drained < third.body.len(),
+            "stalled export must be cut off before finishing ({drained} vs {} B)",
+            third.body.len()
+        );
+
+        owned.stop().await;
+    });
+}

@@ -40,7 +40,7 @@ use ownrmm_proto::api::{
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{Id, b64_decode, sha256};
 use ownrmm_proto::json::Value;
-use ownrmm_proto::webauthn::RegistrationResponse;
+use ownrmm_proto::webauthn::{Reason, RegistrationResponse};
 
 use crate::access::{Setup, setup_lookup};
 use crate::ceremony::{
@@ -115,10 +115,12 @@ async fn consume(
         .map_err(|error| database_refusal(state, &error))
 }
 
-/// A ceremony to begin for this setup, at the time the request is judged at.
+/// A ceremony to begin for this setup, at `now_ms`.
+#[expect(clippy::too_many_arguments, reason = "explicit ceremony parameters")]
 fn ceremony_of(
     state: &Shared,
     setup: &Setup,
+    now_ms: u64,
     id: Id,
     purpose: CeremonyPurpose,
     browser: &Browser,
@@ -132,8 +134,8 @@ fn ceremony_of(
         binding: setup.binding(),
         challenge,
         carries,
-        begun_ms: setup.now_ms,
-        expires_ms: setup.now_ms.saturating_add(ceremony::lifetime_ms(&state.bounds)),
+        begun_ms: now_ms,
+        expires_ms: now_ms.saturating_add(ceremony::lifetime_ms(&state.bounds)),
     }
 }
 
@@ -171,7 +173,16 @@ async fn try_password(
 
     let mut setup = found.change(state).await?;
     let carries = CeremonyCarries::PendingPassword { password: hash, seed: sealed };
-    let new = ceremony_of(state, &setup, ceremony_id.clone(), CeremonyPurpose::SetupPassword, &browser, None, carries);
+    let new = ceremony_of(
+        state,
+        &setup,
+        setup.now_ms,
+        ceremony_id.clone(),
+        CeremonyPurpose::SetupPassword,
+        &browser,
+        None,
+        carries,
+    );
     setup.tx.begin_ceremony(&new, state.bounds.ceremonies()).await.map_err(|error| database_refusal(state, &error))?;
     setup.commit(state, None).await?;
     // The seed is in this one answer and can never be read again (OA-5).
@@ -204,13 +215,14 @@ async fn try_password_confirm(
 
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut setup = found.change(state).await?;
-    let (operator, now_ms) = (setup.operator.id.clone(), setup.now_ms);
+    let operator = setup.operator.id.clone();
     let purpose = CeremonyPurpose::SetupPassword;
     // A ceremony that is unknown, another browser's or token's, consumed or past its life is the answer a
     // wrong code gets: the request changed nothing, and nothing says which it was (OA-12).
     let Some(consumed) = consume(state, &mut setup, browser.as_ref(), &request.ceremony_id, purpose).await? else {
         return Err(Refusal::StepUpFailed);
     };
+    let now_ms = state.wall.now_ms();
     let CeremonyCarries::PendingPassword { password, seed } = &consumed.carries else {
         return Err(Refusal::Internal);
     };
@@ -244,7 +256,7 @@ async fn try_password_confirm(
         return Err(Refusal::Internal);
     }
     setup.tx.audit(completed(now_ms, &operator, "password_totp", None));
-    setup.commit(state, Some((consumed.expires_ms, Refusal::StepUpFailed))).await?;
+    setup.commit(state, Some((consumed.begun_ms, consumed.expires_ms, Refusal::StepUpFailed))).await?;
     Ok(respond::no_content())
 }
 
@@ -278,8 +290,16 @@ async fn try_passkey_options(
     let mut setup = found.change(state).await?;
     let existing = setup.tx.passkeys(&setup.operator.id).await.map_err(failed)?;
     let purpose = CeremonyPurpose::SetupRegister;
-    let new =
-        ceremony_of(state, &setup, ceremony_id.clone(), purpose, &browser, Some(challenge), CeremonyCarries::Nothing);
+    let new = ceremony_of(
+        state,
+        &setup,
+        setup.now_ms,
+        ceremony_id.clone(),
+        purpose,
+        &browser,
+        Some(challenge),
+        CeremonyCarries::Nothing,
+    );
     setup.tx.begin_ceremony(&new, state.bounds.ceremonies()).await.map_err(failed)?;
     let public_key = ceremony::creation_options(&state.bounds, relying_party, &setup.operator, &challenge, &existing);
     setup.commit(state, None).await?;
@@ -316,9 +336,10 @@ async fn try_passkey(
 
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut setup = found.change(state).await?;
-    let (operator, now_ms) = (setup.operator.id.clone(), setup.now_ms);
+    let operator = setup.operator.id.clone();
     let purpose = CeremonyPurpose::SetupRegister;
     let consumed = consume(state, &mut setup, browser.as_ref(), &request.ceremony_id, purpose).await?;
+    let now_ms = state.wall.now_ms();
     // Read here only to learn which credential id to look up. The verifier reads the response again itself
     // and gives a response that cannot be read its reason.
     let named = RegistrationResponse::read(&request.credential).ok();
@@ -336,8 +357,10 @@ async fn try_passkey(
         Ok(verified) => verified,
         Err(reason) => {
             // The ceremony stays consumed, whether or not the response verified, and nothing is recorded:
-            // the request changed nothing else (OA-14, OA-69).
-            setup.commit(state, None).await?;
+            // the request changed nothing else (OA-14, OA-69). Skip committing when nothing was consumed.
+            if consumed.is_some() && reason != Reason::Ceremony {
+                setup.commit(state, None).await?;
+            }
             return Err(passkey_refusal(reason));
         }
     };
@@ -348,9 +371,9 @@ async fn try_passkey(
     let allow = vec![ceremony::descriptor(verified.credential_id())];
     let carries = CeremonyCarries::Candidate(verified.candidate(request.label));
     let purpose = CeremonyPurpose::SetupConfirm;
-    let new = ceremony_of(state, &setup, next_id.clone(), purpose, &browser, Some(next_challenge), carries);
+    let new = ceremony_of(state, &setup, now_ms, next_id.clone(), purpose, &browser, Some(next_challenge), carries);
     setup.tx.begin_ceremony(&new, state.bounds.ceremonies()).await.map_err(failed)?;
-    setup.commit(state, Some((consumed.expires_ms, Refusal::PasskeyRefused))).await?;
+    setup.commit(state, Some((consumed.begun_ms, consumed.expires_ms, Refusal::PasskeyRefused))).await?;
     let public_key = ceremony::request_options(&state.bounds, relying_party, &next_challenge, allow);
     Ok(begun(state, &browser, &PasskeyAssertionCeremony { ceremony_id: next_id, public_key }))
 }
@@ -381,9 +404,10 @@ async fn try_passkey_confirm(
 
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut setup = found.change(state).await?;
-    let (operator, now_ms) = (setup.operator.id.clone(), setup.now_ms);
+    let operator = setup.operator.id.clone();
     let purpose = CeremonyPurpose::SetupConfirm;
     let consumed = consume(state, &mut setup, browser.as_ref(), &request.ceremony_id, purpose).await?;
+    let now_ms = state.wall.now_ms();
     let candidate = match consumed.as_ref().map(|consumed| &consumed.carries) {
         Some(CeremonyCarries::Candidate(candidate)) => Some(candidate.credential_id.clone()),
         _ => None,
@@ -403,7 +427,9 @@ async fn try_passkey_confirm(
     let verified = match verify_assertion(&check, &request.credential) {
         Ok(verified) => verified,
         Err(reason) => {
-            setup.commit(state, None).await?;
+            if consumed.is_some() && reason != Reason::Ceremony {
+                setup.commit(state, None).await?;
+            }
             return Err(passkey_refusal(reason));
         }
     };
@@ -424,7 +450,7 @@ async fn try_passkey_confirm(
         return Err(Refusal::Internal);
     }
     setup.tx.audit(completed(now_ms, &operator, "passkey", Some(&passkey_id)));
-    setup.commit(state, Some((consumed.expires_ms, Refusal::PasskeyRefused))).await?;
+    setup.commit(state, Some((consumed.begun_ms, consumed.expires_ms, Refusal::PasskeyRefused))).await?;
     Ok(respond::no_content())
 }
 

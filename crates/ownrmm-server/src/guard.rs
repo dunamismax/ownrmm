@@ -109,9 +109,11 @@ fn admit(gate: &Gate, request: &mut Request) -> Result<ClientKey, (Refusal, Opti
     let client = ClientKey::of(&state.salt, address);
     let refuse = |refusal| Err((refusal, Some(client)));
 
-    if gate.listener == Listener::Operator
-        && let Decision::Limited { retry_after_s } = state.operator_requests.check(client, state.clock.monotonic_ms())
-    {
+    let listener_limiter = match gate.listener {
+        Listener::Operator => &state.operator_requests,
+        Listener::Agent => &state.agent_requests,
+    };
+    if let Decision::Limited { retry_after_s } = listener_limiter.check(client, state.clock.monotonic_ms()) {
         return refuse(Refusal::RateLimited { retry_after_s });
     }
 

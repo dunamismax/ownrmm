@@ -44,6 +44,7 @@ use ownrmm_proto::limits::{EffectiveLimits, JOB_LIFE_MS, OUTPUT_CAP_BYTES, SCRIP
 use ownrmm_proto::patch::UpdateIdentity;
 use ownrmm_proto::policy::AwaySessions;
 use ownrmm_proto::restart::RestartEnd;
+use zeroize::Zeroize;
 
 use crate::access::{Change, Cleared, Granted};
 use crate::authz::{Action, Condition, Facts};
@@ -273,6 +274,57 @@ fn verify_job_audit_bounds(
     Ok(())
 }
 
+/// RAII guard wiping secret environment values on drop (`TM-50`, `SI-18`, `SI-51`).
+struct ZeroizingScript(Script);
+
+impl Drop for ZeroizingScript {
+    fn drop(&mut self) {
+        for name in &self.0.secret_env {
+            if let Some(value) = self.0.env.get_mut(name) {
+                value.zeroize();
+            }
+        }
+    }
+}
+
+/// RAII guard wiping secret values in a temporary `BTreeMap` on drop (`TM-50`, `SI-51`).
+struct ZeroizingSecretMap(BTreeMap<String, String>);
+
+impl Drop for ZeroizingSecretMap {
+    fn drop(&mut self) {
+        self.0.values_mut().for_each(Zeroize::zeroize);
+    }
+}
+
+/// RAII guard wiping `ResolvedParameters::secret_values` on drop (`TM-50`, `SI-18`, `SI-51`).
+pub(crate) struct ZeroizingResolved(ResolvedParameters);
+
+impl ZeroizingResolved {
+    fn new(inner: ResolvedParameters) -> Self {
+        Self(inner)
+    }
+}
+
+impl std::ops::Deref for ZeroizingResolved {
+    type Target = ResolvedParameters;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingResolved {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingResolved {
+    fn drop(&mut self) {
+        self.0.secret_values.values_mut().for_each(Zeroize::zeroize);
+    }
+}
+
 /// Verifies that the complete wire `FullOffer` (including opened secret values) fits within the configured
 /// agent frame ceiling (PR-70) and passes `FullOffer::validate()`.
 #[allow(clippy::too_many_arguments)]
@@ -290,6 +342,19 @@ pub(crate) fn verify_offer_wire_bounds(
     stdin: Option<&[u8]>,
     frame_limit_bytes: usize,
 ) -> Result<(), Refusal> {
+    struct ZeroizingFramed(Framed<ServerFrame>);
+    impl Drop for ZeroizingFramed {
+        fn drop(&mut self) {
+            if let ServerFrame::JobOffer(JobOffer::Full(offer)) = &mut self.0.frame {
+                for name in &offer.script.secret_env {
+                    if let Some(value) = offer.script.env.get_mut(name) {
+                        value.zeroize();
+                    }
+                }
+            }
+        }
+    }
+
     let mut env = public_env.clone();
     env.extend(secret_values.iter().map(|(k, v)| (k.clone(), v.clone())));
     let offer = FullOffer {
@@ -312,13 +377,13 @@ pub(crate) fn verify_offer_wire_bounds(
         frame_bytes_to_agent: u64::try_from(frame_limit_bytes).unwrap_or(u64::MAX),
         ..EffectiveLimits::BUILT_IN
     };
-    let framed = Framed {
+    let framed = ZeroizingFramed(Framed {
         seq: u64::try_from(MAX_INT).unwrap_or(u64::MAX),
         re: None,
         frame: ServerFrame::JobOffer(JobOffer::Full(Box::new(offer))),
-    };
-    let mut encoded = framed.encode(&limits).map_err(|_| Refusal::BadRequest)?;
-    encoded.fill(0);
+    });
+    let mut encoded = framed.0.encode(&limits).map_err(|_| Refusal::BadRequest)?;
+    encoded.zeroize();
     Ok(())
 }
 
@@ -485,8 +550,8 @@ pub(crate) struct RunPlan {
     pub(crate) stdin: Option<Vec<u8>>,
     /// The parameters that a library's version declares.
     pub(crate) declared: Vec<ScriptParameter>,
-    /// Their values. Without the secret ones for [`RunSecrets::Later`].
-    pub(crate) resolved: ResolvedParameters,
+    /// Their values. Without the secret ones for [`RunSecrets::Later`]. Wiped on drop (`TM-50`).
+    pub(crate) resolved: ZeroizingResolved,
     /// The secrets that the signing tool has to ask for, in the order of their names.
     pub(crate) asked: Vec<SecretAsked>,
     pub(crate) timeout_s: u32,
@@ -610,15 +675,17 @@ pub(crate) async fn plan_library_run(
     }
 
     let declared = parse_stored_parameters(&version.parameters)?;
-    let resolved = match secrets {
-        RunSecrets::Given => resolve_library_parameters(&declared, &request.parameters, target_includes_windows),
-        // Without the secret ones a value for one of them is a parameter that nobody declared, and is refused.
-        RunSecrets::Later => {
-            let public: Vec<ScriptParameter> = declared.iter().filter(|param| !param.secret).cloned().collect();
-            resolve_library_parameters(&public, &request.parameters, target_includes_windows)
+    let resolved = ZeroizingResolved::new(
+        match secrets {
+            RunSecrets::Given => resolve_library_parameters(&declared, &request.parameters, target_includes_windows),
+            // Without the secret ones a value for one of them is a parameter that nobody declared, and is refused.
+            RunSecrets::Later => {
+                let public: Vec<ScriptParameter> = declared.iter().filter(|param| !param.secret).cloned().collect();
+                resolve_library_parameters(&public, &request.parameters, target_includes_windows)
+            }
         }
-    }
-    .map_err(|_| Refusal::BadRequest)?;
+        .map_err(|_| Refusal::BadRequest)?,
+    );
 
     let timeout_s = request.timeout_s.unwrap_or(version.timeout_s);
     let output_cap_bytes = request.output_cap_bytes.unwrap_or(version.output_cap_bytes);
@@ -638,8 +705,8 @@ pub(crate) async fn plan_library_run(
         .map(|parameter| SecretAsked { name: parameter.name.clone(), required: parameter.required })
         .collect();
     asked.sort_by(|a, b| a.name.cmp(&b.name));
-    let at_least = secrets_at_least(secrets, &resolved.secret_values, &asked);
-    let names: Vec<String> = at_least.keys().cloned().collect();
+    let at_least = ZeroizingSecretMap(secrets_at_least(secrets, &resolved.secret_values, &asked));
+    let names: Vec<String> = at_least.0.keys().cloned().collect();
     verify_offer_wire_bounds(
         now_ms,
         expires_ms,
@@ -649,13 +716,14 @@ pub(crate) async fn plan_library_run(
         &version.body,
         &[],
         &resolved.public_env,
-        &at_least,
+        &at_least.0,
         &names,
         None,
         frame_for_offer(state, secrets, signed_end_ms),
     )?;
+    let fingerprint = fingerprint_library_run(request, &resolved.public_env, &resolved.secret_env)?;
     let plan = RunPlan {
-        fingerprint: fingerprint_library_run(request, &resolved.public_env, &resolved.secret_env)?,
+        fingerprint,
         request_id: request.request_id.clone(),
         device_ids: request.device_ids.clone(),
         source: RunSource::Library {
@@ -729,8 +797,11 @@ pub(crate) async fn plan_ad_hoc_run(
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .partition(|(name, _)| secret_set.contains(name));
-    let resolved =
-        ResolvedParameters { secret_env: secret_values.keys().cloned().collect(), public_env, secret_values };
+    let resolved = ZeroizingResolved::new(ResolvedParameters {
+        secret_env: secret_values.keys().cloned().collect(),
+        public_env,
+        secret_values,
+    });
 
     // Validate optional stdin (unpadded base64url, <= 65,536 decoded bytes, PR-71).
     let stdin = match request.stdin.as_deref() {
@@ -752,8 +823,8 @@ pub(crate) async fn plan_ad_hoc_run(
     // Whoever names a secret needs it: there is no declaration that could say otherwise.
     let asked: Vec<SecretAsked> =
         secret_set.iter().map(|name| SecretAsked { name: (*name).clone(), required: true }).collect();
-    let at_least = secrets_at_least(secrets, &resolved.secret_values, &asked);
-    let names: Vec<String> = at_least.keys().cloned().collect();
+    let at_least = ZeroizingSecretMap(secrets_at_least(secrets, &resolved.secret_values, &asked));
+    let names: Vec<String> = at_least.0.keys().cloned().collect();
     let max_ms = u64::try_from(MAX_INT).unwrap_or(u64::MAX);
     verify_offer_wire_bounds(
         max_ms.saturating_sub(JOB_LIFE_MS),
@@ -764,7 +835,7 @@ pub(crate) async fn plan_ad_hoc_run(
         &request.body,
         &request.args,
         &resolved.public_env,
-        &at_least,
+        &at_least.0,
         &names,
         stdin.as_deref(),
         frame_for_offer(state, secrets, signed_end_ms),
@@ -869,14 +940,14 @@ impl RunPlan {
     }
 
     /// The script that a PC would be offered for each of these jobs, secrets included.
-    fn script(&self) -> Script {
+    fn script(&self) -> ZeroizingScript {
         let mut script = Script::new(self.interpreter, self.body.clone());
         script.args.clone_from(&self.args);
         script.stdin = self.stdin.clone().map(Bytes);
         script.env.clone_from(&self.resolved.public_env);
         script.env.extend(self.resolved.secret_values.iter().map(|(name, value)| (name.clone(), value.clone())));
         script.secret_env.clone_from(&self.resolved.secret_env);
-        script
+        ZeroizingScript(script)
     }
 }
 
@@ -917,7 +988,7 @@ pub(crate) async fn queue_run(
             let action = match signed.and_then(<[AcceptedStatement]>::first) {
                 None => None,
                 Some(one) => Some(
-                    SignedAction::of(&script, plan.timeout_s, u64::from(plan.output_cap_bytes), one.salt.as_ref())
+                    SignedAction::of(&script.0, plan.timeout_s, u64::from(plan.output_cap_bytes), one.salt.as_ref())
                         .map_err(|_| stale)?,
                 ),
             };
@@ -942,7 +1013,7 @@ pub(crate) async fn queue_run(
                     )
                 };
                 if let (Some(accepted), Some(action)) = (accepted, &action) {
-                    accepted.covers(plan.expires_ms, &script, action).map_err(|_| stale)?;
+                    accepted.covers(plan.expires_ms, &script.0, action).map_err(|_| stale)?;
                     signatures.insert(job_id.clone(), job_signature(state, &job_id, accepted)?);
                 }
                 let (tenant_script_version, global_script_version) = match &plan.source {

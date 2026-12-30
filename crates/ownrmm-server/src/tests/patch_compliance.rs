@@ -1631,3 +1631,112 @@ fn mt_294_mt_295_mt_296_validation_archived_tenant_cold_start_unreadable_and_lim
         owned.stop().await;
     });
 }
+
+#[test]
+fn tm_24_tm_51_mt_95_super_admin_patch_and_reboot_loops_do_not_continue_when_disabled_or_demoted() {
+    use ownrmm_db::platform::{OperatorChange, PlatformTx};
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        let now = eval_now_ms();
+        world.wall().set_ms(now);
+        world.wall().stop();
+
+        let admin = world.operator("pc-loop-admin", true).await;
+        let admin_cookie = world.session(&admin).await;
+        let t1 = world.tenant(&admin_cookie, "Patch Loop 1").await;
+        let t2 = world.tenant(&admin_cookie, "Patch Loop 2").await;
+        for (idx, tid) in [(&t1, 61u8), (&t2, 62u8)] {
+            let scope = TenantScope::for_operator(&world.db, &admin.id, idx).await.unwrap().unwrap();
+            let site = create_site(world, &scope, "Site").await;
+            let dev = seed_device(
+                world,
+                &scope,
+                &site,
+                &format!("PC-LOOP-{tid}"),
+                DeviceRing::Standard,
+                now - 5 * DAY_MS,
+                tid,
+            )
+            .await;
+            store_os_and_esu(
+                world,
+                &scope,
+                &dev,
+                make_os_inventory(
+                    &format!("PC-LOOP-{tid}"),
+                    "Microsoft Windows 11 Pro",
+                    "26100",
+                    "24H2",
+                    "Professional",
+                    Some(PendingReboot { required: true, reasons: vec![PendingRebootReason::Cbs] }),
+                ),
+                None,
+                now - HOUR_MS,
+            )
+            .await;
+        }
+
+        // Case A: super_admin disabled after Tenant 1 and before Tenant 2 on /patch-compliance/summary -> 401.
+        let sa_dis = world.operator("pc-loop-sa-dis", true).await;
+        let sa_dis_cookie = world.session(&sa_dis).await;
+        let (e1, p1) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        *world.state().0.patch_fleet_hook.lock().unwrap() = Some((e1.clone(), p1.clone()));
+        let (reply_dis, ()) =
+            tokio::join!(world.call("GET", "/api/v1/patch-compliance/summary", Some(&sa_dis_cookie), None), async {
+                e1.wait().await;
+                let mut ptx = PlatformTx::begin(&world.db).await.unwrap();
+                ptx.lock_operator(&sa_dis.id).await.unwrap();
+                ptx.disable_operator(&sa_dis.id, now).await.unwrap();
+                ptx.commit().await.unwrap();
+                p1.wait().await;
+            });
+        *world.state().0.patch_fleet_hook.lock().unwrap() = None;
+        assert_eq!(
+            reply_dis.status, 401,
+            "TM-24 / MT-95: disabled super_admin must get 401 instead of partial 200 (got {})",
+            reply_dis.status
+        );
+
+        // Case B: super_admin demoted (with 0 tenant roles) after Tenant 1 and before Tenant 2 on
+        // /patch-compliance/pending-reboots -> must discard Tenant 1's super_admin snapshot and return 0!
+        let sa_dem = world.operator("pc-loop-sa-dem", true).await;
+        let sa_dem_cookie = world.session(&sa_dem).await;
+        let (e2, p2) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        *world.state().0.patch_fleet_hook.lock().unwrap() = Some((e2.clone(), p2.clone()));
+        let (reply_dem, ()) = tokio::join!(
+            world.call("GET", "/api/v1/patch-compliance/pending-reboots", Some(&sa_dem_cookie), None),
+            async {
+                e2.wait().await;
+                let mut ptx = PlatformTx::begin(&world.db).await.unwrap();
+                ptx.lock_operator(&sa_dem.id).await.unwrap();
+                ptx.change_operator(
+                    &sa_dem.id,
+                    &OperatorChange {
+                        email: sa_dem.email.clone(),
+                        display_name: "Demoted".to_owned(),
+                        is_super_admin: false,
+                        disabled: false,
+                    },
+                    now,
+                )
+                .await
+                .unwrap();
+                ptx.commit().await.unwrap();
+                p2.wait().await;
+            }
+        );
+        *world.state().0.patch_fleet_hook.lock().unwrap() = None;
+        assert_eq!(reply_dem.status, 200, "demoted operator falls back to own tenants: {}", reply_dem.text());
+        let pr: PendingRebootsResponse = serde_json::from_slice(&reply_dem.body).expect("PendingRebootsResponse");
+        assert_eq!(
+            pr.total_matching, 0,
+            "TM-24 / MT-95: demoted super_admin with 0 roles must not leak Tenant 1's snapshot"
+        );
+
+        owned.stop().await;
+    });
+}

@@ -121,7 +121,7 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, home: &Home) -> Resu
     let secrets = match &reviewed.request {
         OpenedRequest::Run(run) => ask_secrets(screen, run)?,
         // A rule has no secret (`Q-39`): nobody is there to type it.
-        OpenedRequest::Rule(_) | OpenedRequest::Protection(_) => BTreeMap::new(),
+        OpenedRequest::Rule(_) | OpenedRequest::Protection(_) => ZeroizingSecrets::new(),
     };
     let Some(key) = summary_and_passphrase(screen, around, &still, &checked.tenant, &key_file, &reviewed, &secrets)?
     else {
@@ -630,9 +630,57 @@ impl Reviewed {
     }
 }
 
+/// Plaintext secret parameters held in memory between prompt and submission (`TM-50`, `SI-48`).
+///
+/// Every abort or error path wipes every collected secret value on drop.
+struct ZeroizingSecrets(BTreeMap<String, String>);
+
+impl ZeroizingSecrets {
+    fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    fn insert(&mut self, name: String, value: String) {
+        if let Some(mut old) = self.0.insert(name, value) {
+            old.zeroize();
+            #[cfg(test)]
+            WIPED_SECRET_VALUES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn values(&self) -> std::collections::btree_map::Values<'_, String, String> {
+        self.0.values()
+    }
+
+    fn into_inner(mut self) -> BTreeMap<String, String> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for ZeroizingSecrets {
+    fn drop(&mut self) {
+        for value in self.0.values_mut() {
+            value.zeroize();
+            #[cfg(test)]
+            WIPED_SECRET_VALUES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Per-target commitment salts wiped on drop across both success and error paths (`TM-50`, `SI-18`).
+struct ZeroizingSalts(Vec<SecretSalt>);
+
+impl Drop for ZeroizingSalts {
+    fn drop(&mut self) {
+        for salt in &mut self.0 {
+            salt.0.0.zeroize();
+        }
+    }
+}
+
 /// Asks for the secrets, twice each and unseen (`SI-48`).
-fn ask_secrets(screen: &mut dyn Screen, request: &SigningRequest) -> Result<BTreeMap<String, String>, End> {
-    let mut secrets = BTreeMap::new();
+fn ask_secrets(screen: &mut dyn Screen, request: &SigningRequest) -> Result<ZeroizingSecrets, End> {
+    let mut secrets = ZeroizingSecrets::new();
     for secret in &request.secrets {
         // A name is letters, digits and underscores: the check of the request saw to it.
         let name = one_line(&secret.name);
@@ -672,7 +720,7 @@ fn summary_and_passphrase(
     tenant: &KnownTenant,
     key_file: &KeyFile,
     reviewed: &Reviewed,
-    secrets: &BTreeMap<String, String>,
+    secrets: &ZeroizingSecrets,
 ) -> Result<Option<SigningKey>, End> {
     let now_ms = (around.now_ms)();
     let mut rows = vec![Row::own(""), line()];
@@ -718,16 +766,19 @@ fn sign_reviewed(
     reviewed: &Reviewed,
     key: &SigningKey,
     code: &SigningCode,
-    secrets: BTreeMap<String, String>,
+    secrets: ZeroizingSecrets,
 ) -> Result<Signed, End> {
     let now_ms = (around.now_ms)();
     let signed = match &reviewed.request {
         OpenedRequest::Run(run) => {
-            let mut salts = Vec::with_capacity(run.targets.len());
+            let mut salts = ZeroizingSalts(Vec::with_capacity(run.targets.len()));
             for _ in &run.targets {
-                salts.push(SecretSalt((around.random32)().map(FixedBytes).ok_or("The system gave no random bytes.")?));
+                salts
+                    .0
+                    .push(SecretSalt((around.random32)().map(FixedBytes).ok_or("The system gave no random bytes.")?));
             }
-            run.sign(key, code, now_ms, secrets, &salts).map(Signed::Run)
+            let secrets_map = secrets.into_inner();
+            run.sign(key, code, now_ms, secrets_map, &salts.0).map(Signed::Run)
         }
         OpenedRequest::Rule(rule) => rule.sign(key, code, now_ms).map(Signed::Rule),
         OpenedRequest::Protection(_) => return Err("That code is not for a script or a rule.".into()),
@@ -749,16 +800,13 @@ fn hand_in(
     // Said before they leave, and so also to somebody who then closes the window (`SI-50`, item 4).
     let end = moment(good_until(request));
     screen.print(&format!("Sending the signatures. Whatever happens now, they are good until {end}."))?;
-    let (path, body) = match signed {
-        Signed::Run(mut run) => {
-            let body = json::encode(&run, SIGNED_REQUEST_BYTES).map(Zeroizing::new);
-            run.secrets.values_mut().for_each(Zeroize::zeroize);
-            ("/api/v1/signing/submit", body)
-        }
+    let (path, body) = match &signed {
+        Signed::Run(run) => ("/api/v1/signing/submit", json::encode(run, SIGNED_REQUEST_BYTES).map(Zeroizing::new)),
         Signed::Rule(rule) => {
-            ("/api/v1/signing/submit-rule", json::encode(&rule, SIGNED_REQUEST_BYTES).map(Zeroizing::new))
+            ("/api/v1/signing/submit-rule", json::encode(rule, SIGNED_REQUEST_BYTES).map(Zeroizing::new))
         }
     };
+    drop(signed);
     let body = body.map_err(|_| "The signatures are too large to send.")?;
     // Whoever leaves now is told the same as after an answer that never came: they may have arrived.
     let answer = ask_server(screen, address, ca, path, body, 1024);
@@ -807,8 +855,51 @@ fn hand_in(
 }
 
 #[cfg(test)]
+static WIPED_SECRET_VALUES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tm_50_si_48_secrets_are_zeroized_when_passphrase_prompt_aborts() {
+        use super::super::screen::scripted::{Does, Scripted};
+        use ownrmm_proto::api::Interpreter;
+        use ownrmm_proto::encoding::{Bytes, FixedBytes, Id};
+        use ownrmm_proto::intent::SecretAsked;
+        use ownrmm_proto::sign::Envelope;
+
+        let request = SigningRequest {
+            request_id: Id::from_bytes([1; 16]),
+            tenant_id: Id::from_bytes([2; 16]),
+            server_ms: 1_000,
+            expires_ms: 600_000,
+            interpreter: Interpreter::Powershell,
+            body: "Write-Output ok".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            stdin: None,
+            secrets: vec![SecretAsked { name: "API_TOKEN".to_owned(), required: true }],
+            timeout_s: 30,
+            output_cap_bytes: 1024,
+            targets: Vec::new(),
+            key_list: Envelope {
+                purpose: String::new(),
+                key_id: String::new(),
+                payload: Bytes(Vec::new()),
+                signature: FixedBytes([0; 64]),
+            },
+        };
+        let mut screen = Scripted::new([Does::Hides("top-secret-value"), Does::Hides("top-secret-value")]);
+        let before = WIPED_SECRET_VALUES.load(std::sync::atomic::Ordering::Relaxed);
+        let secrets = ask_secrets(&mut screen, &request).expect("collected secrets");
+        drop(secrets);
+        let after = WIPED_SECRET_VALUES.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after > before,
+            "TM-50 / SI-48: collected secret parameters must be zeroized on drop when signing aborts before hand_in"
+        );
+    }
 
     #[test]
     fn si_47_the_size_of_a_text_names_its_lines_once() {

@@ -307,12 +307,112 @@ struct Reader {
     expected: Sha256Hex,
 }
 
+#[cfg(unix)]
+fn is_symlink_loop(error: &std::io::Error) -> bool {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const ELOOP: i32 = 62;
+    #[cfg(target_os = "linux")]
+    const ELOOP: i32 = 40;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    const ELOOP: i32 = 40;
+
+    error.raw_os_error() == Some(ELOOP)
+}
+
+#[cfg(not(unix))]
+fn is_symlink_loop(_error: &std::io::Error) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn open_release_file(path: &std::path::Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")))]
+    const O_NOFOLLOW: i32 = 0x0002_0000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: i32 = 0x0001_0000;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    ))]
+    {
+        options.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    )))]
+    {
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(std::io::Error::from_raw_os_error(40));
+        }
+    }
+    options.open(path)
+}
+
+#[cfg(not(unix))]
+fn open_release_file(path: &std::path::Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
 impl Reader {
-    /// Opens a release's file. Blocks.
+    /// Opens a release's file without following symlinks on Unix (`O_NOFOLLOW`). Blocks.
     fn open(release: &StoredRelease) -> Result<Self, Cut> {
         let manifest = release.manifest();
-        let file = File::open(release.program()).map_err(|error| match error.kind() {
+        let file = open_release_file(release.program()).map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => Cut::Changed,
+            _ if is_symlink_loop(&error) => Cut::Changed,
             _ if is_passing(&error) => Cut::NotNow,
             _ => Cut::Unreadable,
         })?;
@@ -558,5 +658,54 @@ mod tests {
         let third = places.take(client(3)).expect("the place that is free again");
         drop((first, second, third));
         assert!(places.taken().is_empty(), "nothing is remembered of an address without a download");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_211_reader_open_refuses_symlink() {
+        let folder = std::env::temp_dir().join(format!("ownrmm-symlink-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("store")).expect("folder");
+        let key = SigningKey::from_seed(KeyFamily::Release, &[9; 32]);
+        let payload = b"genuine release bytes";
+        let manifest = ReleaseManifest {
+            format: 1,
+            version: ownrmm_proto::encoding::Version::new(1, 6, 0),
+            target_triple: "x86_64-pc-windows-msvc".to_owned(),
+            sha256: Sha256Hex::of(payload),
+            size_bytes: payload.len() as u64,
+            min_version: ownrmm_proto::encoding::Version::new(0, 0, 0),
+            created_ms: 0,
+            retired_keys: Vec::new(),
+        };
+        let envelope = sign_manifest(&key, &manifest).expect("signs");
+        std::fs::write(folder.join("a.exe"), payload).expect("exe");
+        let text = ownrmm_proto::json::encode(&envelope, 16_384).expect("manifest");
+        std::fs::write(folder.join("a.exe.manifest.json"), text).expect("manifest");
+        let store = ReleaseStore::new(folder.join("store"));
+        store.add(&folder.join("a.exe"), &[key.public_key()]).expect("added");
+        let config = Config {
+            release_dir: Some(folder.join("store")),
+            release_keys: vec![key.public_key()],
+            ..crate::tests::config(crate::tests::NO_DATABASE, 1)
+        };
+        let releases = Releases::new(&config, &Bounds::default());
+        let before = releases.begin_look();
+        let found = store.look(&[key.public_key()], &before, || false).expect("look");
+        let release = found.releases.get(&manifest.sha256).expect("stored release");
+
+        // Replace the stored binary with a symlink pointing to an external copy of the same bytes.
+        let outside = folder.join("outside.bin");
+        std::fs::write(&outside, payload).expect("outside");
+        std::fs::remove_file(release.program()).expect("remove stored exe");
+        std::os::unix::fs::symlink(&outside, release.program()).expect("symlink");
+
+        let opened = Reader::open(release);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(
+            matches!(opened, Err(Cut::Changed)),
+            "Reader::open must refuse symlinks via O_NOFOLLOW, got {:?}",
+            opened.map(|_| ())
+        );
     }
 }

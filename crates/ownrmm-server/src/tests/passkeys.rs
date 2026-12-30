@@ -2288,6 +2288,126 @@ fn oa_83_every_sign_in_and_step_up_fixture_gets_its_expect_through_real_sockets(
 }
 
 async fn tx_is_not_disabled(world: &World, id: &Id) -> bool {
-    let mut tx = PlatformTx::begin(&world.db).await.expect("tx");
+    let mut tx = PlatformTx::begin(&world.db).await.expect("op");
     tx.operator(id).await.expect("op").is_some_and(|op| !op.disabled)
+}
+
+#[test]
+fn oa_9_oa_13_mt_95_setup_commit_rejects_backward_clock_and_unconsumed_passkey_error_skips_commit() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start_with_pool(roomy_bounds(), 6).await else { return };
+        let world = &owned;
+        let t0 = 1_800_000_000_000u64;
+        world.wall().set_ms(t0);
+        world.wall().stop();
+
+        let admin = world.operator("setup-clock-admin", true).await;
+        let admin_cookie = world.session(&admin).await;
+
+        // Create operator 1 with setup token issued at t0 (valid 1 hour).
+        let create1 = world
+            .call(
+                "POST",
+                "/api/v1/operators",
+                Some(&admin_cookie),
+                Some(
+                    &json!({
+                        "email": "setup-clock-1@example.test",
+                        "display_name": "Setup Clock 1",
+                        "is_super_admin": false,
+                        "setup_lifetime_s": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(create1.status, 201, "{}", create1.text());
+        let created1: serde_json::Value = serde_json::from_slice(&create1.body).expect("json");
+        let token1 = created1["setup_token"].as_str().expect("setup_token").to_owned();
+        let t_issued = world.now_ms();
+
+        // Advance clock to t_issued + 5_000 and begin setup/password ceremony (begun_ms = t_issued + 5_000).
+        world.wall().set_ms(t_issued + 5_000);
+        let begin = world
+            .call(
+                "POST",
+                "/api/v1/setup/password",
+                None,
+                Some(&json!({ "setup_token": token1, "new_password": "a strong setup password 123" }).to_string()),
+            )
+            .await;
+        assert_eq!(begin.status, 200, "{}", begin.text());
+        let ceremony_cookie = ceremony_cookie_of(&begin);
+        let pending: serde_json::Value = serde_json::from_slice(&begin.body).expect("pending");
+        let ceremony_id = pending["ceremony_id"].as_str().expect("cid").to_owned();
+        let totp_secret = pending["totp_secret"].as_str().expect("seed");
+        let mut bits = 0u64;
+        let mut count = 0u32;
+        let mut raw = Vec::new();
+        for ch in totp_secret.bytes() {
+            let val = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".iter().position(|b| *b == ch).expect("base32") as u64;
+            bits = (bits << 5) | val;
+            count += 5;
+            if count >= 8 {
+                count -= 8;
+                raw.push((bits >> count) as u8);
+            }
+        }
+        let seed = ownrmm_db::credentials::TotpSeed::from_opened(&raw).expect("seed");
+        let code = seed.code_text_at(ownrmm_db::credentials::TotpSeed::step_at(t_issued + 5_000));
+
+        // Hold platform audit chain head so Setup::commit pauses before re-reading the wall clock.
+        let mut hold = PlatformTx::begin(&world.db).await.expect("hold");
+        hold.lock_audit_chain().await.expect("lock head");
+
+        let confirm_body = json!({ "setup_token": token1, "ceremony_id": ceremony_id, "totp": code }).to_string();
+        let in_flight = flight(world, "POST", "/api/v1/setup/password/confirm", &ceremony_cookie, Some(&confirm_body));
+        until_waiting(&world.db, 1).await;
+
+        // Step clock backward into [token.issued_ms, ceremony.begun_ms) = t_issued + 2_000, then release head!
+        world.wall().set_ms(t_issued + 2_000);
+        drop(hold);
+        let reply = in_flight.await.expect("join");
+        assert_eq!(
+            refusal(&reply),
+            (403, "step_up_failed".to_owned()),
+            "OA-9 / OA-13: Setup::commit must reject now_ms < ceremony.begun_ms, got {} {}",
+            reply.status,
+            reply.text()
+        );
+
+        // Part B: unconsumed POST /api/v1/setup/passkey (unknown ceremony_id) must NOT call setup.commit or
+        // wait on app.audit_chain_heads or write a spurious operator.setup_failed entry!
+        world.wall().set_ms(t_issued + 10_000);
+        let audits_before = world.platform_audit().await.len();
+        let mut hold2 = PlatformTx::begin(&world.db).await.expect("hold2");
+        hold2.lock_audit_chain().await.expect("lock head 2");
+        let bad_passkey_body = json!({
+            "setup_token": token1,
+            "ceremony_id": new_id().expect("unknown cid"),
+            "label": "Test Key",
+            "credential": {
+                "id": "AA",
+                "rawId": "AA",
+                "type": "public-key",
+                "response": { "clientDataJSON": "AA", "attestationObject": "AA" }
+            }
+        })
+        .to_string();
+        let unconsumed = tokio::time::timeout(
+            Duration::from_secs(2),
+            world.call("POST", SETUP_PASSKEY, None, Some(&bad_passkey_body)),
+        )
+        .await
+        .expect("unconsumed /setup/passkey failure must not call setup.commit or block on audit chain");
+        drop(hold2);
+        assert_eq!(refusal(&unconsumed), (400, "passkey_refused".to_owned()));
+        assert_eq!(
+            world.platform_audit().await.len(),
+            audits_before,
+            "unconsumed /setup/passkey failure must write 0 audit entries"
+        );
+
+        owned.stop().await;
+    });
 }

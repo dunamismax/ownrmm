@@ -403,8 +403,9 @@ async fn run_channel(state: AppState, client: ClientKey, protocol_version: u32, 
     let max_send = usize::try_from(auth_ctx.effective_limits.frame_bytes_to_agent).unwrap_or(HANDSHAKE_FRAME_BYTES);
     ws.set_limits(max_recv, max_send);
 
-    // Step 2: run the established authenticated session loop.
-    run_established(&shared, auth_ctx, &mut ws, &pending).await;
+    // Step 2: run the established authenticated session loop. Boxed (`SR-002`, `TM-11`) so unauthenticated
+    // connections do not allocate the post-auth async state machine before authentication succeeds.
+    Box::pin(run_established(&shared, auth_ctx, &mut ws, &pending)).await;
 
     // The device is unregistered and shown as disconnected by now; only the socket is kept, so that the close
     // frame reaches an agent that was still sending (PR-110, PR-112).
@@ -428,8 +429,9 @@ struct AuthenticatedCtx {
     terminals: Arc<TerminalLink>,
     /// What the device said last on this connection about signed-script mode.
     trust_reported: Option<TrustReportFrame>,
-    /// The last `update.status` of this connection that was stored. The same one again asks the database nothing.
-    update_stored: Option<UpdateStatus>,
+    /// The last `(update.status, rollout_epoch)` of this connection that was stored. Identical repeats at the
+    /// same `rollout_epoch` ask the database nothing (`TM-10`, `TM-13`, `UP-34.1`).
+    update_stored: Option<(UpdateStatus, u64)>,
     /// The offer of a rollout that this connection has carried and that is not answered yet (`PR-226`).
     offered: Option<(Id, Version)>,
     /// Whether the device is left alone because it could not judge a job yet (`PR-204`, item 2), and not because it was busy.
@@ -483,9 +485,11 @@ async fn run_handshake(
     }
 
     // PR-43, PR-45, PR-127: read exactly one frame (<= 4 KiB) before `deadline`.
+    let mut control_frames: u32 = 0;
     let auth_bytes = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
             close_with(ws, close::TIMEOUT, "timeout").await;
             return None;
         }
@@ -498,19 +502,33 @@ async fn run_handshake(
                 return None;
             }
             () = &mut sleep => {
+                state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
                 close_with(ws, close::TIMEOUT, "timeout").await;
                 return None;
             }
             event = ws.recv() => match event {
                 Ok(WsEvent::Text(bytes)) => break bytes,
                 Ok(WsEvent::Ping(payload)) => {
+                    control_frames = control_frames.saturating_add(1);
+                    if control_frames > state.bounds.channel_handshake_control_frames {
+                        state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+                        close_with(ws, close::RATE_LIMITED, "rate limited").await;
+                        return None;
+                    }
                     // PR-64: answer Ping with Pong without resetting the handshake deadline.
                     let w = deadline.saturating_duration_since(Instant::now()).min(CLOSE_WRITE_TIMEOUT);
                     if w.is_zero() || ws.send_pong(&payload, w).await.is_err() {
                         return None;
                     }
                 }
-                Ok(WsEvent::Pong(_)) => {}
+                Ok(WsEvent::Pong(_)) => {
+                    control_frames = control_frames.saturating_add(1);
+                    if control_frames > state.bounds.channel_handshake_control_frames {
+                        state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+                        close_with(ws, close::RATE_LIMITED, "rate limited").await;
+                        return None;
+                    }
+                }
                 Ok(WsEvent::Closed { code, .. }) => {
                     if let Some(c) = code {
                         let _ = ws.send_close(c, "", CLOSE_WRITE_TIMEOUT).await;
@@ -520,6 +538,7 @@ async fn run_handshake(
                     return None;
                 }
                 Err(WsError::MessageTooLarge) => {
+                    state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
                     close_with(ws, close::TOO_LARGE, "too large").await;
                     return None;
                 }
@@ -537,6 +556,7 @@ async fn run_handshake(
     let auth = match Auth::decode(&auth_bytes) {
         Ok(auth) => auth,
         Err(ownrmm_proto::DecodeError::TooLarge) => {
+            state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
             close_with(ws, close::TOO_LARGE, "too large").await;
             return None;
         }
@@ -547,6 +567,22 @@ async fn run_handshake(
         }
     };
 
+    // Box the post-auth DB verification & registration step (`SR-002`, `TM-11`) so connections stalled
+    // before sending `auth` do not allocate the DB/transaction future state machine.
+    Box::pin(finish_handshake(state, client, protocol_version, &challenge, auth, ws, pending, deadline)).await
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal split of run_handshake to box post-auth DB state")]
+async fn finish_handshake(
+    state: &Arc<Shared>,
+    client: ClientKey,
+    protocol_version: u32,
+    challenge: &Challenge,
+    auth: Auth,
+    ws: &mut ServerWs<Stream>,
+    pending: &Pending,
+    deadline: Instant,
+) -> Option<AuthenticatedCtx> {
     // Protocol section 16: if this client address exceeded 30 failed handshakes in a minute, slow it to
     // 2 concurrent handshakes for 1 full minute without refusing with 429.
     let _slow_permit = if let Some(gate) = state.handshake_failures.slow_gate(client, state.clock.monotonic_ms()) {
@@ -1119,6 +1155,8 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
         state.bounds.channel_frames_burst,
         state.clock.monotonic_ms(),
     );
+    let mut control_rate =
+        FrameRateLimiter::per_minute(state.bounds.channel_control_frames_per_minute, state.clock.monotonic_ms());
     let mut errors_sent: VecDeque<u64> = VecDeque::new();
     let mut hello_received = false;
     let mut negotiated_features: BTreeSet<String> = BTreeSet::new();
@@ -1372,15 +1410,43 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
             }
             event = ws.recv() => match event {
                 Ok(WsEvent::Ping(payload)) => {
-                    // PR-64: answer Ping with Pong; does NOT reset `hello_deadline` or `silence_deadline`.
-                    ctx.terminals.note_read(state.clock.monotonic_ms());
+                    // PR-64, TM-10: bound Ping/Pong control frames; Ping does NOT reset `hello_deadline` or `silence_deadline`.
+                    let now_mono = state.clock.monotonic_ms();
+                    if !control_rate.admit(now_mono) {
+                        send_bye_and_close(
+                            ws,
+                            &ctx.effective_limits,
+                            &mut send_seq,
+                            ByeReason::RateLimited,
+                            RATE_LIMIT_BYE_RETRY_S,
+                            close::RATE_LIMITED,
+                            "rate limited",
+                        )
+                        .await;
+                        return;
+                    }
+                    ctx.terminals.note_read(now_mono);
                     if ws.send_pong(&payload, state.bounds.channel_write_timeout).await.is_err() {
                         return;
                     }
                 }
                 Ok(WsEvent::Pong(payload)) => {
-                    // PR-64: Pong does not count as a frame for PR-63. The terminals count their own (`RT-17`, `RT-21`).
-                    ctx.terminals.on_pong(&payload, state.clock.monotonic_ms());
+                    // PR-64, TM-10: Pong does not count as a frame for PR-63, but is bounded against control floods.
+                    let now_mono = state.clock.monotonic_ms();
+                    if !control_rate.admit(now_mono) {
+                        send_bye_and_close(
+                            ws,
+                            &ctx.effective_limits,
+                            &mut send_seq,
+                            ByeReason::RateLimited,
+                            RATE_LIMIT_BYE_RETRY_S,
+                            close::RATE_LIMITED,
+                            "rate limited",
+                        )
+                        .await;
+                        return;
+                    }
+                    ctx.terminals.on_pong(&payload, now_mono);
                 }
                 Ok(WsEvent::Closed { code, .. }) => {
                     if let Some(c) = code {
@@ -3613,16 +3679,23 @@ async fn handle_update_status(state: &Shared, ctx: &mut AuthenticatedCtx, status
     if ctx.scope.is_read_only() {
         return UpdateStatusStep::CloseRevoked;
     }
-    // A rollout can have started since an outcome was first reported (`UP-34.1`, `UP-36`).
-    let may_affect_new_rollout = matches!(status.state, UpdateState::Failed | UpdateState::RolledBack);
-    if answered.is_none() && ctx.update_stored.as_ref() == Some(status) && !may_affect_new_rollout {
+    // Deduplicate identical frames at the same rollout_epoch (`TM-10`, `TM-13`, `UP-34.1`, `UP-36`):
+    // starting or resuming a rollout bumps `rollout_epoch`, allowing one re-evaluation while preventing a
+    // single compromised endpoint from spinning DB transactions on repeated identical frames.
+    let rollout_epoch = state.rollout_epoch.load(Ordering::Acquire);
+    if answered.is_none()
+        && ctx.update_stored.as_ref().is_some_and(|(stored, epoch)| stored == status && *epoch == rollout_epoch)
+    {
         return UpdateStatusStep::Taken;
     }
     let Ok(row_id) = new_id() else { return UpdateStatusStep::CloseGoingAway };
+    #[cfg(test)]
+    state.update_status_tx_count.fetch_add(1, Ordering::Relaxed);
     let store = async {
         let mut tx = ctx.scope.begin(&state.db).await?;
-        // MT-192, item 3: no ring opens until this is stored, or it was open before.
-        tx.hold_rollout_for_status(status).await?;
+        // MT-192, item 3 / TM-10 / TM-13: pre-check whether this device actually has an offered rollout target
+        // for `status.version` before acquiring the global exclusive `app.platform_state` lock.
+        tx.hold_rollout_for_device_status(&ctx.device_id, status).await?;
         if tx.lock_tenant(Hold::Shared).await? != Some(false) {
             let _ = tx.rollback().await;
             return Ok(CommitUpdateStatusOutcome::DeviceRevoked);
@@ -3639,8 +3712,16 @@ async fn handle_update_status(state: &Shared, ctx: &mut AuthenticatedCtx, status
         Ok::<_, ownrmm_db::Error>(outcome)
     };
     match store.await {
-        Ok(CommitUpdateStatusOutcome::Stored | CommitUpdateStatusOutcome::Unchanged) => {
-            ctx.update_stored = Some(status.clone());
+        Ok(CommitUpdateStatusOutcome::Stored) => {
+            // Do not cache while the database state still changed: a repeat can still supply a follow-up
+            // transition (e.g. `PassedOver -> RolledBack(None) -> RolledBack(Some("timeout_connect"))`,
+            // `Q-255`). Once a repeat returns `Unchanged`, further identical frames at the same
+            // `rollout_epoch` are deduplicated in memory.
+            ctx.update_stored = None;
+            UpdateStatusStep::Taken
+        }
+        Ok(CommitUpdateStatusOutcome::Unchanged) => {
+            ctx.update_stored = Some((status.clone(), rollout_epoch));
             UpdateStatusStep::Taken
         }
         Ok(CommitUpdateStatusOutcome::DeviceRevoked) => UpdateStatusStep::CloseRevoked,
@@ -6167,6 +6248,7 @@ async fn run_displaced_probe(
     tokio::pin!(timer);
 
     let mut answered = false;
+    let mut control_frames: u32 = 0;
     loop {
         tokio::select! {
             biased;
@@ -6194,8 +6276,19 @@ async fn run_displaced_probe(
                     answered = true;
                     break;
                 }
-                Ok(WsEvent::Pong(_)) => {}
+                Ok(WsEvent::Pong(_)) => {
+                    control_frames = control_frames.saturating_add(1);
+                    if control_frames > state.bounds.channel_handshake_control_frames {
+                        close_with(ws, close::RATE_LIMITED, "rate limited").await;
+                        return;
+                    }
+                }
                 Ok(WsEvent::Ping(payload)) => {
+                    control_frames = control_frames.saturating_add(1);
+                    if control_frames > state.bounds.channel_handshake_control_frames {
+                        close_with(ws, close::RATE_LIMITED, "rate limited").await;
+                        return;
+                    }
                     let pong_timeout = deadline.saturating_duration_since(Instant::now()).min(CLOSE_WRITE_TIMEOUT);
                     if pong_timeout.is_zero() || ws.send_pong(&payload, pong_timeout).await.is_err() {
                         return;
@@ -6325,5 +6418,19 @@ mod tests {
             trust.says_something_else();
             assert!(trust.withdrawals_left_alone.is_empty(), "{reason}");
         }
+    }
+
+    fn future_size_of_5<A, B, C, D, E, Fut: std::future::Future>(_: fn(A, B, C, D, E) -> Fut) -> usize {
+        std::mem::size_of::<Fut>()
+    }
+
+    #[test]
+    fn tm_11_sr_002_run_channel_future_size_excludes_established_session() {
+        let size = future_size_of_5(run_channel);
+        eprintln!("run_channel future size = {size} bytes");
+        assert!(
+            size <= 4_096,
+            "SR-002 / TM-11: run_channel future ({size} B) must stay <= 4,096 B so unauthenticated connections stay within 16 KiB"
+        );
     }
 }

@@ -137,6 +137,9 @@ impl Listener {
 pub struct Bounds {
     /// Requests to the operator API from one client address.
     pub operator_requests: Rule,
+    /// Requests to the agent listener from one client address (IPv6 `/64`), checked in `guard::admit` before
+    /// routing (`TM-13`, `PR-114`, `Q-285`).
+    pub agent_requests: Rule,
     /// Enrollment requests from one client address (PR-32, protocol section 16).
     pub enroll_requests: Rule,
     /// Refused enrollments from one client address: 10 in 10 minutes, then locked out for 10 full minutes
@@ -193,6 +196,10 @@ pub struct Bounds {
     pub operator_connections: usize,
     /// How long a connection may take to send a request's headers, or sit idle between requests.
     pub header_timeout: Duration,
+    /// Default total deadline for writing an ordinary HTTP response (`TM-57`, `Q-300`: 30 seconds).
+    pub response_time: Duration,
+    /// Default idle deadline while a client takes nothing of an ordinary HTTP response (`TM-57`, `Q-300`: 10 seconds).
+    pub response_idle: Duration,
     /// The most connections on the agent listener that may be waiting for a request's headers at once. When
     /// one more waits, the one that has waited longest is closed.
     pub agent_waiting: usize,
@@ -237,6 +244,12 @@ pub struct Bounds {
     pub channel_frames_per_second: u32,
     /// Burst inbound agent frames per connection before `bye` + `4429` (protocol section 16: 64).
     pub channel_frames_burst: u32,
+    /// Per-connection inbound WebSocket control frames (`Ping`/`Pong`) per minute on established agent
+    /// channels (`TM-10`, `PR-64`: 60).
+    pub channel_control_frames_per_minute: u32,
+    /// Maximum WebSocket control frames (`Ping`/`Pong`) permitted during pre-auth handshake or displaced
+    /// duplicate-identity probe (`TM-10`, `TM-11`, `PR-64`: 8).
+    pub channel_handshake_control_frames: u32,
     /// `error` frames the server will send on one connection within 60 seconds before closing `4400`
     /// (protocol section 16: 10).
     pub channel_errors_per_minute: u32,
@@ -668,6 +681,10 @@ pub struct Bounds {
     pub export_per_operator: usize,
     /// Maximum wait for a global export concurrency slot (`MT-299`: 10 s).
     pub export_wait: Duration,
+    /// Total response-write deadline for a compliance or inventory export (`TM-57`, `MT-299`, `Q-300`: 5 minutes).
+    pub export_time: Duration,
+    /// Idle response-write deadline while a client takes nothing of an export (`TM-57`, `MT-299`, `Q-300`: 30 seconds).
+    pub export_idle: Duration,
     /// Default page size for `/backups/devices` (`MT-306.3`, `MT-308.2`: 100).
     pub backup_devices_page: u32,
     /// Maximum page size (`limit`) for `/backups/devices` (`MT-306.3`, `MT-308.2`: 200).
@@ -734,6 +751,7 @@ impl Default for Bounds {
     fn default() -> Self {
         Self {
             operator_requests: Rule::OPERATOR_REQUESTS,
+            agent_requests: Rule::AGENT_REQUESTS,
             enroll_requests: Rule::ENROLL_REQUESTS,
             enroll_refusals: LockoutRule::ENROLL_REFUSALS,
             channel_upgrades: Rule::CHANNEL_UPGRADES,
@@ -760,6 +778,8 @@ impl Default for Bounds {
             agent_connections: 8_192,
             operator_connections: 512,
             header_timeout: Duration::from_secs(60),
+            response_time: Duration::from_secs(30),
+            response_idle: Duration::from_secs(10),
             agent_waiting: 1_024,
             operator_waiting: 128,
             body_timeout: Duration::from_secs(10),
@@ -778,6 +798,8 @@ impl Default for Bounds {
             channel_outbound_queue: 64,
             channel_frames_per_second: 20,
             channel_frames_burst: 64,
+            channel_control_frames_per_minute: 60,
+            channel_handshake_control_frames: 8,
             channel_errors_per_minute: 10,
             channel_hello_min_interval: Duration::from_secs(60),
             channel_write_timeout: Duration::from_secs(5),
@@ -983,6 +1005,8 @@ impl Default for Bounds {
             export_concurrency: 4,
             export_per_operator: 2,
             export_wait: Duration::from_secs(10),
+            export_time: Duration::from_secs(5 * 60),
+            export_idle: Duration::from_secs(30),
             backup_devices_page: BACKUP_DEVICES_PAGE,
             backup_devices_page_max: BACKUP_DEVICES_PAGE_MAX,
             backup_summary_sites_max: BACKUP_SUMMARY_SITES_MAX,
@@ -1041,6 +1065,8 @@ pub(crate) struct Shared {
     pub(crate) agent_mark: ProxyMark,
     pub(crate) operator_mark: ProxyMark,
     pub(crate) operator_requests: Limiter,
+    /// Requests to the agent listener from one client address (IPv6 `/64`), checked before routing (`TM-13`, `Q-285`).
+    pub(crate) agent_requests: Limiter,
     /// Enrollment requests from one client address, checked before the body is read (PR-32).
     pub(crate) enroll_requests: Limiter,
     /// Refused enrollments from one client address, locking out for 10 full minutes from the tenth (PR-159).
@@ -1051,6 +1077,10 @@ pub(crate) struct Shared {
     pub(crate) release_downloads: Limiter,
     /// The agent's releases that this server holds (`PR-210`).
     pub(crate) releases: Releases,
+    /// Monotonic counter incremented whenever a rollout starts or resumes (`TM-10`, `TM-13`, `UP-34.1`), so
+    /// per-connection `update.status` deduplication re-evaluates once after a rollout change without spinning
+    /// DB transactions on repeated identical frames.
+    pub(crate) rollout_epoch: AtomicU64,
     /// Failed handshakes from one client address: slows to 2 concurrent for 1 minute after 30 failures.
     pub(crate) handshake_failures: HandshakeThrottle,
     /// Fixed dummy Ed25519 public key used to verify handshakes claiming an unknown device (PR-48).
@@ -1146,6 +1176,12 @@ pub(crate) struct Shared {
     /// real-socket `POST .../acknowledge` (`AL-9`, `MT-131`).
     #[cfg(test)]
     pub(crate) monitor_commit_hook: std::sync::Mutex<Option<crate::monitor_worker::MonitorCommitHook>>,
+    #[cfg(test)]
+    pub(crate) update_status_tx_count: AtomicU64,
+    #[cfg(test)]
+    pub(crate) backup_fleet_hook: std::sync::Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
+    #[cfg(test)]
+    pub(crate) patch_fleet_hook: std::sync::Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
     /// Server-wide concurrency bound on enrollments and handshakes in their database step (protocol section 16).
     pub(crate) agent_db_slots: Arc<tokio::sync::Semaphore>,
     /// Server-wide cap on concurrent incomplete multi-chunk inventory assemblies (IN-9, PR-165, MT-109: 64).
@@ -1367,11 +1403,13 @@ impl AppState {
             agent_mark: ProxyMark::new(&salt, config.agent_proxy_secret.expose()),
             operator_mark: ProxyMark::new(&salt, config.operator_proxy_secret.expose()),
             operator_requests: Limiter::new(bounds.operator_requests, bounds.limiter_keys),
+            agent_requests: Limiter::new(bounds.agent_requests, bounds.limiter_keys),
             enroll_requests: Limiter::new(bounds.enroll_requests, bounds.limiter_keys),
             enroll_refusals: LockoutLimiter::new(bounds.enroll_refusals, bounds.limiter_keys),
             channel_upgrades: Limiter::new(bounds.channel_upgrades, bounds.limiter_keys),
             release_downloads: Limiter::new(bounds.release_downloads, bounds.limiter_keys),
             releases: Releases::new(config, &bounds),
+            rollout_epoch: AtomicU64::new(0),
             handshake_failures: HandshakeThrottle::new(
                 bounds.handshake_failures,
                 bounds.handshake_failure_slow_concurrency,
@@ -1449,6 +1487,12 @@ impl AppState {
             commit_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             monitor_commit_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            update_status_tx_count: AtomicU64::new(0),
+            #[cfg(test)]
+            backup_fleet_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            patch_fleet_hook: std::sync::Mutex::new(None),
             agent_db_slots: Arc::new(tokio::sync::Semaphore::new(bounds.agent_db_concurrency.max(1))),
             inventory_assemblies: Arc::new(tokio::sync::Semaphore::new(bounds.inventory_assemblies_in_flight)),
             enroll_refusals_unaudited: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
@@ -1530,6 +1574,7 @@ mod tests {
     fn the_default_bounds_are_the_documented_ones() {
         let bounds = Bounds::default();
         assert_eq!(bounds.operator_requests, Rule { limit: 600, window_ms: 60_000 });
+        assert_eq!(bounds.agent_requests, Rule { limit: 1_200, window_ms: 60_000 });
         assert_eq!(bounds.enroll_requests, Rule { limit: 30, window_ms: 300_000 });
         assert_eq!(bounds.enroll_refusals, LockoutRule { limit: 10, window_ms: 600_000, lockout_ms: 600_000 });
         assert_eq!(bounds.channel_upgrades, Rule { limit: 600, window_ms: 60_000 });
@@ -1571,6 +1616,7 @@ mod tests {
         );
         assert_eq!(bounds.channel_outbound_queue, 64);
         assert_eq!((bounds.channel_frames_per_second, bounds.channel_frames_burst), (20, 64));
+        assert_eq!((bounds.channel_control_frames_per_minute, bounds.channel_handshake_control_frames), (60, 8));
         assert_eq!(bounds.channel_errors_per_minute, 10);
         assert_eq!(bounds.channel_hello_min_interval, Duration::from_secs(60));
         assert_eq!(bounds.channel_write_timeout, Duration::from_secs(5));
@@ -1830,6 +1876,8 @@ mod tests {
             (bounds.export_concurrency, bounds.export_per_operator, bounds.export_wait),
             (4, 2, Duration::from_secs(10))
         );
+        assert_eq!((bounds.export_time, bounds.export_idle), (Duration::from_secs(300), Duration::from_secs(30)));
+        assert_eq!((bounds.response_time, bounds.response_idle), (Duration::from_secs(30), Duration::from_secs(10)));
         // `docs/spec/multi-tenancy.md`, MT-306, MT-308; `docs/security.md`, section 6.
         assert_eq!(
             (

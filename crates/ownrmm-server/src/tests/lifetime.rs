@@ -790,3 +790,65 @@ fn a_health_request_succeeds_while_every_stage_is_held_to_its_bound_and_every_pa
         world.stop().await;
     });
 }
+
+#[test]
+fn tm_57_q_300_ordinary_http_response_closes_when_client_stalls_reading_and_keeps_idle_keep_alive() {
+    ownrmm_db::testing::run(async {
+        const BIG_LEN: usize = 4 * 1024 * 1024;
+        async fn big_body() -> Response {
+            Response::new(Body::from(vec![b'x'; BIG_LEN]))
+        }
+        let bounds = Bounds {
+            header_timeout: Duration::from_secs(10),
+            response_time: Duration::from_secs(2),
+            response_idle: Duration::from_millis(250),
+            ..quick_bounds()
+        };
+        let extra = vec![route(Verb::Get, "/api/v1/test/big", Access::Open, big_body)];
+        let server = TestServer::start_with(bounds, NO_DATABASE, extra).await;
+        let addr = server.address(Listener::Operator);
+
+        // Part A: slow-reading client stops reading after response headers; server cuts off at response_idle.
+        let mut slow = TcpStream::connect(addr).await.expect("connect slow");
+        let req = head(Listener::Operator, "GET", "/api/v1/test/big", &[]);
+        slow.write_all(&req).await.expect("write req");
+        let mut first = [0u8; 256];
+        let n =
+            tokio::time::timeout(PATIENCE, slow.read(&mut first)).await.expect("headers arrive").expect("read headers");
+        assert!(n > 0 && std::str::from_utf8(&first[..n]).unwrap_or("").starts_with("HTTP/1.1 200 "));
+        // Stall well past `response_idle = 250 ms` without reading any more bytes.
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        let mut drained = n;
+        let mut buf = [0u8; 16_384];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), slow.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(k)) => drained += k,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            drained < BIG_LEN,
+            "TM-57: stalled ordinary response was NOT cut off at response_idle (client received {drained}/{BIG_LEN} B)"
+        );
+        drop(slow);
+
+        // Part B: idle HTTP/1.1 keep-alive connection after a completed response survives past `response_idle`
+        // (bound by `header_timeout = 10 s`, NOT killed early by `response_idle = 250 ms`).
+        let mut ka = TcpStream::connect(addr).await.expect("connect keep-alive");
+        let health = head(Listener::Operator, "GET", "/healthz", &[]);
+        ka.write_all(&health).await.expect("write 1");
+        let first_reply = read_reply(&mut ka).await;
+        assert!(matches!(first_reply.status, 200 | 503), "first keep-alive reply: {}", first_reply.status);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        ka.write_all(&health).await.expect("write 2");
+        let second_reply = read_reply(&mut ka).await;
+        assert!(
+            matches!(second_reply.status, 200 | 503),
+            "idle keep-alive connection must survive past response_idle and answer a second request"
+        );
+        drop(ka);
+
+        assert!(server.stop().await);
+    });
+}

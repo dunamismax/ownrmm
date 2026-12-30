@@ -1610,7 +1610,7 @@ fn pr_58_pr_63_pr_64_a_channel_without_hello_and_a_silent_one_are_ended_and_ping
                 }
                 other => panic!("neither a pong nor the end: {other:?}"),
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         };
         assert_eq!(reason, "timeout");
         assert!(answered > 0, "no ping was answered");
@@ -1877,6 +1877,102 @@ fn pr_51_pr_160_failed_rapid_replace_falls_back_to_live_pong_without_double_writ
         let det2: serde_json::Value = serde_json::from_str(&alerts2[0].3).expect("detail json");
         assert_eq!(det2["trigger"], "rapid_replace");
 
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn tm_10_tm_11_pr_64_pre_auth_ping_flood_closes_4429_and_4408_4413_trigger_handshake_throttle() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds {
+            channel_handshake_timeout: Duration::from_millis(200),
+            handshake_failures: LockoutRule { limit: 2, window_ms: 60_000, lockout_ms: 60_000 },
+            ..quick_bounds()
+        };
+        let server = TestServer::start(bounds).await;
+        let agent_addr = server.address(Listener::Agent);
+
+        // 1. Pre-auth Ping flood must close with 4429 before handshake timeout.
+        let mut flood = TestWsClient::connect(agent_addr, "198.51.100.20", SUBPROTOCOL_V1).await;
+        let _challenge = flood.next_text().await;
+        for i in 0..20u8 {
+            flood.send_ping(&[i]).await;
+        }
+        let mut saw_4429 = false;
+        for _ in 0..30 {
+            match flood.recv().await {
+                ClientWsEvent::Pong(_) => {}
+                ClientWsEvent::Closed { code: Some(c), .. } if c == close::RATE_LIMITED => {
+                    saw_4429 = true;
+                    break;
+                }
+                other => panic!("expected Pong or 4429 close on pre-auth Ping flood, got {other:?}"),
+            }
+        }
+        assert!(saw_4429, "pre-auth Ping flood must close with 4429");
+        drop(flood);
+
+        // 2. Pre-auth 4408 timeout + 4413 oversized frame must both record handshake_failures.
+        let attacker = "198.51.100.21";
+        let mut c_timeout = TestWsClient::connect(agent_addr, attacker, SUBPROTOCOL_V1).await;
+        let _ = c_timeout.next_text().await;
+        assert_eq!(c_timeout.expect_close(close::TIMEOUT).await, "timeout");
+        drop(c_timeout);
+
+        let mut c_large = TestWsClient::connect(agent_addr, attacker, SUBPROTOCOL_V1).await;
+        let _ = c_large.next_text().await;
+        c_large.send_text(&vec![b'a'; 5_000]).await;
+        assert_eq!(c_large.expect_close(close::TOO_LARGE).await, "too large");
+        drop(c_large);
+
+        let key = crate::client::ClientKey::of(&server.running.state.0.salt, attacker.parse().expect("ip"));
+        let now_mono = server.running.state.0.clock.monotonic_ms();
+        assert!(
+            server.running.state.0.handshake_failures.slow_gate(key, now_mono).is_some(),
+            "4408 timeout and 4413 oversized frame must record handshake_failures"
+        );
+        assert!(server.stop().await);
+    });
+}
+
+#[test]
+fn tm_10_pr_64_post_auth_ping_pong_flood_closes_4429() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        let admin = world.operator("ping-flood", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Ping Clinic").await;
+        let (device, key) = enroll_device(world, &cookie, &tenant, "HQ", 91).await;
+        let agent_addr = world.server.address(Listener::Agent);
+
+        let mut ws = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
+        let _ = ws.authenticate(&device, &key, world.now_ms()).await;
+        ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[])))).await;
+
+        for i in 0..80u8 {
+            ws.send_ping(&[i]).await;
+        }
+        let mut saw_bye = false;
+        let mut saw_4429 = false;
+        for _ in 0..100 {
+            match ws.recv().await {
+                ClientWsEvent::Pong(_) => {}
+                ClientWsEvent::Text(bytes) => {
+                    let framed = decode_server_frame(&bytes, &EffectiveLimits::BUILT_IN).expect("frame");
+                    if matches!(framed.frame, ServerFrame::Bye(Bye { reason: ByeReason::RateLimited, .. })) {
+                        saw_bye = true;
+                    }
+                }
+                ClientWsEvent::Closed { code: Some(c), .. } if c == close::RATE_LIMITED => {
+                    saw_4429 = true;
+                    break;
+                }
+                other => panic!("unexpected event during post-auth Ping flood: {other:?}"),
+            }
+        }
+        assert!(saw_bye && saw_4429, "post-auth Ping flood must send bye(rate_limited) and close 4429");
+        drop(ws);
         owned.stop().await;
     });
 }

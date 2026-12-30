@@ -1695,3 +1695,50 @@ fn migration_0037_handover_from_older_writers_through_server_api() {
         world.stop().await;
     });
 }
+
+#[test]
+fn tm_10_tm_13_tm_56_repeated_unoffered_update_status_does_not_lock_platform_state_or_spin_db() {
+    ownrmm_db::testing::run(async {
+        let Some(scene) = Scene::start(roomy_bounds()).await else { return };
+        let mut pc = scene.pc(0, 81, "critical").await;
+
+        // Hold an exclusive lock on `app.platform_state` in a separate transaction.
+        let mut hold = ownrmm_db::platform::PlatformTx::begin(&scene.world.db).await.expect("begin hold");
+        hold.lock_platform_state().await.expect("lock platform_state");
+
+        scene.world.state().0.update_status_tx_count.store(0, Ordering::Relaxed);
+        let repeated = status(NEW, UpdateState::RolledBack, Some("timeout_connect"));
+        for _ in 0..10 {
+            pc.agent.send(AgentFrame::UpdateStatus(repeated.clone())).await;
+        }
+        // `hears()` sends a frame that gets answered once all prior frames on the channel have been processed.
+        let frames = tokio::time::timeout(Duration::from_secs(3), pc.agent.hears())
+            .await
+            .expect("unoffered RolledBack update.status must not block on app.platform_state lock");
+        assert!(frames.is_empty(), "expected no errors, got {frames:?}");
+
+        let tx_count = scene.world.state().0.update_status_tx_count.load(Ordering::Relaxed);
+        assert_eq!(
+            tx_count, 2,
+            "10 identical RolledBack frames in the same rollout epoch must open at most 2 DB txs (Stored + Unchanged cache)"
+        );
+
+        drop(hold);
+
+        // Starting a new rollout advances rollout_epoch, allowing re-evaluation (UP-34.1 / UP-36) and
+        // deduplicating subsequent identical frames once Unchanged at the new epoch.
+        let _canary = scene.pc(0, 82, "canary").await;
+        let _rollout = scene.begin(0).await;
+        for _ in 0..5 {
+            pc.agent.send(AgentFrame::UpdateStatus(repeated.clone())).await;
+        }
+        assert_eq!(pc.agent.hears().await, []);
+        let after_rollout = scene.world.state().0.update_status_tx_count.load(Ordering::Relaxed);
+        assert!(
+            (3..=4).contains(&after_rollout),
+            "starting a rollout must re-evaluate and then deduplicate at the new epoch, got {after_rollout} txs"
+        );
+
+        scene.world.stop().await;
+    });
+}

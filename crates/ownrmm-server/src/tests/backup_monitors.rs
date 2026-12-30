@@ -854,3 +854,65 @@ fn mt_152_bk_18_alert_rule_occurrence_warning_clock_skew_and_not_found() {
         world.stop().await;
     });
 }
+
+#[test]
+fn tm_22_tm_51_mt_95_mt_306_super_admin_fleet_backup_rechecks_session_and_authority_mid_loop() {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let t0: u64 = 1_800_000_000_000;
+        world.wall().set_ms(t0);
+        world.wall().stop();
+
+        let admin = world.operator("bk-loop-admin", true).await;
+        let admin_cookie = world.session(&admin).await;
+        let t1 = world.tenant(&admin_cookie, "Backup Loop 1").await;
+        let t2 = world.tenant(&admin_cookie, "Backup Loop 2").await;
+        let _ = enroll_device(&world, &admin_cookie, &t1, "HQ1", 71).await;
+        let _ = enroll_device(&world, &admin_cookie, &t2, "HQ2", 72).await;
+
+        // Case A: super_admin session revoked mid-loop must fail closed with 401.
+        let sa_rev = world.operator("bk-loop-sa-rev", true).await;
+        let sa_rev_cookie = world.session(&sa_rev).await;
+        let (e1, p1) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        *world.state().0.backup_fleet_hook.lock().unwrap() = Some((e1.clone(), p1.clone()));
+        let (reply_rev, ()) =
+            tokio::join!(world.call("GET", "/api/v1/backups/summary", Some(&sa_rev_cookie), None), async {
+                e1.wait().await;
+                let out = world.call("DELETE", "/api/v1/session", Some(&sa_rev_cookie), None).await;
+                assert_eq!(out.status, 204);
+                p1.wait().await;
+            });
+        *world.state().0.backup_fleet_hook.lock().unwrap() = None;
+        assert_eq!(
+            reply_rev.status, 401,
+            "TM-22 / MT-95: revoked super_admin session must get 401 mid-loop, got {}",
+            reply_rev.status
+        );
+
+        // Case B: super_admin disabled mid-loop must fail closed with 401 (not empty 200).
+        let sa_dis = world.operator("bk-loop-sa-dis", true).await;
+        let sa_dis_cookie = world.session(&sa_dis).await;
+        let (e2, p2) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        *world.state().0.backup_fleet_hook.lock().unwrap() = Some((e2.clone(), p2.clone()));
+        let (reply_dis, ()) =
+            tokio::join!(world.call("GET", "/api/v1/backups/devices", Some(&sa_dis_cookie), None), async {
+                e2.wait().await;
+                let mut ptx = ownrmm_db::platform::PlatformTx::begin(&world.db).await.unwrap();
+                ptx.lock_operator(&sa_dis.id).await.unwrap();
+                ptx.disable_operator(&sa_dis.id, t0).await.unwrap();
+                ptx.commit().await.unwrap();
+                p2.wait().await;
+            });
+        *world.state().0.backup_fleet_hook.lock().unwrap() = None;
+        assert_eq!(
+            reply_dis.status, 401,
+            "TM-22 / MT-95: disabled super_admin must get 401 mid-loop, got {}",
+            reply_dis.status
+        );
+
+        world.stop().await;
+    });
+}

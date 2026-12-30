@@ -2,6 +2,8 @@
 //! `docs/spec/self-update.md`, `UP-32` to `UP-41`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use axum::Extension;
 use axum::body::Body;
@@ -329,7 +331,7 @@ pub async fn start(State(state): State<AppState>, Extension(granted): Extension<
     answer(try_start(&state.0, granted, body).await)
 }
 
-async fn try_start(state: &Shared, granted: Granted, body: Body) -> Result<Response, Refusal> {
+async fn try_start(state: &Arc<Shared>, granted: Granted, body: Body) -> Result<Response, Refusal> {
     let cleared = granted.confirm(moves_on())?;
     let request: StartAgentRolloutRequest = respond::read_json(body, SMALL_REQUEST_BYTES).await?;
     if request.waiting_hours > ROLLOUT_WAITING_HOURS_MAX {
@@ -370,7 +372,12 @@ async fn try_start(state: &Shared, granted: Granted, body: Body) -> Result<Respo
         ("waiting_hours".to_owned(), Value::Int(i64::from(request.waiting_hours))),
     ]);
     change.tx.audit(entry("agent_rollout.start", &by, &id, now_ms, detail));
-    change.commit(state).await?;
+    let bump = Arc::clone(state);
+    change
+        .commit_then(state, move || {
+            bump.rollout_epoch.fetch_add(1, Ordering::Release);
+        })
+        .await?;
     Ok(respond::body(StatusCode::CREATED, &AgentRolloutStartedResponse { rollout: rollout_info(&rollout), reach }))
 }
 
@@ -444,7 +451,7 @@ pub async fn end(
 }
 
 async fn try_set_state(
-    state: &Shared,
+    state: &Arc<Shared>,
     granted: Granted,
     parameters: &RawPathParams,
     body: Body,
@@ -469,13 +476,23 @@ async fn try_set_state(
     if !rollout.state.is_open() && rollout.state != to {
         return Err(Refusal::Conflict);
     }
+    let resumed = rollout.state != to && to == RolloutState::Running;
     if rollout.state != to {
         change.tx.set_rollout_state(&id, to, Some(&by), now_ms).await.map_err(failed)?;
         let detail = BTreeMap::from([("version".to_owned(), Value::Str(rollout.version.to_string()))]);
         change.tx.audit(entry(action, &by, &id, now_ms, detail));
     }
     let after = change.tx.rollout(&id).await.map_err(failed)?.ok_or(Refusal::Internal)?;
-    change.commit(state).await?;
+    if resumed {
+        let bump = Arc::clone(state);
+        change
+            .commit_then(state, move || {
+                bump.rollout_epoch.fetch_add(1, Ordering::Release);
+            })
+            .await?;
+    } else {
+        change.commit(state).await?;
+    }
     Ok(respond::body(StatusCode::OK, &rollout_info(&after)))
 }
 

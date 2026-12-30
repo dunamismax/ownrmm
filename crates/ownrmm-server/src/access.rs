@@ -1162,16 +1162,17 @@ impl Setup {
     }
 
     /// Commits, if the token is still good when nothing is left to wait for (MT-95, "Before the commit";
-    /// OA-13): the platform's head is locked, the clock is read again, and the token's life is judged
+    /// OA-9, OA-13): the platform's head is locked, the clock is read again, and the token's life is judged
     /// against it, and the life of the ceremony this request finished, if it finished one. `ceremony` is
-    /// that ceremony's expiry and the answer of its route for a ceremony that cannot be finished.
+    /// `(begun_ms, expires_ms, refusal)` for a ceremony that cannot be finished.
     ///
     /// # Errors
     ///
     /// [`Refusal::SetupRefused`], with the failure recorded, for a token that passed its expiry while the
-    /// request waited; the ceremony's refusal for a ceremony that did; or a database failure. In every
+    /// request waited; the ceremony's refusal for a ceremony whose window does not contain `now_ms` (either
+    /// backward clock `now_ms < begun_ms` or expiry `now_ms >= expires_ms`); or a database failure. In every
     /// case nothing of the transaction is kept.
-    pub(crate) async fn commit(mut self, state: &Shared, ceremony: Option<(u64, Refusal)>) -> Result<(), Refusal> {
+    pub(crate) async fn commit(mut self, state: &Shared, ceremony: Option<(u64, u64, Refusal)>) -> Result<(), Refusal> {
         self.tx.lock_audit_chain().await.map_err(|error| database_refusal(state, &error))?;
         let now_ms = state.wall.now_ms();
         if let Some(reason) = self.token.refusal(now_ms) {
@@ -1183,9 +1184,10 @@ impl Setup {
             setup_failed(state, Some(&token.operator), reason, &client).await?;
             return Err(Refusal::SetupRefused);
         }
-        if let Some((expires_ms, refusal)) = ceremony
-            && now_ms >= expires_ms
+        if let Some((begun_ms, expires_ms, refusal)) = ceremony
+            && (now_ms < begun_ms || now_ms >= expires_ms)
         {
+            self.tx.rolled_back().await;
             return Err(refusal);
         }
         self.tx.commit(state).await

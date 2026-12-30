@@ -43,6 +43,7 @@ pub(super) fn by_hand() -> Bounds {
     Bounds {
         rule_sweep_interval: Duration::from_secs(3_600),
         operator_requests: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
+        agent_requests: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
         channel_upgrades: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
         ..roomy_bounds()
     }

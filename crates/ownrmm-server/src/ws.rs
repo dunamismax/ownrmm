@@ -27,9 +27,12 @@ const MAX_FRAGMENTS_PER_MESSAGE: usize = 1024;
 /// Maximum payload length of an RFC 6455 control frame.
 const MAX_CONTROL_PAYLOAD: usize = 125;
 
-/// Internal read buffer size: keeps unauthenticated per-connection memory strictly within protocol §16's
-/// 16 KiB bound (`4 KiB` read buffer + at most `4 KiB` handshake frame assembly).
-const READ_BUF_BYTES: usize = 4096;
+/// Initial pre-auth read buffer size: keeps unauthenticated per-connection memory strictly within protocol
+/// §16's 16 KiB bound (`1 KiB` initial read buffer, growing to `4 KiB` only after authentication; `SR-002`).
+const INITIAL_READ_BUF_BYTES: usize = 1024;
+
+/// Post-auth read buffer size once the connection is established and limits are raised.
+const ESTABLISHED_READ_BUF_BYTES: usize = 4096;
 
 /// Standard Base64 alphabet (RFC 4648 §4, with `=` padding) for RFC 6455 `Sec-WebSocket-Key` / `Accept`.
 const STD_B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -175,7 +178,7 @@ enum FramePhase {
     Header { buf: [u8; 2], read: usize },
     ExtLen { fin: bool, opcode: u8, buf: [u8; 8], need: usize, read: usize },
     MaskKey { fin: bool, opcode: u8, payload_len: usize, buf: [u8; 4], read: usize },
-    ControlPayload { opcode: u8, mask: [u8; 4], payload: Vec<u8>, read: usize },
+    ControlPayload { opcode: u8, mask: [u8; 4], payload: Vec<u8>, need: usize, read: usize },
     DataPayload { fin: bool, mask: [u8; 4], start: usize, need: usize, read: usize },
 }
 
@@ -274,11 +277,12 @@ impl RecvState {
 
     fn begin_payload_phase(&mut self, fin: bool, opcode: u8, payload_len: usize, mask: [u8; 4]) {
         if opcode >= 0x8 {
-            self.phase = FramePhase::ControlPayload { opcode, mask, payload: vec![0u8; payload_len], read: 0 };
+            self.phase = FramePhase::ControlPayload { opcode, mask, payload: Vec::new(), need: payload_len, read: 0 };
             return;
         }
+        // SR-002 / TM-11: grow `assembled` lazily as payload bytes actually arrive instead of allocating
+        // `payload_len` bytes upfront on a 6-byte frame header.
         let start = self.assembled.len();
-        self.assembled.resize(start + payload_len, 0);
         self.phase = FramePhase::DataPayload { fin, mask, start, need: payload_len, read: 0 };
     }
 }
@@ -351,6 +355,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsIo<S> {
         Ok(())
     }
 
+    async fn read_append_resumable(
+        &mut self,
+        dst: &mut Vec<u8>,
+        need: usize,
+        read_so_far: &mut usize,
+    ) -> Result<(), WsError> {
+        while *read_so_far < need {
+            if self.read_pos < self.read_len {
+                let avail = &self.read_buf[self.read_pos..self.read_len];
+                let take = avail.len().min(need - *read_so_far);
+                dst.extend_from_slice(&avail[..take]);
+                self.read_pos += take;
+                *read_so_far += take;
+                continue;
+            }
+            let n = self.stream.read(&mut self.read_buf).await.map_err(|err| WsError::Io(err.kind()))?;
+            if n == 0 {
+                return Err(WsError::UnexpectedEof);
+            }
+            self.read_pos = 0;
+            self.read_len = n;
+        }
+        Ok(())
+    }
+
     async fn write_frame(&mut self, opcode: u8, payload: &[u8], timeout: Duration) -> Result<(), WsError> {
         let mut header = [0u8; 10];
         header[0] = 0x80 | (opcode & 0x0f); // FIN = 1, RSV = 0
@@ -406,7 +435,7 @@ impl<S> ServerWs<S> {
         Self {
             io: WsIo {
                 stream,
-                read_buf: vec![0u8; READ_BUF_BYTES].into_boxed_slice(),
+                read_buf: vec![0u8; INITIAL_READ_BUF_BYTES].into_boxed_slice(),
                 read_pos: 0,
                 read_len: 0,
                 max_send_bytes,
@@ -423,6 +452,16 @@ impl<S> ServerWs<S> {
     pub fn set_limits(&mut self, max_recv_bytes: usize, max_send_bytes: usize) {
         self.recv_state.max_recv_bytes = max_recv_bytes;
         self.io.max_send_bytes = max_send_bytes;
+        if max_recv_bytes > self.io.read_buf.len() && self.io.read_buf.len() < ESTABLISHED_READ_BUF_BYTES {
+            let unread = self.io.read_len.saturating_sub(self.io.read_pos);
+            let mut grown = vec![0u8; ESTABLISHED_READ_BUF_BYTES].into_boxed_slice();
+            if unread > 0 {
+                grown[..unread].copy_from_slice(&self.io.read_buf[self.io.read_pos..self.io.read_len]);
+            }
+            self.io.read_buf = grown;
+            self.io.read_pos = 0;
+            self.io.read_len = unread;
+        }
     }
 
     /// Configures whether incoming client text data frames (including `FIN=0` fragments) are rejected
@@ -575,8 +614,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
                     let (fin_val, opcode_val, len_val, mask) = (*fin, *opcode, *payload_len, *buf);
                     recv_state.begin_payload_phase(fin_val, opcode_val, len_val, mask);
                 }
-                FramePhase::ControlPayload { payload, read, .. } => {
-                    io.read_exact_resumable(payload, read).await?;
+                FramePhase::ControlPayload { payload, need, read, .. } => {
+                    io.read_append_resumable(payload, *need, read).await?;
                     let FramePhase::ControlPayload { opcode, mask, mut payload, .. } =
                         std::mem::take(&mut recv_state.phase)
                     else {
@@ -611,9 +650,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
                         }
                     }
                 }
-                FramePhase::DataPayload { start, need, read, .. } => {
-                    let slice = &mut recv_state.assembled[*start..*start + *need];
-                    io.read_exact_resumable(slice, read).await?;
+                FramePhase::DataPayload { need, read, .. } => {
+                    io.read_append_resumable(&mut recv_state.assembled, *need, read).await?;
                     let FramePhase::DataPayload { fin, mask, start, need, .. } = std::mem::take(&mut recv_state.phase)
                     else {
                         unreachable!();
@@ -897,6 +935,43 @@ mod tests {
             let _client = writer.await.expect("writer");
             assert_eq!(events[0], WsEvent::Ping(b"mid-ping".to_vec()));
             assert_eq!(events[1], WsEvent::Text(expected));
+        });
+    }
+
+    #[test]
+    fn tm_11_sr_002_ws_buffers_grow_lazily_on_stalled_frame_header() {
+        ownrmm_db::testing::run(async {
+            let (mut client, server) = tokio::io::duplex(8192);
+            let mut ws = ServerWs::new(server, 4096, 4096);
+            assert!(
+                ws.io.read_buf.len() <= 1024,
+                "SR-002: pre-auth read_buf must be <= 1024 B, got {}",
+                ws.io.read_buf.len()
+            );
+
+            // Send a 6-byte masked header declaring payload_len = 4096 plus 1 payload byte, then stall.
+            let mask = [0x12, 0x34, 0x56, 0x78];
+            let mut partial = vec![0x81, 0x80 | 126, 0x10, 0x00]; // FIN=1 text, MASK=1, len=4096
+            partial.extend_from_slice(&mask);
+            partial.push(b'x' ^ mask[0]);
+            client.write_all(&partial).await.expect("write partial frame");
+
+            let timed = tokio::time::timeout(Duration::from_millis(20), ws.recv()).await;
+            assert!(timed.is_err(), "recv must still be waiting for the remaining 4095 bytes");
+            assert!(
+                ws.recv_state.assembled.capacity() < 4096,
+                "SR-002: assembled must grow lazily as payload arrives, not allocate {} B upfront",
+                ws.recv_state.assembled.capacity()
+            );
+
+            // Send the remaining 4095 masked bytes and verify the full frame arrives intact.
+            let rest: Vec<u8> = (1..4096).map(|i| b'x' ^ mask[i & 3]).collect();
+            client.write_all(&rest).await.expect("write rest");
+            assert_eq!(ws.recv().await, Ok(WsEvent::Text(vec![b'x'; 4096])));
+
+            // Raising limits after authentication grows the read buffer to 4096 B.
+            ws.set_limits(256 * 1024, 1024 * 1024);
+            assert_eq!(ws.io.read_buf.len(), 4096);
         });
     }
 }

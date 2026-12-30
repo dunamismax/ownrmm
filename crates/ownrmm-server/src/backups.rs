@@ -24,9 +24,9 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::cross_tenant::{self, Claimed, SaPatchComplianceScope};
 use ownrmm_db::{
-    AuditRecord, BackupSweepDeviceRow, DeviceBackupAlertRow, DeviceBackupDetailSnapshot, Hold, StoredBackupReport,
-    SuperAdminView, TenantBackupSettings, TenantBackupSnapshot, TenantScope, TenantTx, UpdateTenantBackupSettingsInput,
-    UpdatedTenantBackupSettings,
+    AuditRecord, BackupSweepDeviceRow, DeviceBackupAlertRow, DeviceBackupDetailSnapshot, ErrorKind, Hold,
+    StoredBackupReport, SuperAdminView, TenantBackupSettings, TenantBackupSnapshot, TenantScope, TenantTx,
+    UpdateTenantBackupSettingsInput, UpdatedTenantBackupSettings,
 };
 use ownrmm_policy::backup::{
     BackupAlertAction, BackupMonitorSettings, BackupReportInput, BackupSummaryAccumulator, BackupTrackerState,
@@ -1087,34 +1087,80 @@ async fn super_admin_load_backup_snapshots(
     site_id: Option<&Id>,
 ) -> Result<Option<FleetBackupSnapshots>, Refusal> {
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let operator_id = signed.session.operator.id.clone();
+    let session_id = signed.session.id.clone();
+    let limits = signed.limits();
+
     let mut change = signed.change(state).await?;
-    let Some(view) = SuperAdminView::from_locked_session(change.session()) else {
+    if !change.session().operator.is_super_admin {
+        change.tx.rolled_back().await;
         return Ok(None);
+    }
+    let Some(view) = SuperAdminView::from_locked_session(change.session()) else {
+        change.tx.rolled_back().await;
+        return Err(Refusal::PermissionDenied);
     };
     let now_ms = change.now_ms;
-    let scope_result = change
-        .tx
-        .sa_backup_scope(&view, tenant_id, site_id, state.bounds.backup_max_tenants, now_ms)
-        .await
-        .map_err(failed)?;
-    let tenant_ids = match scope_result {
-        SaPatchComplianceScope::Ready(ids) => ids,
-        SaPatchComplianceScope::NotFound => return Err(Refusal::NotFound),
-        SaPatchComplianceScope::TooManyTenants => return Err(Refusal::Conflict),
-    };
+    let tenant_ids =
+        match change.tx.sa_backup_scope(&view, tenant_id, site_id, state.bounds.backup_max_tenants, now_ms).await {
+            Ok(SaPatchComplianceScope::Ready(ids)) => ids,
+            Ok(SaPatchComplianceScope::NotFound) => {
+                change.tx.rolled_back().await;
+                return Err(Refusal::NotFound);
+            }
+            Ok(SaPatchComplianceScope::TooManyTenants) => {
+                change.tx.rolled_back().await;
+                return Err(Refusal::Conflict);
+            }
+            Err(error) if error.kind() == ErrorKind::Denied => {
+                change.tx.rolled_back().await;
+                return Err(Refusal::PermissionDenied);
+            }
+            Err(error) => {
+                change.tx.rolled_back().await;
+                return Err(failed(error));
+            }
+        };
     change.commit(state).await?;
 
+    #[cfg(test)]
+    {
+        let hook = state.backup_fleet_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some((entered, proceed)) = hook {
+            entered.wait().await;
+            proceed.wait().await;
+        }
+    }
+
     let eval_now_ms = state.wall.now_ms();
-    let operator_id = signed.session.operator.id.clone();
     let mut snapshots = Vec::with_capacity(tenant_ids.len());
     for tid in tenant_ids {
         let Some(scope) = TenantScope::for_operator(&state.db, &operator_id, &tid).await.map_err(failed)? else {
+            let (tx, session) = signed.read_session(state).await?;
+            drop(tx);
+            if !session.operator.is_super_admin {
+                return Ok(None);
+            }
             continue;
         };
         if scope.is_read_only() {
+            let (tx, session) = signed.read_session(state).await?;
+            drop(tx);
+            if !session.operator.is_super_admin {
+                return Ok(None);
+            }
             continue;
         }
         let mut tx = scope.begin_read(&state.db).await.map_err(failed)?;
+        let session =
+            tx.read_actor(&operator_id, &session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
+        if !limits.is_live(session.created_ms, session.last_seen_ms, session.expires_ms, state.wall.now_ms()) {
+            return Err(Refusal::Unauthenticated);
+        }
+        if !session.operator.is_super_admin {
+            drop(tx);
+            return Ok(None);
+        }
         let snap = tx.load_tenant_backup_snapshot(site_id, false).await.map_err(failed)?;
         drop(tx);
         if let Some(snap) = snap
@@ -1125,6 +1171,11 @@ async fn super_admin_load_backup_snapshots(
     }
 
     if (tenant_id.is_some() || site_id.is_some()) && snapshots.is_empty() {
+        let (tx, session) = signed.read_session(state).await?;
+        drop(tx);
+        if !session.operator.is_super_admin {
+            return Ok(None);
+        }
         return Err(Refusal::NotFound);
     }
 

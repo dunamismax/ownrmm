@@ -92,14 +92,14 @@ impl Asked {
         let secrets = signed.into_iter().flat_map(|(secrets, _)| secrets.clone());
         match self {
             Self::Library(run) => {
-                let mut run = run.clone();
-                run.parameters.extend(secrets);
-                plan_library_run(state, cleared, &run, kind, end_ms).await
+                let mut run = ZeroizingLibraryRun(run.clone());
+                run.0.parameters.extend(secrets);
+                plan_library_run(state, cleared, &run.0, kind, end_ms).await
             }
             Self::AdHoc(run) => {
-                let mut run = run.clone();
-                run.env.extend(secrets);
-                plan_ad_hoc_run(state, cleared, &run, kind, end_ms).await
+                let mut run = ZeroizingAdHocRun(run.clone());
+                run.0.env.extend(secrets);
+                plan_ad_hoc_run(state, cleared, &run.0, kind, end_ms).await
             }
         }
     }
@@ -138,11 +138,85 @@ pub(crate) struct Signed {
     secrets: BTreeMap<String, String>,
 }
 
+#[cfg(test)]
+static WIPED_SERVER_SECRETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII guard wiping every value in a temporary parameter/environment map on drop (`TM-50`, `SI-51`).
+struct ZeroizingMap(BTreeMap<String, String>);
+
+impl Drop for ZeroizingMap {
+    fn drop(&mut self) {
+        for value in self.0.values_mut() {
+            value.zeroize();
+            #[cfg(test)]
+            WIPED_SERVER_SECRETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// RAII guard wiping `ResolvedParameters::secret_values` on drop (`TM-50`, `SI-51`).
+struct ZeroizingResolved(ResolvedParameters);
+
+impl Drop for ZeroizingResolved {
+    fn drop(&mut self) {
+        for value in self.0.secret_values.values_mut() {
+            value.zeroize();
+            #[cfg(test)]
+            WIPED_SERVER_SECRETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// RAII guard wiping secrets cloned into a temporary `RunLibraryScriptRequest` (`TM-50`, `SI-51`).
+struct ZeroizingLibraryRun(RunLibraryScriptRequest);
+
+impl Drop for ZeroizingLibraryRun {
+    fn drop(&mut self) {
+        for value in self.0.parameters.values_mut() {
+            value.zeroize();
+            #[cfg(test)]
+            WIPED_SERVER_SECRETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// RAII guard wiping secrets cloned into a temporary `RunAdHocScriptRequest` (`TM-50`, `SI-51`).
+struct ZeroizingAdHocRun(RunAdHocScriptRequest);
+
+impl Drop for ZeroizingAdHocRun {
+    fn drop(&mut self) {
+        for value in self.0.env.values_mut() {
+            value.zeroize();
+            #[cfg(test)]
+            WIPED_SERVER_SECRETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// RAII guard wiping `SignedRequest` secrets and salts on every exit path of `try_submit` (`TM-50`, `SI-51`).
+struct ZeroizingSignedRequest(SignedRequest);
+
+impl Drop for ZeroizingSignedRequest {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        let count = self.0.secrets.len() + self.0.signatures.iter().filter(|s| s.salt.is_some()).count();
+        self.0.wipe();
+        #[cfg(test)]
+        WIPED_SERVER_SECRETS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl Drop for Signed {
     fn drop(&mut self) {
-        self.secrets.values_mut().for_each(Zeroize::zeroize);
+        self.secrets.values_mut().for_each(|v| {
+            v.zeroize();
+            #[cfg(test)]
+            WIPED_SERVER_SECRETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
         for salt in self.statements.iter_mut().filter_map(|statement| statement.salt.as_mut()) {
             salt.0.0.zeroize();
+            #[cfg(test)]
+            WIPED_SERVER_SECRETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -1089,17 +1163,17 @@ pub async fn submit(
 
 async fn try_submit(state: &Shared, client: ClientKey, request_body: Body) -> Result<Response, Refusal> {
     limited(state, client)?;
-    let mut request: SignedRequest = respond::read_json(request_body, SIGNED_REQUEST_BYTES).await?;
-    let code = SigningCode::parse(&request.code.0).map_err(|_| Refusal::NotFound)?.sha256();
+    let mut request = ZeroizingSignedRequest(respond::read_json(request_body, SIGNED_REQUEST_BYTES).await?);
+    let code = SigningCode::parse(&request.0.code.0).map_err(|_| Refusal::NotFound)?.sha256();
     let found = state.signing.by_code(&code, state.clock.monotonic_ms()).ok_or(Refusal::NotFound)?;
     let (list, _) = list_for(state, &found, |role| found.prepared.asked.is_for(role)).await?;
     let now_ms = state.wall.now_ms();
-    if request.signed_ms > now_ms.saturating_add(SIGNER_CLOCK_MS) {
+    if request.0.signed_ms > now_ms.saturating_add(SIGNER_CLOCK_MS) {
         return Err(Refusal::Signing(SigningProblem::Clock));
     }
     let prepared = &found.prepared;
-    check_secrets(state, prepared, &request.secrets, now_ms)?;
-    let statements = prepared.view.accept(&request, &list).map_err(|problem| {
+    check_secrets(state, prepared, &request.0.secrets, now_ms)?;
+    let statements = prepared.view.accept(&request.0, &list).map_err(|problem| {
         Refusal::Signing(match problem {
             RequestProblem::Signer(_) => SigningProblem::KeyUnknown,
             RequestProblem::Secrets => SigningProblem::Secret,
@@ -1107,9 +1181,9 @@ async fn try_submit(state: &Shared, client: ClientKey, request_body: Body) -> Re
             _ => SigningProblem::Mismatch,
         })
     })?;
-    let signer = *list.script_key(&request.key_id).ok_or(Refusal::Signing(SigningProblem::KeyUnknown))?;
-    let came_as = Sha256Hex::of(&serde_json::to_vec(&request.signatures).map_err(|_| Refusal::Internal)?);
-    let signed = Signed { signer, statements, secrets: std::mem::take(&mut request.secrets) };
+    let signer = *list.script_key(&request.0.key_id).ok_or(Refusal::Signing(SigningProblem::KeyUnknown))?;
+    let came_as = Sha256Hex::of(&serde_json::to_vec(&request.0.signatures).map_err(|_| Refusal::Internal)?);
+    let signed = Signed { signer, statements, secrets: std::mem::take(&mut request.0.secrets) };
     if state.signing.signed(&found.id, signed, came_as) { Ok(respond::no_content()) } else { Err(Refusal::NotFound) }
 }
 
@@ -1122,12 +1196,12 @@ fn check_secrets(
 ) -> Result<(), Refusal> {
     let refused = Refusal::Signing(SigningProblem::Secret);
     let view = &prepared.view;
-    let resolved = match &prepared.asked {
+    let resolved = ZeroizingResolved(match &prepared.asked {
         Asked::Library(run) => {
-            let mut parameters = run.parameters.clone();
-            parameters.extend(secrets.iter().map(|(name, value)| (name.clone(), value.clone())));
+            let mut parameters = ZeroizingMap(run.parameters.clone());
+            parameters.0.extend(secrets.iter().map(|(name, value)| (name.clone(), value.clone())));
             let on_windows = interpreter_supports_os(view.interpreter, OsFamily::Windows);
-            resolve_library_parameters(&prepared.declared, &parameters, on_windows).map_err(|_| refused)?
+            resolve_library_parameters(&prepared.declared, &parameters.0, on_windows).map_err(|_| refused)?
         }
         // Exactly the ones that were named, each with a value that a job may have (PR-71).
         Asked::AdHoc(_) => {
@@ -1141,8 +1215,8 @@ fn check_secrets(
                 secret_env: secrets.keys().cloned().collect(),
             }
         }
-    };
-    if !secret_env_fits_sealed_bound(&resolved.secret_values) {
+    });
+    if !secret_env_fits_sealed_bound(&resolved.0.secret_values) {
         return Err(refused);
     }
     verify_offer_wire_bounds(
@@ -1153,9 +1227,9 @@ fn check_secrets(
         view.interpreter,
         &view.body,
         &view.args,
-        &resolved.public_env,
-        &resolved.secret_values,
-        &resolved.secret_env,
+        &resolved.0.public_env,
+        &resolved.0.secret_values,
+        &resolved.0.secret_env,
         view.stdin.as_ref().map(|stdin| stdin.0.as_slice()),
         state.bounds.channel_frame_bytes_to_agent.saturating_sub(SIGNED_OFFER_BYTES),
     )
@@ -1165,6 +1239,61 @@ fn check_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tm_50_si_18_si_51_check_secrets_and_offer_bounds_zeroize_temporary_secret_maps_on_drop() {
+        ownrmm_db::testing::run(async {
+            let server = crate::tests::TestServer::start(crate::tests::quick_bounds()).await;
+            let id = Id::from_bytes([1; 16]);
+            let prepared = Prepared {
+                asked: Asked::AdHoc(ownrmm_proto::api::RunAdHocScriptRequest {
+                    request_id: id.clone(),
+                    device_ids: vec![id.clone()],
+                    interpreter: ownrmm_proto::api::Interpreter::Powershell,
+                    body: "Write-Output ok".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    secret_env: vec!["API_TOKEN".to_owned()],
+                    stdin: None,
+                    timeout_s: 30,
+                    output_cap_bytes: 1024,
+                    expires_in_s: Some(600),
+                }),
+                declared: Vec::new(),
+                view: SigningRequest {
+                    request_id: id.clone(),
+                    tenant_id: id.clone(),
+                    server_ms: 1_000,
+                    expires_ms: 600_000,
+                    interpreter: ownrmm_proto::api::Interpreter::Powershell,
+                    body: "Write-Output ok".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    stdin: None,
+                    secrets: vec![ownrmm_proto::intent::SecretAsked { name: "API_TOKEN".to_owned(), required: true }],
+                    timeout_s: 30,
+                    output_cap_bytes: 1024,
+                    targets: Vec::new(),
+                    key_list: Envelope {
+                        purpose: String::new(),
+                        key_id: String::new(),
+                        payload: ownrmm_proto::encoding::Bytes(Vec::new()),
+                        signature: FixedBytes([0; 64]),
+                    },
+                },
+            };
+            let secrets = BTreeMap::from([("API_TOKEN".to_owned(), "super-secret-value".to_owned())]);
+            let before = WIPED_SERVER_SECRETS.load(std::sync::atomic::Ordering::Relaxed);
+            check_secrets(&server.running.state.0, &prepared, &secrets, 1_000).expect("valid secrets");
+            let after = WIPED_SERVER_SECRETS.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                after > before,
+                "TM-50 / SI-51: check_secrets must zeroize cloned secret maps on drop (delta = {})",
+                after - before
+            );
+            assert!(server.stop().await);
+        });
+    }
 
     #[test]
     fn mt_164_a_request_that_is_being_run_is_not_cancelled_and_a_run_that_ends_is_not_counted() {

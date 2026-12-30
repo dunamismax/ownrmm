@@ -45,6 +45,7 @@ fn generous_bounds() -> Bounds {
         health_timeout: Bounds::default().health_timeout,
         operator_requests: roomy,
         enroll_requests: roomy,
+        agent_requests: roomy,
         channel_upgrades: roomy,
         ..roomy_bounds()
     }

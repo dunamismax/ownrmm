@@ -57,6 +57,7 @@ use crate::stream::stream_close;
 fn p14_bounds() -> Bounds {
     Bounds {
         operator_requests: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
+        agent_requests: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
         channel_upgrades: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
         channel_heartbeat_interval_s: 30,
         job_reconcile_interval: Duration::from_secs(30),

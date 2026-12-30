@@ -901,18 +901,40 @@ async fn super_admin_load_patch_snapshots(
             change.tx.rolled_back().await;
             return Err(Refusal::Conflict);
         }
-        Err(error) if error.kind() == ErrorKind::Denied => return Err(Refusal::PermissionDenied),
+        Err(error) if error.kind() == ErrorKind::Denied => {
+            change.tx.rolled_back().await;
+            return Err(Refusal::PermissionDenied);
+        }
         Err(error) => return Err(failed(error)),
     };
     change.commit(state).await?;
 
     let mut snapshots = Vec::with_capacity(tenant_ids.len());
     let mut latest_global_version = global_policy_version;
-    for tid in tenant_ids {
+    for (idx, tid) in tenant_ids.into_iter().enumerate() {
+        #[cfg(test)]
+        if idx == 1 {
+            let hook = state.patch_fleet_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            if let Some((entered, proceed)) = hook {
+                entered.wait().await;
+                proceed.wait().await;
+            }
+        }
+        let _ = idx;
         let Some(scope) = TenantScope::for_operator(&state.db, &operator_id, &tid).await.map_err(failed)? else {
+            let (tx, session) = signed.read_session(state).await?;
+            drop(tx);
+            if !session.operator.is_super_admin {
+                return Ok(None);
+            }
             continue;
         };
         if scope.is_read_only() {
+            let (tx, session) = signed.read_session(state).await?;
+            drop(tx);
+            if !session.operator.is_super_admin {
+                return Ok(None);
+            }
             continue;
         }
         let mut tx = scope.begin_read(&state.db).await.map_err(failed)?;
@@ -940,6 +962,11 @@ async fn super_admin_load_patch_snapshots(
     }
 
     if (tenant_id.is_some() || site_id.is_some()) && snapshots.is_empty() {
+        let (tx, session) = signed.read_session(state).await?;
+        drop(tx);
+        if !session.operator.is_super_admin {
+            return Ok(None);
+        }
         return Err(Refusal::NotFound);
     }
 
@@ -1112,17 +1139,39 @@ async fn super_admin_load_pending_reboot_snapshots(
             change.tx.rolled_back().await;
             return Err(Refusal::Conflict);
         }
-        Err(error) if error.kind() == ErrorKind::Denied => return Err(Refusal::PermissionDenied),
+        Err(error) if error.kind() == ErrorKind::Denied => {
+            change.tx.rolled_back().await;
+            return Err(Refusal::PermissionDenied);
+        }
         Err(error) => return Err(failed(error)),
     };
     change.commit(state).await?;
 
     let mut snapshots = Vec::with_capacity(tenant_ids.len());
-    for tid in tenant_ids {
+    for (idx, tid) in tenant_ids.into_iter().enumerate() {
+        #[cfg(test)]
+        if idx == 1 {
+            let hook = state.patch_fleet_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            if let Some((entered, proceed)) = hook {
+                entered.wait().await;
+                proceed.wait().await;
+            }
+        }
+        let _ = idx;
         let Some(scope) = TenantScope::for_operator(&state.db, &operator_id, &tid).await.map_err(failed)? else {
+            let (tx, session) = signed.read_session(state).await?;
+            drop(tx);
+            if !session.operator.is_super_admin {
+                return Ok(None);
+            }
             continue;
         };
         if scope.is_read_only() {
+            let (tx, session) = signed.read_session(state).await?;
+            drop(tx);
+            if !session.operator.is_super_admin {
+                return Ok(None);
+            }
             continue;
         }
         let mut tx = scope.begin_read(&state.db).await.map_err(failed)?;
@@ -1149,6 +1198,11 @@ async fn super_admin_load_pending_reboot_snapshots(
     }
 
     if (tenant_id.is_some() || site_id.is_some()) && snapshots.is_empty() {
+        let (tx, session) = signed.read_session(state).await?;
+        drop(tx);
+        if !session.operator.is_super_admin {
+            return Ok(None);
+        }
         return Err(Refusal::NotFound);
     }
 

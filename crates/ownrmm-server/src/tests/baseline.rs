@@ -111,7 +111,9 @@ fn pr_114_the_client_address_is_believed_only_from_the_proxy_and_only_when_it_is
 #[test]
 fn tm_12_every_operator_route_is_a_404_on_the_agent_listener() {
     ownrmm_db::testing::run(async {
-        let server = TestServer::start(quick_bounds()).await;
+        let roomy = Rule { limit: 100_000, window_ms: 60_000 };
+        let server =
+            TestServer::start(Bounds { operator_requests: roomy, agent_requests: roomy, ..quick_bounds() }).await;
 
         // Every route in the operator's table, under every method, and a few paths an operator's browser
         // would ask for. Asked as the proxy would ask, so nothing but the router is what refuses.
@@ -271,6 +273,39 @@ fn tm_13_the_operator_api_is_rate_limited_by_the_client_address_the_proxy_gave()
         assert_eq!(limited.len(), 3);
         let log = server.log.lines().join("\n");
         assert!(!log.contains("198.51.100") && !log.contains("2001:db8"), "{log}");
+        assert!(server.stop().await);
+    });
+}
+
+#[test]
+fn tm_13_pr_114_q_285_agent_listener_guard_rate_limits_non_post_404_405_413_and_ipv6_64() {
+    ownrmm_db::testing::run(async {
+        let server = TestServer::start(quick_bounds()).await;
+        // Flood from one IPv6 /64 rotating interface IDs across non-POST /v1/agent/enroll (405),
+        // unknown paths (404), HEAD /v1/agent/channel (405), and oversized Content-Length (413).
+        let mut saw_429 = false;
+        for n in 0..1_210u32 {
+            let addr = format!("2001:db8:42:9::{n:x}");
+            let req = match n % 4 {
+                0 => get("/v1/agent/enroll"),
+                1 => get("/v1/agent/nonexistent"),
+                2 => request("HEAD", "/v1/agent/channel"),
+                _ => request("POST", "/v1/agent/enroll").payload(Payload::DeclaredOnly(9_000)),
+            };
+            let reply = server.send(Listener::Agent, &req.mark(AGENT_MARK).from(&addr)).await;
+            if reply.status == 429 {
+                assert_eq!(error_code(&reply), "rate_limited");
+                assert!(reply.header("retry-after").is_some());
+                saw_429 = true;
+                break;
+            }
+            assert!(matches!(reply.status, 404 | 405 | 413), "unexpected status {} at {n}", reply.status);
+        }
+        assert!(saw_429, "Listener::Agent guard must rate-limit non-POST/404/405/413 floods per IPv6 /64");
+        // A different IPv6 /64 is unaffected.
+        let other =
+            server.send(Listener::Agent, &get("/v1/agent/enroll").mark(AGENT_MARK).from("2001:db8:42:a::1")).await;
+        assert_eq!(other.status, 405);
         assert!(server.stop().await);
     });
 }

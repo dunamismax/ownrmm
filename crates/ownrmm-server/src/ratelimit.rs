@@ -38,6 +38,11 @@ const MINUTE_MS: u64 = 60_000;
 impl Rule {
     /// Requests to the operator API from one client address: 600 a minute (`docs/security.md`).
     pub const OPERATOR_REQUESTS: Self = Self { limit: 600, window_ms: MINUTE_MS };
+    /// Requests to the agent listener from one client address (IPv6 `/64`): 1,200 a minute
+    /// (`docs/security.md`, `TM-13`, `PR-114`, `Q-285`), above the combined legitimate per-route ceilings and
+    /// single-NAT 800-agent reconnect storms while bounding non-`POST` `/v1/agent/enroll`, `404`, `405`, and
+    /// `413` floods.
+    pub const AGENT_REQUESTS: Self = Self { limit: 1_200, window_ms: MINUTE_MS };
     /// Enrollment requests from one client address: 30 in 5 minutes (`docs/spec/protocol.md`, section 16).
     pub const ENROLL_REQUESTS: Self = Self { limit: 30, window_ms: 5 * MINUTE_MS };
     /// Refused enrollments from one client address: 10 in 10 minutes (counting window; see
@@ -85,8 +90,12 @@ struct Window {
 }
 
 impl Window {
+    fn expires_at_ms(&self, rule: Rule) -> u64 {
+        if self.count == 0 { 0 } else { self.opened_ms.saturating_add(rule.window_ms) }
+    }
+
     fn is_closed(&self, rule: Rule, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.opened_ms) >= rule.window_ms
+        self.count == 0 || now_ms.saturating_sub(self.opened_ms) >= rule.window_ms
     }
 
     fn retry_after_s(&self, rule: Rule, now_ms: u64) -> u64 {
@@ -118,8 +127,24 @@ impl Window {
 
 struct State {
     windows: HashMap<ClientKey, Window>,
+    /// Conservative lower bound on the earliest expiry among `windows`, keeping full-table stranger checks
+    /// and `peek` O(1) while all entries are active (`TM-13`, `PR-211`).
+    next_expiry_ms: u64,
     /// The one window every key shares that the table had no room for.
     strangers: Window,
+    #[cfg(test)]
+    prune_count: u64,
+}
+
+impl State {
+    fn prune_expired(&mut self, rule: Rule, now_ms: u64) {
+        #[cfg(test)]
+        {
+            self.prune_count += 1;
+        }
+        self.windows.retain(|_, window| !window.is_closed(rule, now_ms));
+        self.next_expiry_ms = self.windows.values().map(|window| window.expires_at_ms(rule)).min().unwrap_or(u64::MAX);
+    }
 }
 
 /// One rule, applied to each key by itself.
@@ -142,7 +167,13 @@ impl Limiter {
         Self {
             rule,
             capacity: capacity.max(1),
-            state: Mutex::new(State { windows: HashMap::new(), strangers: Window { opened_ms: 0, count: 0 } }),
+            state: Mutex::new(State {
+                windows: HashMap::new(),
+                next_expiry_ms: u64::MAX,
+                strangers: Window { opened_ms: 0, count: 0 },
+                #[cfg(test)]
+                prune_count: 0,
+            }),
         }
     }
 
@@ -159,36 +190,60 @@ impl Limiter {
         // A panic while the lock was held cannot leave a window half-written: every update is one assignment.
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(window) = state.windows.get_mut(&key) {
-            return window.admit(rule, now_ms);
+            let decision = window.admit(rule, now_ms);
+            let expires = window.expires_at_ms(rule);
+            state.next_expiry_ms = state.next_expiry_ms.min(expires);
+            return decision;
         }
-        if state.windows.len() >= self.capacity {
-            state.windows.retain(|_, window| !window.is_closed(rule, now_ms));
+        if state.windows.len() >= self.capacity && now_ms >= state.next_expiry_ms {
+            state.prune_expired(rule, now_ms);
         }
         if state.windows.len() >= self.capacity {
             return state.strangers.admit(rule, now_ms);
         }
         let mut window = Window { opened_ms: now_ms, count: 0 };
         let decision = window.admit(rule, now_ms);
+        state.next_expiry_ms = state.next_expiry_ms.min(window.expires_at_ms(rule));
         state.windows.insert(key, window);
         decision
     }
 
     /// Whether `key` is over the limit now, counting nothing: for a limit on *failures*, which are counted
     /// with [`Limiter::check`] when one happens and asked about here before the next attempt is served.
+    ///
+    /// When the table is at capacity and `strangers` is limited, expired entries are pruned once
+    /// `now_ms >= next_expiry_ms` so honest new clients are never trapped behind expired entries (`PR-211`).
     #[must_use]
     pub fn peek(&self, key: ClientKey, now_ms: u64) -> Decision {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.windows.get(&key) {
-            Some(window) => window.peek(self.rule, now_ms),
-            None if state.windows.len() >= self.capacity => state.strangers.peek(self.rule, now_ms),
-            None => Decision::Allowed,
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(window) = state.windows.get(&key) {
+            return window.peek(self.rule, now_ms);
         }
+        if state.windows.len() < self.capacity {
+            return Decision::Allowed;
+        }
+        let strangers = state.strangers.peek(self.rule, now_ms);
+        if matches!(strangers, Decision::Allowed) {
+            return Decision::Allowed;
+        }
+        if now_ms >= state.next_expiry_ms {
+            state.prune_expired(self.rule, now_ms);
+            if state.windows.len() < self.capacity {
+                return Decision::Allowed;
+            }
+        }
+        strangers
     }
 
     /// How many keys the limiter remembers now.
     #[must_use]
     pub fn remembered(&self) -> usize {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).windows.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prune_count(&self) -> u64 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).prune_count
     }
 }
 
@@ -282,10 +337,16 @@ struct LockoutState {
     next_expiry_ms: u64,
     /// Bounded strangers fallback shared by unknown keys once `entries` is full of active windows/lockouts.
     strangers: LockoutEntry,
+    #[cfg(test)]
+    prune_count: u64,
 }
 
 impl LockoutState {
     fn prune_expired(&mut self, rule: LockoutRule, now_ms: u64) {
+        #[cfg(test)]
+        {
+            self.prune_count += 1;
+        }
         self.entries.retain(|_, entry| !entry.is_expired(rule, now_ms));
         self.next_expiry_ms = self.entries.values().map(|entry| entry.expires_at_ms(rule)).min().unwrap_or(u64::MAX);
     }
@@ -318,6 +379,8 @@ impl LockoutLimiter {
                 entries: HashMap::new(),
                 next_expiry_ms: u64::MAX,
                 strangers: LockoutEntry::default(),
+                #[cfg(test)]
+                prune_count: 0,
             }),
         }
     }
@@ -364,7 +427,7 @@ impl LockoutLimiter {
             state.next_expiry_ms = state.next_expiry_ms.min(expires);
             return;
         }
-        if state.entries.len() >= self.capacity {
+        if state.entries.len() >= self.capacity && now_ms >= state.next_expiry_ms {
             state.prune_expired(rule, now_ms);
         }
         if state.entries.len() >= self.capacity {
@@ -381,6 +444,11 @@ impl LockoutLimiter {
     #[must_use]
     pub fn remembered(&self) -> usize {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prune_count(&self) -> u64 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).prune_count
     }
 }
 
@@ -571,6 +639,7 @@ mod tests {
     fn tm_13_each_address_limit_of_section_16_holds_at_its_number() {
         for rule in [
             Rule::OPERATOR_REQUESTS,
+            Rule::AGENT_REQUESTS,
             Rule::ENROLL_REQUESTS,
             Rule::ENROLL_REFUSALS,
             Rule::CHANNEL_UPGRADES,
@@ -794,5 +863,42 @@ mod tests {
             assert!(rl.admit(2_050));
         }
         assert!(!rl.admit(2_050));
+    }
+
+    #[test]
+    fn tm_13_full_table_strangers_do_not_scan_before_next_expiry() {
+        let limiter = Limiter::new(Rule { limit: 2, window_ms: 10_000 }, 8);
+        for i in 0..8 {
+            assert_eq!(limiter.check(key(i), 0), Decision::Allowed);
+        }
+        for j in 0..500 {
+            let _ = limiter.check(key(10_000 + j), 1_000);
+        }
+        assert_eq!(limiter.prune_count(), 0, "Limiter::check must not scan before next_expiry_ms");
+        assert_eq!(limiter.check(key(20_000), 10_000), Decision::Allowed);
+        assert_eq!(limiter.prune_count(), 1, "Limiter::check prunes once entries expire");
+
+        let lockouts = LockoutLimiter::new(LockoutRule { limit: 2, window_ms: 10_000, lockout_ms: 60_000 }, 8);
+        for i in 0..8 {
+            lockouts.record(key(i), 0);
+        }
+        for j in 0..500 {
+            lockouts.record(key(10_000 + j), 1_000);
+        }
+        assert_eq!(lockouts.prune_count(), 0, "LockoutLimiter::record must not scan before next_expiry_ms");
+        lockouts.record(key(20_000), 10_000);
+        assert_eq!(lockouts.prune_count(), 1, "LockoutLimiter::record prunes once entries expire");
+    }
+
+    #[test]
+    fn tm_13_pr_211_limiter_peek_prunes_expired_entries_instead_of_trapping_new_clients() {
+        let limiter = Limiter::new(Rule { limit: 2, window_ms: 10_000 }, 2);
+        assert_eq!(limiter.check(key(1), 0), Decision::Allowed);
+        assert_eq!(limiter.check(key(2), 0), Decision::Allowed);
+        assert_eq!(limiter.check(key(100), 9_000), Decision::Allowed);
+        assert_eq!(limiter.check(key(101), 9_000), Decision::Allowed);
+        assert!(matches!(limiter.check(key(102), 9_000), Decision::Limited { .. }));
+        assert_eq!(limiter.peek(key(3), 10_000), Decision::Allowed);
+        assert_eq!(limiter.remembered(), 0);
     }
 }

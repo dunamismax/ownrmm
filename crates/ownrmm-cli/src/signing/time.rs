@@ -57,11 +57,11 @@ pub fn length(seconds: u32) -> String {
 
 /// `in 3 days`, `in 5 hours` or `in 12 minutes`, to the nearest. The exact time always stands beside it.
 pub fn span(ms: u64) -> String {
-    let minutes = (ms + 30_000) / 60_000;
+    let minutes = ms.saturating_add(30_000) / 60_000;
     let (count, unit) = match minutes {
         0..120 => (minutes, "minute"),
-        120..2_880 => ((minutes + 30) / 60, "hour"),
-        _ => ((minutes + 720) / 1_440, "day"),
+        120..2_880 => (minutes.saturating_add(30) / 60, "hour"),
+        _ => (minutes.saturating_add(720) / 1_440, "day"),
     };
     format!("in {count} {unit}{}", if count == 1 { "" } else { "s" })
 }
@@ -104,5 +104,11 @@ mod tests {
         {
             assert_eq!(length(seconds), written);
         }
+    }
+
+    #[test]
+    fn tm_45_span_saturates_at_u64_max() {
+        let out = span(u64::MAX);
+        assert!(out.starts_with("in ") && out.ends_with(" days"), "{out}");
     }
 }

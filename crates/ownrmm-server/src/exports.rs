@@ -12,16 +12,20 @@
 //! - `GET /api/v1/tenants/{tenant_id}/inventory/export` (`Action::ExportReports`)
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::fmt::Write as _;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Extension;
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderValue};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use axum::response::Response;
+use hyper::body::{Frame, SizeHint};
 use ownrmm_db::cross_tenant::SaPatchComplianceScope;
 use ownrmm_db::{
     ComplianceDeviceRow, ComplianceDevicesQuery, DefenderExportDiffRow, ErrorKind, InventoryExportDeviceRow,
@@ -44,6 +48,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::access::Granted;
 use crate::authz::{Action, Facts, Verdict, decide as decide_authz};
+use crate::listener::{Answer, Connection};
 use crate::patch_compliance::{MAX_PATCH_COMPLIANCE_QUERY_BYTES, evaluate_tenant_snapshot};
 use crate::respond::{ExportLimitDetail, Refusal};
 use crate::session::{Signed, database_refusal};
@@ -616,20 +621,71 @@ async fn presend_verify_tenant(state: &Shared, cleared: &crate::access::Cleared)
     Ok(())
 }
 
-/// Builds the binary download HTTP response with strict `Content-Type` and fixed-ASCII
-/// `Content-Disposition` (`MT-298` item 6). Global middleware applies `nosniff`, `no-store`, and CSP.
+/// Chunk size for streamed export responses (`TM-57`, `MT-299`, `Q-300`): 64 KiB, matching `releases.rs`.
+const EXPORT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Streamed response body for CSV/PDF exports (`TM-57`, `MT-299`, `Q-300`).
+///
+/// Yields 64 KiB chunks while advancing [`Answer::moves`] and retains [`ExportPermit`] until write
+/// completion or connection abort/drop so a slow-reading client cannot bypass `export_concurrency` /
+/// `export_per_operator` or hold unbounded export buffers indefinitely.
+struct ExportBody {
+    bytes: Bytes,
+    pos: usize,
+    answer: Answer,
+    _permit: ExportPermit,
+}
+
+impl HttpBody for ExportBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.pos >= self.bytes.len() {
+            return Poll::Ready(None);
+        }
+        let end = self.pos.saturating_add(EXPORT_CHUNK_BYTES).min(self.bytes.len());
+        let chunk = self.bytes.slice(self.pos..end);
+        self.pos = end;
+        self.answer.moves();
+        Poll::Ready(Some(Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(u64::try_from(self.bytes.len().saturating_sub(self.pos)).unwrap_or(u64::MAX))
+    }
+}
+
+/// Builds the binary download HTTP response with strict `Content-Type`, exact `Content-Length`, fixed-ASCII
+/// `Content-Disposition` (`MT-298` item 6), explicit export response-write deadlines (`TM-57`, `Q-300`), and
+/// [`ExportPermit`] retained until write completion or abort. Global middleware applies `nosniff`, `no-store`,
+/// and CSP.
 fn file_response(
+    state: &Shared,
+    connection: &Connection,
     family_slug: &str,
     format: ExportFormat,
     eval_now_ms: u64,
     bytes: Vec<u8>,
+    permit: ExportPermit,
 ) -> Result<Response, Refusal> {
     let stamp = format_utc_filename_stamp(eval_now_ms);
     let filename = format!("ownrmm-{family_slug}-{stamp}.{}", format.ext());
     let disp = format!("attachment; filename=\"{filename}\"");
-    let mut response = Response::new(Body::from(bytes));
+    let len = bytes.len();
+    let answer = connection.answer_within(state.bounds.export_time, state.bounds.export_idle);
+    let body = ExportBody { bytes: Bytes::from(bytes), pos: 0, answer, _permit: permit };
+    let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(format.content_type()));
+    response.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(len));
     response.headers_mut().insert(CONTENT_DISPOSITION, HeaderValue::from_str(&disp).map_err(|_| Refusal::Internal)?);
     Ok(response)
 }
@@ -1502,14 +1558,16 @@ fn fold_patch_tenant(
 pub async fn tenant_patch_compliance(
     State(state): State<AppState>,
     Extension(granted): Extension<Granted>,
+    Extension(connection): Extension<Connection>,
     request: Request,
 ) -> Response {
-    answer(try_tenant_patch_compliance(&state.0, granted, request.uri().query()).await)
+    answer(try_tenant_patch_compliance(&state.0, granted, &connection, request.uri().query()).await)
 }
 
 async fn try_tenant_patch_compliance(
     state: &Shared,
     granted: Granted,
+    connection: &Connection,
     raw_query: Option<&str>,
 ) -> Result<Response, Refusal> {
     let cleared = granted.confirm(Facts::none())?;
@@ -1611,33 +1669,35 @@ async fn try_tenant_patch_compliance(
     };
 
     let fmt = query.format;
-    let rendered = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        match fmt {
+    let (permit, rendered) = tokio::task::spawn_blocking(move || {
+        let result = match fmt {
             ExportFormat::Csv => render_patch_csv(&model, max_bytes),
             ExportFormat::Pdf => render_patch_pdf(&model, max_bytes),
-        }
+        };
+        (permit, result)
     })
     .await
-    .map_err(|_| Refusal::Internal)?
-    .map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
+    .map_err(|_| Refusal::Internal)?;
+    let rendered = rendered.map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
 
     presend_verify_tenant(state, &cleared).await?;
-    file_response("patch-compliance", fmt, eval_now_ms, rendered)
+    file_response(state, connection, "patch-compliance", fmt, eval_now_ms, rendered, permit)
 }
 
 /// `GET /api/v1/patch-compliance/export` (`Access::Session`, `MT-298`–`MT-302`).
 pub async fn fleet_patch_compliance(
     State(state): State<AppState>,
     Extension(signed): Extension<Signed>,
+    Extension(connection): Extension<Connection>,
     request: Request,
 ) -> Response {
-    answer(try_fleet_patch_compliance(&state.0, signed, request.uri().query()).await)
+    answer(try_fleet_patch_compliance(&state.0, signed, &connection, request.uri().query()).await)
 }
 
 async fn try_fleet_patch_compliance(
     state: &Shared,
     signed: Signed,
+    connection: &Connection,
     raw_query: Option<&str>,
 ) -> Result<Response, Refusal> {
     let query = parse_patch_export_query(raw_query, true)?;
@@ -1774,21 +1834,21 @@ async fn try_fleet_patch_compliance(
     };
 
     let fmt = query.format;
-    let rendered = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        match fmt {
+    let (permit, rendered) = tokio::task::spawn_blocking(move || {
+        let result = match fmt {
             ExportFormat::Csv => render_patch_csv(&model, max_bytes),
             ExportFormat::Pdf => render_patch_pdf(&model, max_bytes),
-        }
+        };
+        (permit, result)
     })
     .await
-    .map_err(|_| Refusal::Internal)?
-    .map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
+    .map_err(|_| Refusal::Internal)?;
+    let rendered = rendered.map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
 
     let fleet_path =
         if resolved.as_super_admin { FleetPath::SuperAdmin } else { FleetPath::Operator { included_tenants } };
     presend_verify_fleet(state, &signed, &fleet_path, SA_VIEW_PATCH_EXPORT, explicit_filter).await?;
-    file_response("patch-compliance", fmt, eval_now_ms, rendered)
+    file_response(state, connection, "patch-compliance", fmt, eval_now_ms, rendered, permit)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -2090,14 +2150,16 @@ fn render_defender_pdf(model: &DefenderExportModel, max_bytes: usize) -> Result<
 pub async fn tenant_defender_compliance(
     State(state): State<AppState>,
     Extension(granted): Extension<Granted>,
+    Extension(connection): Extension<Connection>,
     request: Request,
 ) -> Response {
-    answer(try_tenant_defender_compliance(&state.0, granted, request.uri().query()).await)
+    answer(try_tenant_defender_compliance(&state.0, granted, &connection, request.uri().query()).await)
 }
 
 async fn try_tenant_defender_compliance(
     state: &Shared,
     granted: Granted,
+    connection: &Connection,
     raw_query: Option<&str>,
 ) -> Result<Response, Refusal> {
     let cleared = granted.confirm(Facts::none())?;
@@ -2183,33 +2245,35 @@ async fn try_tenant_defender_compliance(
     };
 
     let fmt = query.format;
-    let rendered = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        match fmt {
+    let (permit, rendered) = tokio::task::spawn_blocking(move || {
+        let result = match fmt {
             ExportFormat::Csv => render_defender_csv(&model, max_bytes),
             ExportFormat::Pdf => render_defender_pdf(&model, max_bytes),
-        }
+        };
+        (permit, result)
     })
     .await
-    .map_err(|_| Refusal::Internal)?
-    .map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
+    .map_err(|_| Refusal::Internal)?;
+    let rendered = rendered.map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
 
     presend_verify_tenant(state, &cleared).await?;
-    file_response("defender-compliance", fmt, eval_now_ms, rendered)
+    file_response(state, connection, "defender-compliance", fmt, eval_now_ms, rendered, permit)
 }
 
 /// `GET /api/v1/fleet/compliance/defender/export` (`Access::Session`, `MT-298`–`MT-303`).
 pub async fn fleet_defender_compliance(
     State(state): State<AppState>,
     Extension(signed): Extension<Signed>,
+    Extension(connection): Extension<Connection>,
     request: Request,
 ) -> Response {
-    answer(try_fleet_defender_compliance(&state.0, signed, request.uri().query()).await)
+    answer(try_fleet_defender_compliance(&state.0, signed, &connection, request.uri().query()).await)
 }
 
 async fn try_fleet_defender_compliance(
     state: &Shared,
     signed: Signed,
+    connection: &Connection,
     raw_query: Option<&str>,
 ) -> Result<Response, Refusal> {
     let query = parse_defender_export_query(raw_query, true)?;
@@ -2372,21 +2436,21 @@ async fn try_fleet_defender_compliance(
     };
 
     let fmt = query.format;
-    let rendered = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        match fmt {
+    let (permit, rendered) = tokio::task::spawn_blocking(move || {
+        let result = match fmt {
             ExportFormat::Csv => render_defender_csv(&model, max_bytes),
             ExportFormat::Pdf => render_defender_pdf(&model, max_bytes),
-        }
+        };
+        (permit, result)
     })
     .await
-    .map_err(|_| Refusal::Internal)?
-    .map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
+    .map_err(|_| Refusal::Internal)?;
+    let rendered = rendered.map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
 
     let fleet_path =
         if resolved.as_super_admin { FleetPath::SuperAdmin } else { FleetPath::Operator { included_tenants } };
     presend_verify_fleet(state, &signed, &fleet_path, SA_VIEW_DEFENDER_EXPORT, explicit_filter).await?;
-    file_response("defender-compliance", fmt, eval_now_ms, rendered)
+    file_response(state, connection, "defender-compliance", fmt, eval_now_ms, rendered, permit)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -2688,12 +2752,18 @@ fn render_inventory_pdf(model: &InventoryExportModel, max_bytes: usize) -> Resul
 pub async fn tenant_inventory(
     State(state): State<AppState>,
     Extension(granted): Extension<Granted>,
+    Extension(connection): Extension<Connection>,
     request: Request,
 ) -> Response {
-    answer(try_tenant_inventory(&state.0, granted, request.uri().query()).await)
+    answer(try_tenant_inventory(&state.0, granted, &connection, request.uri().query()).await)
 }
 
-async fn try_tenant_inventory(state: &Shared, granted: Granted, raw_query: Option<&str>) -> Result<Response, Refusal> {
+async fn try_tenant_inventory(
+    state: &Shared,
+    granted: Granted,
+    connection: &Connection,
+    raw_query: Option<&str>,
+) -> Result<Response, Refusal> {
     let cleared = granted.confirm(Facts::none())?;
     let query = parse_inventory_export_query(raw_query, false)?;
     let row_limit = query.format.max_rows(state);
@@ -2767,31 +2837,37 @@ async fn try_tenant_inventory(state: &Shared, granted: Granted, raw_query: Optio
     };
 
     let fmt = query.format;
-    let rendered = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        match fmt {
+    let (permit, rendered) = tokio::task::spawn_blocking(move || {
+        let result = match fmt {
             ExportFormat::Csv => render_inventory_csv(&model, max_bytes),
             ExportFormat::Pdf => render_inventory_pdf(&model, max_bytes),
-        }
+        };
+        (permit, result)
     })
     .await
-    .map_err(|_| Refusal::Internal)?
-    .map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
+    .map_err(|_| Refusal::Internal)?;
+    let rendered = rendered.map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
 
     presend_verify_tenant(state, &cleared).await?;
-    file_response("inventory", fmt, eval_now_ms, rendered)
+    file_response(state, connection, "inventory", fmt, eval_now_ms, rendered, permit)
 }
 
 /// `GET /api/v1/fleet/inventory/export` (`Access::Session`, `MT-298`–`MT-303`, `IN-12`, `IN-13`).
 pub async fn fleet_inventory(
     State(state): State<AppState>,
     Extension(signed): Extension<Signed>,
+    Extension(connection): Extension<Connection>,
     request: Request,
 ) -> Response {
-    answer(try_fleet_inventory(&state.0, signed, request.uri().query()).await)
+    answer(try_fleet_inventory(&state.0, signed, &connection, request.uri().query()).await)
 }
 
-async fn try_fleet_inventory(state: &Shared, signed: Signed, raw_query: Option<&str>) -> Result<Response, Refusal> {
+async fn try_fleet_inventory(
+    state: &Shared,
+    signed: Signed,
+    connection: &Connection,
+    raw_query: Option<&str>,
+) -> Result<Response, Refusal> {
     let query = parse_inventory_export_query(raw_query, true)?;
     let row_limit = query.format.max_rows(state);
     let max_bytes = state.bounds.export_max_bytes;
@@ -2939,21 +3015,21 @@ async fn try_fleet_inventory(state: &Shared, signed: Signed, raw_query: Option<&
     };
 
     let fmt = query.format;
-    let rendered = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        match fmt {
+    let (permit, rendered) = tokio::task::spawn_blocking(move || {
+        let result = match fmt {
             ExportFormat::Csv => render_inventory_csv(&model, max_bytes),
             ExportFormat::Pdf => render_inventory_pdf(&model, max_bytes),
-        }
+        };
+        (permit, result)
     })
     .await
-    .map_err(|_| Refusal::Internal)?
-    .map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
+    .map_err(|_| Refusal::Internal)?;
+    let rendered = rendered.map_err(|_| Refusal::ExportTooLarge(ExportLimitDetail::Bytes))?;
 
     let fleet_path =
         if resolved.as_super_admin { FleetPath::SuperAdmin } else { FleetPath::Operator { included_tenants } };
     presend_verify_fleet(state, &signed, &fleet_path, SA_VIEW_INVENTORY_EXPORT, explicit_filter).await?;
-    file_response("inventory", fmt, eval_now_ms, rendered)
+    file_response(state, connection, "inventory", fmt, eval_now_ms, rendered, permit)
 }
 
 #[cfg(test)]

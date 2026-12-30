@@ -27,9 +27,10 @@
 
 use std::fmt;
 use std::future::{Future, pending, poll_fn};
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -37,12 +38,14 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::Request;
+use axum::http::StatusCode;
 use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::{Service, service_fn};
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -73,6 +76,10 @@ pub struct Serving {
     pub max_connections: usize,
     /// How long a connection may take to send a request's headers.
     pub header_timeout: Duration,
+    /// Default total deadline for writing an ordinary HTTP response (`TM-57`, `Q-300`).
+    pub response_time: Duration,
+    /// Default idle deadline while a client takes nothing of an ordinary HTTP response (`TM-57`, `Q-300`).
+    pub response_idle: Duration,
     /// The connections that are waiting for a request's headers: as many at once as this room has places.
     pub waiting: Arc<Room>,
     /// How long an upgraded connection may take to complete what it was upgraded for.
@@ -145,6 +152,9 @@ struct Link {
     limits: Mutex<Option<Limits>>,
     /// Says that `limits` were set.
     limited: Notify,
+    /// Set once hyper has finished polling and dropped the current response body (`Answering`), so the next
+    /// completed `poll_flush` on the underlying TCP stream knows the full response is written (`TM-57`).
+    body_done: AtomicBool,
 }
 
 impl Link {
@@ -158,11 +168,44 @@ impl Link {
             asked: Mutex::new(None),
             limits: Mutex::new(None),
             limited: Notify::new(),
+            body_done: AtomicBool::new(false),
         })
     }
 
     fn limits(&self) -> std::sync::MutexGuard<'_, Option<Limits>> {
         self.limits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Arms the default response-write deadline if the handler did not set an explicit one (`TM-57`, `Q-300`).
+    fn arm_default_if_unset(&self, all: Duration, idle: Duration) {
+        let mut guard = self.limits();
+        if guard.is_none() {
+            let now = Instant::now();
+            *guard = Some(Limits { ends: now + all, idle, moved: now });
+            drop(guard);
+            self.limited.notify_one();
+        }
+    }
+
+    /// Notes that the underlying socket accepted response bytes from hyper (`TM-57`).
+    fn moved(&self) {
+        if let Some(limits) = self.limits().as_mut() {
+            limits.moved = Instant::now();
+        }
+    }
+
+    /// Notes that hyper finished polling and dropped the response body (`Answering`).
+    fn body_finished(&self) {
+        self.body_done.store(true, Ordering::Release);
+    }
+
+    /// Called when `poll_flush` succeeds after the response body has finished: clears response-write limits
+    /// and returns the connection to `waiting_room` so idle keep-alive connections wait up to `header_timeout`.
+    fn finish_response_if_body_done(&self) {
+        if self.body_done.swap(false, Ordering::AcqRel) {
+            *self.limits() = None;
+            self.waits();
+        }
     }
 
     /// Returns when an answer has run out of one of its times.
@@ -191,6 +234,7 @@ impl Link {
     /// HTTP. If its place had been told to give way and nobody had acted on that yet, nobody will. Whatever was answered
     /// before is with the client, and its times are over.
     fn occupied(&self) {
+        self.body_done.store(false, Ordering::Release);
         *self.limits() = None;
         let place = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).take();
         // Given back here, with this connection's own lock released.
@@ -343,7 +387,62 @@ impl HttpBody for Answering {
 
 impl Drop for Answering {
     fn drop(&mut self) {
-        self.link.waits();
+        self.link.body_finished();
+    }
+}
+
+/// Wraps a TCP stream so socket write progress refreshes `Limits::moved`, and a completed flush after the
+/// response body ends clears response-write limits and returns the connection to `waiting_room` (`TM-57`).
+struct TrackedStream {
+    inner: tokio::net::TcpStream,
+    link: Arc<Link>,
+}
+
+impl AsyncRead for TrackedStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TrackedStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.link.moved();
+        }
+        poll
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.link.moved();
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(poll, Poll::Ready(Ok(()))) {
+            self.link.finish_response_if_body_done();
+        }
+        poll
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -351,6 +450,8 @@ impl Drop for Answering {
 struct Shared {
     builder: http1::Builder,
     app: Router,
+    response_time: Duration,
+    response_idle: Duration,
     upgrade_room: Arc<Room>,
     upgrade_timeout: Duration,
     closing: watch::Receiver<bool>,
@@ -360,15 +461,25 @@ struct Shared {
 async fn connection(stream: tokio::net::TcpStream, link: Arc<Link>, shared: Arc<Shared>) {
     let finished = {
         let app = TowerToHyperService::new(shared.app.clone());
+        let response_time = shared.response_time;
+        let response_idle = shared.response_idle;
         let service = service_fn(|mut request: hyper::Request<Incoming>| {
             // The headers are here: this connection is being served, not waited on.
             link.occupied();
             request.extensions_mut().insert(Connection(link.clone()));
             let answered = app.call(request);
             let link = link.clone();
-            async move { answered.await.map(|response| response.map(|inner| Answering { inner, link })) }
+            async move {
+                answered.await.map(|response| {
+                    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+                        link.arm_default_if_unset(response_time, response_idle);
+                    }
+                    response.map(|inner| Answering { inner, link })
+                })
+            }
         });
-        let http = shared.builder.serve_connection(TokioIo::new(stream), service).with_upgrades();
+        let tracked = TrackedStream { inner: stream, link: link.clone() };
+        let http = shared.builder.serve_connection(TokioIo::new(tracked), service).with_upgrades();
         let mut http = std::pin::pin!(http);
         // In this order: a place the connection takes while it is polled is watched in the same turn, so
         // that whoever tells it to give way finds this task listening.
@@ -440,6 +551,8 @@ pub async fn serve(socket: TcpListener, app: Router, serving: Serving) {
         listener_name,
         max_connections,
         header_timeout,
+        response_time,
+        response_idle,
         waiting,
         upgrade_timeout,
         upgrades,
@@ -450,7 +563,15 @@ pub async fn serve(socket: TcpListener, app: Router, serving: Serving) {
     let permits = Arc::new(Semaphore::new(max_connections.max(1)));
     let mut builder = http1::Builder::new();
     builder.timer(TokioTimer::new()).header_read_timeout(header_timeout).max_buf_size(HEADER_BUFFER_BYTES);
-    let shared = Arc::new(Shared { builder, app, upgrade_room: upgrades, upgrade_timeout, closing: closing.clone() });
+    let shared = Arc::new(Shared {
+        builder,
+        app,
+        response_time,
+        response_idle,
+        upgrade_room: upgrades,
+        upgrade_timeout,
+        closing: closing.clone(),
+    });
     // Every connection's task belongs to this set, so that dropping this future ends them all. The set holds
     // at most one finished task more than there are connections: it is emptied of them before each accept.
     let mut connections = JoinSet::new();

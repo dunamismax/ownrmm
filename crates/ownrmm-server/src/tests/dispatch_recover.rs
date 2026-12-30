@@ -28,6 +28,7 @@ fn p14e_bounds() -> Bounds {
     Bounds {
         // Keep step-up & request limits roomy for multi-step socket tests.
         operator_requests: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
+        agent_requests: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
         channel_upgrades: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
         channel_heartbeat_interval_s: 30,
         // Keep heartbeat cadence test-friendly while still exercising real timers.
