@@ -718,7 +718,10 @@ impl OperatorClient {
 
     async fn call(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<HttpResponse, String> {
         let host_hdr = format!("{}:{}", self.endpoint.host, self.endpoint.port);
-        for attempt in 0..5 {
+        let idempotent_retry =
+            matches!(method, "GET" | "HEAD" | "PUT") || (method == "POST" && path.ends_with("/jobs"));
+        let max_attempts = if idempotent_retry { 20 } else { 5 };
+        for attempt in 0..max_attempts {
             let mut hdrs: Vec<(&str, &str)> = vec![
                 ("x-ownrmm-proxy", &self.proxy_secret),
                 ("x-ownrmm-client-address", &self.client_ip),
@@ -730,15 +733,27 @@ impl OperatorClient {
             if body.is_some() {
                 hdrs.push(("content-type", "application/json"));
             }
-            let resp = http_request(self.endpoint.addr, &host_hdr, method, path, &hdrs, body).await?;
-            if resp.status == 429 && attempt < 4 {
+            let resp = match http_request(self.endpoint.addr, &host_hdr, method, path, &hdrs, body).await {
+                Ok(resp) => resp,
+                Err(err) if idempotent_retry && attempt + 1 < max_attempts => {
+                    let _ = err;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if resp.status == 429 && attempt + 1 < max_attempts {
                 let wait_s = resp.retry_after_secs().unwrap_or(1).clamp(1, 60);
                 tokio::time::sleep(Duration::from_secs(wait_s)).await;
                 continue;
             }
+            if resp.status == 503 && idempotent_retry && attempt + 1 < max_attempts {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
             return Ok(resp);
         }
-        Err(format!("operator request {method} {path} exhausted retries after HTTP 429"))
+        Err(format!("operator request {method} {path} exhausted retries"))
     }
 }
 
@@ -2786,6 +2801,18 @@ async fn run_load_test(cfg: CliConfig) -> Result<bool, String> {
     }
     let created_script: CreatedScript =
         serde_json::from_slice(&script_resp.body).map_err(|e| format!("parse CreatedScript: {e}"))?;
+
+    // Approve the staging library script version so batches beyond the 5-minute step-up window
+    // (`MT-71`, `MT-99`) run as an approved library script rather than an unapproved draft.
+    let approve_payload = json!({ "approved_for_technicians": true }).to_string();
+    let approve_path = format!(
+        "/api/v1/tenants/{tenant_id}/scripts/{}/versions/{}/approval",
+        created_script.script.id, created_script.version.id
+    );
+    let approve_resp = op.call("PUT", &approve_path, Some(approve_payload.as_bytes())).await?;
+    if approve_resp.status != 200 {
+        return Err(format!("approve staging script version failed with HTTP {}", approve_resp.status));
+    }
 
     // Baseline /metrics scrape before enrollment/load begins.
     let metrics_summary = Arc::new(Mutex::new(MetricsSummary { min_database_up: 1.0, ..MetricsSummary::default() }));

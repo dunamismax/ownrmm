@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff rotated from `BUILD.md` on 2026-12-30
+
+**2026-12-29 · Track O, S · Calibrated load harness, pre-test reconnect bounds, and synthetic receipt failure checks (`P6.1a`).**
+
+- Built standalone `crates/ownrmm-server/examples/load_generator.rs` (compiled solely as an example target, zero production binary footprint, zero new crates) and `deploy/load-test.sh` speaking real `ownrmm.agent.v1` (Ed25519 enrollment/handshake, mixed modern + oldest `job.start-grant` + feature-free `PR-149` peers, heartbeats, canonical `inventory.v1`, job execution with SHA-256 reconciliation, configurable `--agents` per `Q-136` and `--client-ips`, simultaneous reconnect storm failover, and loopback `/metrics` `stage_full` deltas) with fail-closed loopback and `load-staging-*` safety guards.
+- Authored pre-baseline [load-test.md](load-test.md) recording `ubuntu-vm` systemd/PostgreSQL caps (`MemoryHigh=1G`, `MemoryMax=2G`, `CPUQuota=400%`, `TasksMax=256`, `LimitNOFILE=16384`, pool `10 <= 12`), exact server rate limits, mathematically derived pre-test reconnect bounds (`<= 45 s` distributed 500 agents / `0` `stage_full`, `<= 95 s` after `5 s` restart, `<= 130 s` for 800 behind one NAT IP, `<= 420 s` for 2,500 single-NAT `PR-195`), the pre-baseline `Q-21` lab VM shutdown checklist, and real-binary `50`-agent local calibration evidence (`50/50` connected, `100/100` heartbeats `p99 = 21.72 ms`, `45/45` jobs `100%` SHA-256 matched, `2.99 s` storm recovery, `0` `stage_full`).
+- Verified full §4 gate on disposable `UTF8`/`C` PostgreSQL 18 (`cargo fmt --check`, workspace clippy `-D warnings`, `cargo test --workspace --locked` `57` suites / `3,053` passed / `0` failed including `load_calibration` clean + live omitted/duplicated/hash-corrupt receipt proofs, `check-workspace.sh`, `shellcheck`, `actionlint`, `check-workflows.sh`, `test-ci-filter.sh` `174/174`).
+- Next: confirm `Q-21` lab VMs are shut down and run `P6.1b` (500 agents for 30 min on an isolated staging instance on `ubuntu-vm`) or deploy `P6.3b` once owner `Q-7` approval is granted.
+
 ## Finished step moved from `BUILD.md` on 2026-12-29 (`P6.3c`)
 
 - [x] **P6.3c · Restore from off-host storage** · Track O, S · Depends on: P6.3b (closed)
