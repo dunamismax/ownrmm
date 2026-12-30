@@ -1875,7 +1875,11 @@ fn up_24_a_recovery_service_that_is_blocked_for_good_does_not_keep_the_pc_on_pro
         pc.settle();
         assert_eq!(outcome(&pc), said("Installed", "no_predecessor"));
         assert_eq!(pc.change(|world| world.running.map(|running| running.code)), Some(Code::New));
-        assert_eq!(pc.record().barred(), (!damaged).then_some(NEW), "the bar of the first takeover stays");
+        assert_eq!(
+            pc.record().barred(),
+            Some(NEW),
+            "UP-24: the bar stays after takeovers and unreadable transaction.cache"
+        );
         let took_ms = pc.change(|world| world.now_ms) - begun_ms;
         let times = if damaged { 1 } else { 4 };
         let limit_ms = times * ABANDONED_MS + 15 * SECOND;
@@ -3041,4 +3045,84 @@ fn f590_up_11_up_16_early_open_failures_count_rest_and_never_double_count() {
     assert_eq!(outcome(&pc), said("Installed", ""));
     assert!(clean_up(&mut pc, hash_of(Code::New)));
     pc.assert_sound("recovery resumed after 3 early open failures");
+}
+
+#[test]
+fn up_23_up_24_up_10_take_over_quarantines_corrupt_or_missing_binary_uses_own_copy_and_bars_unreadable_tx() {
+    // 1. `UP-23`: when `in_place` is corrupted (`Program::Other`) or missing (`Program::Nothing`) and no
+    // predecessor copy exists, `take_over` must quarantine `OwnRMMAgent` (disable service, emit Notice::Quarantined,
+    // bar version, never report `InstalledWithoutPredecessor`, never leave service enabled on corrupt binary).
+    for missing in [false, true] {
+        let mut pc = Pc::new(Candidate::NeverConnects);
+        pc.hand_over().expect("handed over");
+        until(&mut pc, TransactionState::Probation);
+        let running = pc.change(|world| {
+            world.recovery_enabled = false;
+            world.installed = if missing { None } else { Some(Code::Torn) };
+            world.second = None;
+            world.own = None;
+            world.running.expect("the candidate")
+        });
+        pc.let_pass(ABANDONED_MS + MINUTE);
+        tend(&mut pc, hash_of(Code::New), running.since_ms);
+
+        assert!(
+            pc.change(|world| world.disabled),
+            "UP-23 (missing={missing}): take_over must disable OwnRMMAgent when in_place is corrupt/missing"
+        );
+        assert!(
+            pc.change(|world| world.notices >= 1),
+            "UP-23 (missing={missing}): take_over must emit Notice::Quarantined"
+        );
+        assert_eq!(pc.record().barred(), Some(NEW), "UP-23 (missing={missing}): must bar failing version");
+        assert_ne!(
+            outcome(&pc),
+            said("Installed", "no_predecessor"),
+            "UP-23 (missing={missing}): must never report InstalledWithoutPredecessor for corrupt/missing binary"
+        );
+    }
+
+    // 2. `UP-10`: when `File::Second` is damaged/missing while `File::Own` (`recovery.exe`) is intact,
+    // `take_over` must hand back using `File::Own` instead of giving up.
+    {
+        let mut pc = Pc::new(Candidate::NeverConnects);
+        pc.hand_over().expect("handed over");
+        until(&mut pc, TransactionState::Probation);
+        let running = pc.change(|world| {
+            world.recovery_enabled = false;
+            world.second = None;
+            // `world.own` remains `Some(Code::Old)`!
+            world.running.expect("the candidate")
+        });
+        pc.let_pass(ABANDONED_MS + MINUTE);
+        tend(&mut pc, hash_of(Code::New), running.since_ms);
+        assert!(
+            pc.change(|world| world.recovery_enabled),
+            "UP-10: take_over must hand back when File::Own is intact even if File::Second is damaged"
+        );
+        pc.settle();
+        pc.assert_sound("UP-10: rolled back to predecessor via intact File::Own");
+        assert_eq!(outcome(&pc), said("RolledBack", "timeout_connect"));
+    }
+
+    // 3. `UP-24`: when `transaction.cache` is unreadable on the first takeover of an unhealthy candidate,
+    // the candidate stays as `InstalledWithoutPredecessor` AND `kept.barred` MUST bar `order.version`.
+    {
+        let mut pc = Pc::new(Candidate::NeverConnects);
+        pc.hand_over().expect("handed over");
+        until(&mut pc, TransactionState::Probation);
+        pc.updates.files.overwrite_raw(TRANSACTION_FILE, b"{corrupt".to_vec());
+        let running = pc.change(|world| {
+            world.recovery_enabled = false;
+            world.running.expect("the candidate")
+        });
+        pc.let_pass(ABANDONED_MS + MINUTE);
+        tend(&mut pc, hash_of(Code::New), running.since_ms);
+        assert_eq!(outcome(&pc), said("Installed", "no_predecessor"));
+        assert_eq!(
+            pc.record().barred(),
+            Some(NEW),
+            "UP-24: unreadable transaction.cache on takeover must bar the candidate version"
+        );
+    }
 }

@@ -418,6 +418,9 @@ impl TransportError {
         match *self {
             Self::Tls(cause) => ConnectionEnding::TlsFailure(cause),
             Self::Timeout(_) | Self::WebSocket(WsError::Timeout) => ConnectionEnding::Timeout,
+            Self::WebSocket(WsError::RateLimited) => {
+                ConnectionEnding::CloseCode(ownrmm_proto::channel::close::RATE_LIMITED)
+            }
             Self::ProxyAuthRequired => ConnectionEnding::ProxyAuthRequired,
             Self::CaptivePortal { .. } | Self::RedirectRefused { .. } => ConnectionEnding::CaptivePortal,
             Self::UnsupportedProtocol => ConnectionEnding::UnsupportedProtocol,

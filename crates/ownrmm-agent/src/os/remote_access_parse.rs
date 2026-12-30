@@ -10,6 +10,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ownrmm_agent_core::remote_access::normalize_running_processes;
 use ownrmm_proto::inventory::ObservationStatus;
@@ -188,6 +191,89 @@ where
     S: AsRef<str>,
 {
     normalize_running_processes(status, raw_names)
+}
+
+/// Maximum live background RustDesk observation threads permitted concurrently (`RT-51`, `TM-39`).
+const MAX_RUSTDESK_OBSERVER_THREADS: usize = 2;
+
+/// Duration after which an unresponsive RustDesk observation worker is treated as stuck so a replacement
+/// may be attempted once thread capacity allows (`RT-51`).
+const RUSTDESK_OBSERVER_STUCK_AFTER: Duration = Duration::from_secs(60);
+
+/// Default bounded wait on the caller thread before returning the cached/unavailable observation so a fast
+/// local read completes in-turn while a slow or obstructed user profile never freezes `AgentLoop` (`RT-51`).
+pub const DEFAULT_RUSTDESK_QUICK_WAIT: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Default)]
+struct RustDeskObserverState {
+    last: Option<ObservedRustDeskState>,
+    in_flight_since: Option<Instant>,
+}
+
+/// Bounded background observer that runs `observe_rustdesk_state` off the main `AgentLoop` thread (`RT-51`,
+/// `TM-39`, `TM-40`).
+///
+/// Even if a user profile or helper process stalls indefinitely, `observe()` returns within `quick_wait`
+/// and caps live worker threads at [`MAX_RUSTDESK_OBSERVER_THREADS`].
+pub struct BoundedRustDeskObserver {
+    state: Arc<Mutex<RustDeskObserverState>>,
+    active_threads: Arc<()>,
+    quick_wait: Duration,
+}
+
+impl fmt::Debug for BoundedRustDeskObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundedRustDeskObserver").field("quick_wait", &self.quick_wait).finish_non_exhaustive()
+    }
+}
+
+impl BoundedRustDeskObserver {
+    /// Creates a new observer waiting at most `quick_wait` for a background probe before falling back to the
+    /// last observation (or `ObservedRustDeskState::unavailable()`).
+    #[must_use]
+    pub fn new(quick_wait: Duration) -> Self {
+        Self { state: Arc::default(), active_threads: Arc::default(), quick_wait }
+    }
+
+    /// Triggers a bounded background observation when no active probe is already in flight and returns either
+    /// the fresh observation (if it finishes within `quick_wait`), the last completed observation, or
+    /// `ObservedRustDeskState::unavailable()`.
+    #[must_use]
+    pub fn observe(&self, probe: impl FnOnce() -> ObservedRustDeskState + Send + 'static) -> ObservedRustDeskState {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let worker_busy = guard.in_flight_since.is_some_and(|since| since.elapsed() < RUSTDESK_OBSERVER_STUCK_AFTER);
+        // `Arc::strong_count` includes `self.active_threads` (1) plus each live spawned worker.
+        let active_workers = Arc::strong_count(&self.active_threads).saturating_sub(1);
+        if worker_busy || active_workers >= MAX_RUSTDESK_OBSERVER_THREADS {
+            return guard.last.clone().unwrap_or_else(ObservedRustDeskState::unavailable);
+        }
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let state = Arc::clone(&self.state);
+        let thread_token = Arc::clone(&self.active_threads);
+        let spawned = thread::Builder::new().name("ownrmm-rustdesk".to_owned()).spawn(move || {
+            let _keep_counted = thread_token;
+            let observed = probe();
+            {
+                let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.last = Some(observed.clone());
+                st.in_flight_since = None;
+            }
+            let _ = tx.send(observed);
+        });
+        if spawned.is_ok() {
+            guard.in_flight_since = Some(Instant::now());
+        } else {
+            return guard.last.clone().unwrap_or_else(ObservedRustDeskState::unavailable);
+        }
+        let fallback = guard.last.clone().unwrap_or_else(ObservedRustDeskState::unavailable);
+        drop(guard);
+
+        match rx.recv_timeout(self.quick_wait) {
+            Ok(fresh) => fresh,
+            Err(_) => fallback,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -602,5 +688,55 @@ password = 'SECRET-other'
         let user_only_missing = collect_rustdesk_from_candidates(&[], &extra_missing, read_mock);
         assert_eq!(user_only_missing.status, RustDeskObservationStatus::Unreadable);
         assert_eq!(user_only_missing.config_source, Some(RustDeskConfigSource::UserProfile));
+    }
+
+    #[test]
+    fn rt_51_tm_39_bounded_rustdesk_observer_never_freezes_caller_on_hanging_probe() {
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use ownrmm_proto::remote_access::ObservedRustDeskState;
+
+        use super::BoundedRustDeskObserver;
+
+        let observer = BoundedRustDeskObserver::new(Duration::from_millis(25));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let started_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started_for_thread = Arc::clone(&started_count);
+
+        let before = Instant::now();
+        let first = observer.observe(move || {
+            started_for_thread.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = release_rx.recv();
+            ObservedRustDeskState::not_installed()
+        });
+        let elapsed = before.elapsed();
+        assert_eq!(first, ObservedRustDeskState::unavailable(), "timed-out initial probe must return unavailable");
+        assert!(elapsed < Duration::from_secs(2), "RT-51: hanging probe must not freeze caller thread ({elapsed:?})");
+
+        // Subsequent tick while the first worker is still blocked must NOT spawn a second worker or block.
+        let before2 = Instant::now();
+        let started2 = Arc::clone(&started_count);
+        let second = observer.observe(move || {
+            started2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ObservedRustDeskState::not_installed()
+        });
+        assert_eq!(second, ObservedRustDeskState::unavailable());
+        assert!(before2.elapsed() < Duration::from_millis(500));
+        assert_eq!(started_count.load(std::sync::atomic::Ordering::SeqCst), 1, "must not spawn while in flight");
+
+        // Release the blocked worker and confirm a subsequent fast probe completes and updates cached state.
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut refreshed = ObservedRustDeskState::unavailable();
+        while Instant::now() < deadline {
+            refreshed = observer.observe(ObservedRustDeskState::not_installed);
+            if refreshed == ObservedRustDeskState::not_installed() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(refreshed, ObservedRustDeskState::not_installed());
     }
 }

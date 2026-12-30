@@ -20,7 +20,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::mem::{self, size_of};
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::ptr;
 
 use ownrmm_proto::inventory::{
@@ -28,11 +28,9 @@ use ownrmm_proto::inventory::{
     SoftwarePackage, SoftwareScope, UnloadedProfilesSummary,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS, GENERIC_READ, GetLastError, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS, GetLastError,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_BEGIN, FILE_TYPE_DISK, GetFileSizeEx, GetFileType, GetFinalPathNameByHandleW, ReadFile, SetFilePointerEx,
-};
+use windows_sys::Win32::Storage::FileSystem::{FILE_BEGIN, FILE_READ_DATA, GetFileSizeEx, ReadFile, SetFilePointerEx};
 use windows_sys::Win32::System::Services::{
     ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
     QueryServiceConfig2W, QueryServiceConfigW, SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
@@ -44,9 +42,7 @@ use windows_sys::Win32::System::SystemInformation::{
     SYSTEM_INFO,
 };
 
-use super::acl::{
-    CustodyError, handle_is_delete_pending, handle_is_directory, handle_is_reparse_point, open_no_follow,
-};
+use super::acl::{RelativeOpenError, open_user_file_no_follow};
 use super::handle::{OwnedHandle, OwnedScHandle, to_wide_null, wide_ptr_to_string};
 use super::inventory_net_accounts::lookup_account_name_by_sid_str;
 use super::registry::{
@@ -181,34 +177,6 @@ fn scan_uninstall_key(
     Ok(summary)
 }
 
-fn get_final_path_name(handle: HANDLE) -> Result<String, UnloadedProfileError> {
-    // 0 == FILE_NAME_NORMALIZED | VOLUME_NAME_DOS.
-    let mut buf = vec![0u16; 512];
-    // SAFETY: `handle` is an open Win32 file/directory handle; `buf` holds `buf.len()` UTF-16 units.
-    let len =
-        unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), u32::try_from(buf.len()).unwrap_or(512), 0) };
-    if len == 0 {
-        return Err(UnloadedProfileError::InvalidPath);
-    }
-    let final_len = if (len as usize) >= buf.len() {
-        let needed = (len as usize).saturating_add(1);
-        if needed > 8_192 {
-            return Err(UnloadedProfileError::InvalidPath);
-        }
-        buf.resize(needed, 0);
-        // SAFETY: `buf` now has capacity `needed`.
-        let len2 =
-            unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), u32::try_from(buf.len()).unwrap_or(0), 0) };
-        if len2 == 0 || (len2 as usize) >= buf.len() {
-            return Err(UnloadedProfileError::InvalidPath);
-        }
-        len2 as usize
-    } else {
-        len as usize
-    };
-    Ok(String::from_utf16_lossy(&buf[..final_len]))
-}
-
 struct HandleHiveReader<'a>(&'a OwnedHandle);
 
 impl HiveReadAt for HandleHiveReader<'_> {
@@ -238,114 +206,32 @@ impl HiveReadAt for HandleHiveReader<'_> {
     }
 }
 
-fn map_custody_err(err: CustodyError) -> UnloadedProfileError {
+fn map_relative_open_err(err: RelativeOpenError) -> UnloadedProfileError {
     match err {
-        CustodyError::PermissionDenied => UnloadedProfileError::AccessDenied,
-        CustodyError::ReparsePoint => UnloadedProfileError::ReparsePoint,
-        CustodyError::NotFound => UnloadedProfileError::NotFound,
-        CustodyError::InvalidPath | CustodyError::DeletePending => UnloadedProfileError::InvalidPath,
-        CustodyError::SharingViolation
-        | CustodyError::InvalidAcl(_)
-        | CustodyError::WritableNonAdminAncestor
-        | CustodyError::Win32(_) => UnloadedProfileError::Unreadable(HiveError::Io),
+        RelativeOpenError::AccessDenied => UnloadedProfileError::AccessDenied,
+        RelativeOpenError::ReparsePoint => UnloadedProfileError::ReparsePoint,
+        RelativeOpenError::NotFound => UnloadedProfileError::NotFound,
+        RelativeOpenError::InvalidPath | RelativeOpenError::NotRegularFile | RelativeOpenError::Hardlinked => {
+            UnloadedProfileError::InvalidPath
+        }
+        RelativeOpenError::Oplocked | RelativeOpenError::SharingViolation | RelativeOpenError::NtStatus(_) => {
+            UnloadedProfileError::Unreadable(HiveError::Io)
+        }
     }
 }
 
 /// Safely opens and parses an unloaded user profile's `NTUSER.DAT` read-only without mounting the hive or
-/// following symlinks/junctions (`P1.6d`, `TM-39`, `IN-12`).
+/// following symlinks/junctions (`P1.6d`, `TM-39`, `TM-40`, `IN-12`).
 ///
-/// Security checks performed before reading a single byte:
-/// 1. Validates `profile_dir` is a local absolute drive path with no traversal segments.
-/// 2. Opens every ancestor directory from `<drive>:\` through `profile_dir` with
-///    `FILE_FLAG_OPEN_REPARSE_POINT`, rejecting any symlink, junction, or mount point.
-/// 3. Opens `<profile_dir>\NTUSER.DAT` read-only with `FILE_FLAG_OPEN_REPARSE_POINT` and verifies on the
-///    opened handle that it is a regular disk file (`FILE_TYPE_DISK`), not a reparse point, not a directory,
-///    and not pending deletion.
-/// 4. Compares `GetFinalPathNameByHandleW` of the opened `NTUSER.DAT` handle against the opened
-///    `profile_dir` handle to eliminate TOCTOU directory-swap races.
+/// Uses `NtCreateFile` relative to each verified parent `RootDirectory` handle with
+/// `FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED`, `SecurityAnonymous` SQOS, `FILE_TYPE_DISK`, and
+/// `nNumberOfLinks == 1` so a standard user cannot hang `ownrmm-inv` with an oplock or race a junction to
+/// `\RPC Control`.
 pub(crate) fn inspect_unloaded_profile_dir(
     profile_dir: &Path,
 ) -> Result<Vec<(SoftwareArch, RawUninstallEntry)>, UnloadedProfileError> {
-    // 1. Validate components and walk every directory component without following reparse points.
-    let mut current = PathBuf::new();
-    let mut saw_prefix = false;
-    let mut saw_root = false;
-    let mut last_dir_handle: Option<OwnedHandle> = None;
-
-    for comp in profile_dir.components() {
-        match comp {
-            Component::Prefix(prefix) => {
-                let s = prefix.as_os_str().to_string_lossy();
-                let b = s.as_bytes();
-                if b.len() != 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
-                    return Err(UnloadedProfileError::InvalidPath);
-                }
-                saw_prefix = true;
-                current.push(comp.as_os_str());
-            }
-            Component::RootDir => {
-                saw_root = true;
-                current.push(comp.as_os_str());
-                let h = open_no_follow(&current, 0).map_err(map_custody_err)?;
-                if handle_is_reparse_point(h.raw()).map_err(map_custody_err)? {
-                    return Err(UnloadedProfileError::ReparsePoint);
-                }
-                if !handle_is_directory(h.raw()).map_err(map_custody_err)? {
-                    return Err(UnloadedProfileError::InvalidPath);
-                }
-                last_dir_handle = Some(h);
-            }
-            Component::Normal(part) => {
-                if !saw_prefix || !saw_root {
-                    return Err(UnloadedProfileError::InvalidPath);
-                }
-                current.push(part);
-                let h = open_no_follow(&current, 0).map_err(map_custody_err)?;
-                if handle_is_reparse_point(h.raw()).map_err(map_custody_err)? {
-                    return Err(UnloadedProfileError::ReparsePoint);
-                }
-                if !handle_is_directory(h.raw()).map_err(map_custody_err)? {
-                    return Err(UnloadedProfileError::InvalidPath);
-                }
-                if handle_is_delete_pending(h.raw()).map_err(map_custody_err)? {
-                    return Err(UnloadedProfileError::InvalidPath);
-                }
-                last_dir_handle = Some(h);
-            }
-            Component::CurDir | Component::ParentDir => return Err(UnloadedProfileError::InvalidPath),
-        }
-    }
-
-    let Some(dir_handle) = last_dir_handle else {
-        return Err(UnloadedProfileError::InvalidPath);
-    };
-    let final_dir = get_final_path_name(dir_handle.raw())?;
-
-    // 2. Open `NTUSER.DAT` directly without following reparse points.
-    let ntuser_path = current.join("NTUSER.DAT");
-    let file_handle = open_no_follow(&ntuser_path, GENERIC_READ).map_err(map_custody_err)?;
-
-    // 3. Verify file type, non-reparse-point, non-directory, non-delete-pending, and final path match.
-    // SAFETY: `file_handle` is a valid opened handle.
-    let file_type = unsafe { GetFileType(file_handle.raw()) };
-    if file_type != FILE_TYPE_DISK {
-        return Err(UnloadedProfileError::InvalidPath);
-    }
-    if handle_is_reparse_point(file_handle.raw()).map_err(map_custody_err)? {
-        return Err(UnloadedProfileError::ReparsePoint);
-    }
-    if handle_is_directory(file_handle.raw()).map_err(map_custody_err)? {
-        return Err(UnloadedProfileError::InvalidPath);
-    }
-    if handle_is_delete_pending(file_handle.raw()).map_err(map_custody_err)? {
-        return Err(UnloadedProfileError::InvalidPath);
-    }
-
-    let final_file = get_final_path_name(file_handle.raw())?;
-    let expected_file = format!("{}\\NTUSER.DAT", final_dir.trim_end_matches('\\'));
-    if !final_file.eq_ignore_ascii_case(&expected_file) {
-        return Err(UnloadedProfileError::ReparsePoint);
-    }
+    let file_handle =
+        open_user_file_no_follow(profile_dir, &[], "NTUSER.DAT", FILE_READ_DATA, 0).map_err(map_relative_open_err)?;
 
     // 4. Query bounded file length and parse offline `regf` Uninstall keys through the verified handle.
     let mut raw_size: i64 = 0;
@@ -632,21 +518,27 @@ fn query_service_config(scm: &OwnedScHandle, service_name: &str) -> Result<Servi
         return Err(err);
     }
 
-    let mut buf = vec![0u8; needed as usize];
+    let min_words = size_of::<QUERY_SERVICE_CONFIGW>().div_ceil(size_of::<u64>());
+    let words = (needed as usize).div_ceil(size_of::<u64>()).max(min_words);
+    let mut buf = vec![0u64; words];
+    let buf_bytes = buf.len().saturating_mul(size_of::<u64>());
+    let buf_bytes_u32 = u32::try_from(buf_bytes).map_err(|_| ERROR_INSUFFICIENT_BUFFER)?;
     let mut needed2: u32 = 0;
-    // SAFETY: `buf` has length `needed` bytes for `QUERY_SERVICE_CONFIGW` + trailing strings.
+    // SAFETY: `buf` is 8-byte aligned and holds `buf_bytes` bytes (>= `size_of::<QUERY_SERVICE_CONFIGW>()`) for
+    // `QUERY_SERVICE_CONFIGW` + trailing strings.
     let ok = unsafe {
-        QueryServiceConfigW(svc.raw(), buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(), needed, &mut needed2)
+        QueryServiceConfigW(svc.raw(), buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(), buf_bytes_u32, &mut needed2)
     };
     if ok == 0 {
         // SAFETY: thread-local error code.
         return Err(unsafe { GetLastError() });
     }
-    if buf.len() < size_of::<QUERY_SERVICE_CONFIGW>() {
+    if buf_bytes < size_of::<QUERY_SERVICE_CONFIGW>() {
         return Err(ERROR_INSUFFICIENT_BUFFER);
     }
 
-    // SAFETY: `buf` holds an initialized `QUERY_SERVICE_CONFIGW` populated by Win32.
+    // SAFETY: `buf` is 8-byte aligned (>= `align_of::<QUERY_SERVICE_CONFIGW>()`) and holds an initialized
+    // `QUERY_SERVICE_CONFIGW` populated by Win32.
     let cfg = unsafe { &*(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
     let delayed = if cfg.dwStartType == SERVICE_AUTO_START { query_service_delayed_autostart(&svc) } else { false };
     let start_type = classify_service_start_type(cfg.dwStartType, delayed);
@@ -680,7 +572,7 @@ pub fn collect_services_inventory() -> ServicesInventory {
     };
 
     let mut services: Vec<ServiceInfo> = Vec::new();
-    let mut buf: Vec<u8> = vec![0u8; 64 * 1024];
+    let mut buf: Vec<u64> = vec![0u64; (64 * 1024) / size_of::<u64>()];
     let mut resume_handle: u32 = 0;
     let mut partial_notes: Vec<String> = Vec::new();
     let mut denied_config_count = 0u32;
@@ -688,16 +580,18 @@ pub fn collect_services_inventory() -> ServicesInventory {
     for round in 0..MAX_SCM_ENUM_ROUNDS {
         let mut bytes_needed: u32 = 0;
         let mut services_returned: u32 = 0;
-        let buf_len_u32 = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let buf_bytes = buf.len().saturating_mul(size_of::<u64>());
+        let buf_len_u32 = u32::try_from(buf_bytes).unwrap_or(u32::MAX);
 
-        // SAFETY: `scm` is open; `buf` holds `buf_len_u32` writable bytes for `ENUM_SERVICE_STATUS_PROCESSW`.
+        // SAFETY: `scm` is open; `buf` is 8-byte aligned and holds `buf_len_u32` writable bytes for
+        // `ENUM_SERVICE_STATUS_PROCESSW`.
         let ok = unsafe {
             EnumServicesStatusExW(
                 scm.raw(),
                 SC_ENUM_PROCESS_INFO,
                 SERVICE_WIN32,
                 SERVICE_STATE_ALL,
-                buf.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<u8>(),
                 buf_len_u32,
                 &mut bytes_needed,
                 &mut services_returned,
@@ -726,9 +620,10 @@ pub fn collect_services_inventory() -> ServicesInventory {
         }
 
         if services_returned > 0 {
-            let max_fit = buf.len() / size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            let max_fit = buf_bytes / size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
             let count = (services_returned as usize).min(max_fit);
-            // SAFETY: `EnumServicesStatusExW` wrote `count` initialized `ENUM_SERVICE_STATUS_PROCESSW` structs.
+            // SAFETY: `buf` is 8-byte aligned (>= `align_of::<ENUM_SERVICE_STATUS_PROCESSW>()`) and
+            // `EnumServicesStatusExW` wrote `count` initialized `ENUM_SERVICE_STATUS_PROCESSW` structs.
             let entries =
                 unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(), count) };
 
@@ -770,13 +665,14 @@ pub fn collect_services_inventory() -> ServicesInventory {
                 });
             }
         } else if err == ERROR_MORE_DATA {
-            let next_size =
-                (buf.len().saturating_add(bytes_needed as usize)).clamp(64 * 1024, MAX_SCM_ENUM_BUFFER_BYTES);
-            if next_size <= buf.len() {
+            let next_bytes =
+                (buf_bytes.saturating_add(bytes_needed as usize)).clamp(64 * 1024, MAX_SCM_ENUM_BUFFER_BYTES);
+            let next_words = next_bytes.div_ceil(size_of::<u64>());
+            if next_words <= buf.len() {
                 partial_notes.push("EnumServicesStatusExW buffer reached 4 MiB safety cap".to_owned());
                 break;
             }
-            buf.resize(next_size, 0);
+            buf.resize(next_words, 0);
         }
 
         if ok != 0 {

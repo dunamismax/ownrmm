@@ -3717,3 +3717,81 @@ fn si_74_only_administrators_can_say_it_and_nothing_is_left_after_the_service() 
     delete_key(&key);
     assert_eq!(hklm_key_exists(&key), Ok(false));
 }
+
+#[test]
+fn tm_39_tm_40_relative_user_file_open_rejects_hardlink_and_reads_regular() {
+    use super::acl::{RelativeOpenError, open_user_file_no_follow};
+    use super::remote_access::read_windows_rustdesk_config;
+    use crate::os::remote_access_parse::RustDeskFileRead;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
+
+    let _shared = handle_activity_shared();
+    let root = TempTestDir::new("sr025-rel");
+    let cfg_dir = root.path().join("AppData").join("Roaming").join("RustDesk").join("config");
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    let toml_path = cfg_dir.join("RustDesk2.toml");
+    fs::write(&toml_path, b"rendezvous_server = 'relay.example.com'\n").expect("write toml");
+
+    // Regular single-link file succeeds via NtCreateFile relative walk.
+    let handle = open_user_file_no_follow(
+        root.path(),
+        &["AppData", "Roaming", "RustDesk", "config"],
+        "RustDesk2.toml",
+        FILE_READ_DATA,
+        0,
+    )
+    .expect("regular file opens cleanly");
+    drop(handle);
+    assert!(matches!(read_windows_rustdesk_config(root.path()), RustDeskFileRead::Bytes(_)));
+
+    // Hardlink (`nNumberOfLinks > 1`) is rejected fail-closed (`TM-39`).
+    let hardlink = root.path().join("alias.toml");
+    fs::hard_link(&toml_path, &hardlink).expect("create hardlink");
+    assert_eq!(
+        open_user_file_no_follow(
+            root.path(),
+            &["AppData", "Roaming", "RustDesk", "config"],
+            "RustDesk2.toml",
+            FILE_READ_DATA,
+            0,
+        )
+        .expect_err("hardlink must be rejected"),
+        RelativeOpenError::Hardlinked
+    );
+    assert_eq!(read_windows_rustdesk_config(root.path()), RustDeskFileRead::Unreadable);
+}
+
+#[test]
+fn pk_9_tm_39_ensure_own_protected_dir_rejects_shared_os_root_parents() {
+    use super::acl::{AclPolicy, CustodyError, SDDL_STATE_DIR, ensure_own_protected_dir};
+
+    let _shared = handle_activity_shared();
+    for forbidden in [
+        Path::new(r"C:\OwnRMM Update"),
+        Path::new(r"C:\ProgramData\OwnRMM-non-msi-update"),
+        Path::new(r"C:\ProgramData\OwnRMM"),
+    ] {
+        assert_eq!(
+            ensure_own_protected_dir(forbidden, SDDL_STATE_DIR, AclPolicy::ProtectedState),
+            Err(CustodyError::WritableNonAdminAncestor),
+            "PK-9: ensure_own_protected_dir must refuse shared OS root parent for {}",
+            forbidden.display()
+        );
+        assert_eq!(
+            WindowsStorage::for_admin_dir(forbidden.to_path_buf()).unwrap_err(),
+            CustodyError::WritableNonAdminAncestor,
+            "PK-9: WindowsStorage::for_admin_dir must refuse shared OS root parent for {}",
+            forbidden.display()
+        );
+    }
+}
+
+#[test]
+fn tm_45_aligned_win32_queries_succeed_without_misaligned_deref() {
+    use super::acl::SidBuf;
+    use super::inspect::process_listening_ports;
+
+    let _shared = handle_activity_shared();
+    let _sid = SidBuf::current_process_user().expect("TokenUser query with 8-byte aligned Vec<u64>");
+    let _ports = process_listening_ports(std::process::id()).expect("MIB table queries with 8-byte aligned Vec<u64>");
+}

@@ -663,6 +663,11 @@ impl TrustKeeper {
         driver: &dyn AgentDriver,
         time: &ServerTimeEstimator,
     ) -> Result<UninstallLeave, TrustRefusal> {
+        // `UP-19`, `SI-56` item 2, `PF-9`: never write `trust.cache` format 3 or persist `removal_in_progress`
+        // while an agent update is on probation or restoring.
+        if self.phase.on_probation() {
+            return Err(TrustRefusal::OnProbation);
+        }
         if self.allows_unsigned() {
             return self.uninstall_leave().ok_or(TrustRefusal::NotInMode);
         }

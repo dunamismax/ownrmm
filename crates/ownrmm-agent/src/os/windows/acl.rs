@@ -21,9 +21,17 @@ use std::mem::{self, size_of};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_COMPLETE_IF_OPLOCKED, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT,
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
-    ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED, STATUS_DELETE_PENDING, STATUS_FILE_IS_A_DIRECTORY, STATUS_NO_SUCH_FILE,
+    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_OPLOCK_BREAK_IN_PROGRESS, STATUS_SHARING_VIOLATION, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
@@ -33,18 +41,22 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
     DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetTokenInformation,
     IsValidSecurityDescriptor, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SECURITY_QUALITY_OF_SERVICE,
+    SECURITY_STATIC_TRACKING, SecurityAnonymous, TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    FILE_WRITE_EA, FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_EXISTING,
-    READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE,
+    FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileStandardInfo, GetDriveTypeW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, OPEN_EXISTING, READ_CONTROL,
+    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 /// `INHERIT_ONLY_ACE` flag (`0x08` in WinNT `ACE_HEADER.AceFlags`): an ACE with this bit set does NOT apply
 /// to the directory itself, only to children that inherit from it (such as `C:\`'s `(OI)(CI)(IO)(M)` ACE for
@@ -283,15 +295,25 @@ impl SidBuf {
             // SAFETY: thread-local error code.
             return Err(map_win32_error(unsafe { GetLastError() }));
         }
-        let mut buf = vec![0u8; needed as usize];
-        // SAFETY: `buf` is allocated to `needed` bytes for `TOKEN_USER` + trailing SID.
-        let ok =
-            unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast::<c_void>(), needed, &mut needed) };
+        let min_words = size_of::<TOKEN_USER>().div_ceil(size_of::<u64>());
+        let words = (needed as usize).div_ceil(size_of::<u64>()).max(min_words);
+        let mut buf = vec![0u64; words];
+        let buf_bytes = buf.len().saturating_mul(size_of::<u64>());
+        let buf_bytes_u32 = u32::try_from(buf_bytes).map_err(|_| CustodyError::Win32(0))?;
+        let mut returned: u32 = 0;
+        // SAFETY: `buf` is 8-byte aligned and holds `buf_bytes` bytes (>= `size_of::<TOKEN_USER>()`) for
+        // `TOKEN_USER` + trailing SID.
+        let ok = unsafe {
+            GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast::<c_void>(), buf_bytes_u32, &mut returned)
+        };
         if ok == 0 {
             // SAFETY: thread-local error code.
             return Err(map_win32_error(unsafe { GetLastError() }));
         }
-        // SAFETY: `buf` holds a valid `TOKEN_USER` populated by `GetTokenInformation`.
+        if (returned as usize) < size_of::<TOKEN_USER>() || buf_bytes < size_of::<TOKEN_USER>() {
+            return Err(CustodyError::Win32(0));
+        }
+        // SAFETY: `buf` is 8-byte aligned (>= `align_of::<TOKEN_USER>()`) and holds a valid `TOKEN_USER`.
         let user_sid = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
         if user_sid.is_null() {
             return Err(CustodyError::Win32(0));
@@ -442,7 +464,8 @@ pub fn handle_is_directory(handle: HANDLE) -> Result<bool, CustodyError> {
 }
 
 /// Opens an existing file or directory WITHOUT following reparse points, requesting `desired_access`
-/// (`READ_CONTROL` for ACL inspection, or `WRITE_DAC | READ_CONTROL` for applying a DACL).
+/// (`READ_CONTROL` for ACL inspection, or `WRITE_DAC | READ_CONTROL` for applying a DACL), with
+/// `SECURITY_ANONYMOUS` SQOS so `SYSTEM` never offers an impersonation token on unexpected endpoints (`TM-39`).
 pub fn open_no_follow(path: &Path, desired_access: u32) -> Result<OwnedHandle, CustodyError> {
     let wide = path_to_wide_null(path).map_err(|_| CustodyError::InvalidPath)?;
     let sa = SECURITY_ATTRIBUTES {
@@ -451,7 +474,8 @@ pub fn open_no_follow(path: &Path, desired_access: u32) -> Result<OwnedHandle, C
         bInheritHandle: 0,
     };
     // SAFETY: `wide` is NUL-terminated; `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` opens
-    // files or directories directly without traversing symlinks or junctions.
+    // files or directories directly without traversing symlinks or junctions, and `SECURITY_ANONYMOUS` prevents
+    // `SYSTEM` token impersonation.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -459,7 +483,7 @@ pub fn open_no_follow(path: &Path, desired_access: u32) -> Result<OwnedHandle, C
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             &sa,
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
             ptr::null_mut(),
         )
     };
@@ -468,6 +492,244 @@ pub fn open_no_follow(path: &Path, desired_access: u32) -> Result<OwnedHandle, C
         return Err(map_win32_error(unsafe { GetLastError() }));
     }
     OwnedHandle::new(raw).ok_or(CustodyError::Win32(0))
+}
+
+/// Failure opening a user-owned or shared-root file component-by-component via `NtCreateFile` (`TM-39`, `TM-40`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelativeOpenError {
+    NotFound,
+    ReparsePoint,
+    Oplocked,
+    AccessDenied,
+    SharingViolation,
+    NotRegularFile,
+    Hardlinked,
+    InvalidPath,
+    NtStatus(NTSTATUS),
+}
+
+const RELATIVE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+fn open_fixed_drive_root(drive: &str) -> Result<OwnedHandle, RelativeOpenError> {
+    if !matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+        return Err(RelativeOpenError::InvalidPath);
+    }
+    let plain = to_wide_null(&format!("{drive}\\")).map_err(|_| RelativeOpenError::InvalidPath)?;
+    // SAFETY: `plain` is NUL-terminated.
+    if unsafe { GetDriveTypeW(plain.as_ptr()) } != DRIVE_FIXED {
+        return Err(RelativeOpenError::InvalidPath);
+    }
+    let wide = to_wide_null(&format!("\\\\?\\{drive}\\")).map_err(|_| RelativeOpenError::InvalidPath)?;
+    // SAFETY: `wide` is NUL-terminated; opens the fixed drive root with `SECURITY_ANONYMOUS` for traversal only.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            RELATIVE_SHARE_ALL,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+            ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(RelativeOpenError::InvalidPath);
+    }
+    OwnedHandle::new(raw).ok_or(RelativeOpenError::InvalidPath)
+}
+
+/// Opens a single path component relative to an already-verified parent directory handle via `NtCreateFile`,
+/// using `FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED` and `SecurityAnonymous` SQOS (`TM-39`, `TM-40`).
+fn open_relative_component(
+    parent: &OwnedHandle,
+    name: &str,
+    desired_access: u32,
+    create_options: u32,
+) -> Result<OwnedHandle, RelativeOpenError> {
+    let valid_name = !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':', '\0']);
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    let Some(bytes) = u16::try_from(wide.len().saturating_mul(2)).ok().filter(|_| valid_name) else {
+        return Err(RelativeOpenError::InvalidPath);
+    };
+    let unicode = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: wide.as_mut_ptr() };
+    let sqos = SECURITY_QUALITY_OF_SERVICE {
+        Length: u32::try_from(size_of::<SECURITY_QUALITY_OF_SERVICE>()).unwrap_or(0),
+        ImpersonationLevel: SecurityAnonymous,
+        ContextTrackingMode: u8::from(SECURITY_STATIC_TRACKING),
+        EffectiveOnly: true,
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(0),
+        RootDirectory: parent.raw(),
+        ObjectName: &unicode,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: &raw const sqos,
+    };
+    let mut raw: HANDLE = ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `attributes`, `unicode`, `wide`, `sqos`, and `parent` remain valid for the duration of
+    // `NtCreateFile`; `raw` and `status_block` are valid out-pointers. `FILE_OPEN` opens existing objects only.
+    let status: NTSTATUS = unsafe {
+        NtCreateFile(
+            &mut raw,
+            desired_access | SYNCHRONIZE,
+            &attributes,
+            &mut status_block,
+            ptr::null(),
+            0,
+            RELATIVE_SHARE_ALL,
+            FILE_OPEN,
+            create_options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_COMPLETE_IF_OPLOCKED,
+            ptr::null(),
+            0,
+        )
+    };
+    match status {
+        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND | STATUS_NO_SUCH_FILE | STATUS_DELETE_PENDING => {
+            return Err(RelativeOpenError::NotFound);
+        }
+        STATUS_ACCESS_DENIED => return Err(RelativeOpenError::AccessDenied),
+        STATUS_SHARING_VIOLATION => return Err(RelativeOpenError::SharingViolation),
+        STATUS_FILE_IS_A_DIRECTORY | STATUS_NOT_A_DIRECTORY => return Err(RelativeOpenError::NotRegularFile),
+        s if s < 0 => return Err(RelativeOpenError::NtStatus(s)),
+        _ => {}
+    }
+    let Some(handle) = OwnedHandle::new(raw) else {
+        return Err(RelativeOpenError::NtStatus(status));
+    };
+    // `FILE_COMPLETE_IF_OPLOCKED`: an unprivileged owner holding an oplock must never stall `SYSTEM`.
+    if status == STATUS_OPLOCK_BREAK_IN_PROGRESS {
+        return Err(RelativeOpenError::Oplocked);
+    }
+    match handle_is_reparse_point(handle.raw()) {
+        Ok(false) => {}
+        Ok(true) => return Err(RelativeOpenError::ReparsePoint),
+        Err(_) => return Err(RelativeOpenError::InvalidPath),
+    }
+    match handle_is_delete_pending(handle.raw()) {
+        Ok(false) => Ok(handle),
+        Ok(true) => Err(RelativeOpenError::NotFound),
+        Err(_) => Err(RelativeOpenError::InvalidPath),
+    }
+}
+
+fn open_dir_walk_no_follow(base_dir: &Path, extra_segments: &[&str]) -> Result<OwnedHandle, RelativeOpenError> {
+    let mut parts = base_dir.components();
+    let (Some(Component::Prefix(prefix)), Some(Component::RootDir)) = (parts.next(), parts.next()) else {
+        return Err(RelativeOpenError::InvalidPath);
+    };
+    let drive_raw = prefix.as_os_str().to_string_lossy();
+    let drive = drive_raw.strip_prefix(r"\\?\").unwrap_or(&drive_raw);
+    let mut dir = open_fixed_drive_root(drive)?;
+    for part in parts {
+        let Component::Normal(seg) = part else {
+            return Err(RelativeOpenError::InvalidPath);
+        };
+        let Some(name) = seg.to_str() else {
+            return Err(RelativeOpenError::InvalidPath);
+        };
+        dir = open_relative_component(&dir, name, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)?;
+    }
+    for &seg in extra_segments {
+        dir = open_relative_component(&dir, seg, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)?;
+    }
+    Ok(dir)
+}
+
+/// Safely opens a regular, non-reparse, single-link (`nNumberOfLinks == 1`) disk file beneath a user-owned or
+/// shared directory by walking every component strictly via `NtCreateFile` + `OBJECT_ATTRIBUTES.RootDirectory`
+/// with `FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED` and `SecurityAnonymous` SQOS (`TM-39`, `TM-40`).
+///
+/// Eliminates both full-path junction -> `\RPC Control` TOCTOU redirection and unprivileged oplock freezes.
+pub fn open_user_file_no_follow(
+    base_dir: &Path,
+    extra_dir_segments: &[&str],
+    file_name: &str,
+    desired_access: u32,
+    extra_file_options: u32,
+) -> Result<OwnedHandle, RelativeOpenError> {
+    let dir = open_dir_walk_no_follow(base_dir, extra_dir_segments)?;
+    let file = open_relative_component(
+        &dir,
+        file_name,
+        desired_access | FILE_READ_ATTRIBUTES,
+        FILE_NON_DIRECTORY_FILE | extra_file_options,
+    )?;
+    // SAFETY: `file` is a valid opened handle.
+    if unsafe { GetFileType(file.raw()) } != FILE_TYPE_DISK {
+        return Err(RelativeOpenError::NotRegularFile);
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { mem::zeroed() };
+    // SAFETY: `file` is an open file handle and `info` is a valid output buffer.
+    if unsafe { GetFileInformationByHandle(file.raw(), &mut info) } == 0 {
+        return Err(RelativeOpenError::InvalidPath);
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(RelativeOpenError::ReparsePoint);
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(RelativeOpenError::NotRegularFile);
+    }
+    if info.nNumberOfLinks > 1 {
+        return Err(RelativeOpenError::Hardlinked);
+    }
+    Ok(file)
+}
+
+/// Opens metadata (`READ_CONTROL | FILE_READ_ATTRIBUTES`) on an existing file, directory, or reparse point
+/// relative to `base_dir` via `NtCreateFile` + `FILE_OPEN_FOR_BACKUP_INTENT`, never triggering oplock breaks
+/// and never following symlinks or junctions (`TM-39`, `WU-166`).
+pub fn open_user_path_metadata_no_follow(base_dir: &Path, name: &str) -> Result<OwnedHandle, RelativeOpenError> {
+    let dir = open_dir_walk_no_follow(base_dir, &[])?;
+    let valid_name = !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':', '\0']);
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    let Some(bytes) = u16::try_from(wide.len().saturating_mul(2)).ok().filter(|_| valid_name) else {
+        return Err(RelativeOpenError::InvalidPath);
+    };
+    let unicode = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: wide.as_mut_ptr() };
+    let sqos = SECURITY_QUALITY_OF_SERVICE {
+        Length: u32::try_from(size_of::<SECURITY_QUALITY_OF_SERVICE>()).unwrap_or(0),
+        ImpersonationLevel: SecurityAnonymous,
+        ContextTrackingMode: u8::from(SECURITY_STATIC_TRACKING),
+        EffectiveOnly: true,
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(0),
+        RootDirectory: dir.raw(),
+        ObjectName: &unicode,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: &raw const sqos,
+    };
+    let mut raw: HANDLE = ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: metadata-only open (`READ_CONTROL | FILE_READ_ATTRIBUTES`) with `FILE_OPEN_FOR_BACKUP_INTENT`
+    // and `FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED` never blocks on oplocks and opens directories,
+    // reparse points, and DACL-stripped files so caller can inspect ownership safely.
+    let status: NTSTATUS = unsafe {
+        NtCreateFile(
+            &mut raw,
+            READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut status_block,
+            ptr::null(),
+            0,
+            RELATIVE_SHARE_ALL,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED | FILE_OPEN_FOR_BACKUP_INTENT,
+            ptr::null(),
+            0,
+        )
+    };
+    match status {
+        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND | STATUS_NO_SUCH_FILE | STATUS_DELETE_PENDING => {
+            Err(RelativeOpenError::NotFound)
+        }
+        STATUS_ACCESS_DENIED => Err(RelativeOpenError::AccessDenied),
+        s if s < 0 => Err(RelativeOpenError::NtStatus(s)),
+        _ => OwnedHandle::new(raw).ok_or(RelativeOpenError::NtStatus(status)),
+    }
 }
 
 /// Verifies an already-opened handle against `policy`:
@@ -731,7 +993,7 @@ pub fn verify_ancestors(path: &Path, require_admin_only_ancestors: bool) -> Resu
 /// Returns `true` for a Windows drive root (`X:\`) or its standard shared `%ProgramData%` directory
 /// (`X:\ProgramData`), where Windows grants standard users append-only creation of unrelated sibling folders
 /// without granting delete/rename/ACL rights over protected OwnRMM subdirectories.
-fn is_shared_windows_root(path: &Path) -> bool {
+pub(super) fn is_shared_windows_root(path: &Path) -> bool {
     let Some(raw) = path.to_str() else {
         return false;
     };
@@ -740,10 +1002,15 @@ fn is_shared_windows_root(path: &Path) -> bool {
     if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
         return true;
     }
-    bytes.len() == 14
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && text[2..].eq_ignore_ascii_case(r"\ProgramData")
+    let trimmed = text.trim_end_matches('\\');
+    let tbytes = trimmed.as_bytes();
+    if tbytes.len() == 2 && tbytes[0].is_ascii_alphabetic() && tbytes[1] == b':' {
+        return true;
+    }
+    tbytes.len() == 14
+        && tbytes[0].is_ascii_alphabetic()
+        && tbytes[1] == b':'
+        && trimmed[2..].eq_ignore_ascii_case(r"\ProgramData")
 }
 
 /// Ensures `path` is owned by `SYSTEM` and carries `SDDL_SYSTEM_ONLY_KEY` (`D:P(A;OICI;FA;;;SY)`).
@@ -975,9 +1242,13 @@ pub fn ensure_protected_dir(
 
 /// Creates a protected directory, or protects one that `SYSTEM` or Administrators own (`PK-9`).
 ///
-/// Only for a place where standard users cannot make folders, or inside a folder that is ours. Elsewhere the owner proves
-/// nothing: [`super::own_folder`] does.
+/// Only for a place where standard users cannot make folders, or inside a folder that is ours. Rejects any path
+/// whose immediate parent is a shared OS root (`C:\`, `C:\ProgramData`) where standard users can plant or move
+/// folders; use [`super::own_folder`] there (`PK-9`, `TM-39`, `TM-40`).
 pub fn ensure_own_protected_dir(path: &Path, sddl: &str, policy: AclPolicy) -> Result<(), CustodyError> {
+    if path.parent().is_none_or(is_shared_windows_root) {
+        return Err(CustodyError::WritableNonAdminAncestor);
+    }
     let handle = match open_no_follow(path, READ_CONTROL) {
         Ok(handle) => handle,
         Err(CustodyError::NotFound) => return create_or_verify_protected_dir(path, sddl, policy),

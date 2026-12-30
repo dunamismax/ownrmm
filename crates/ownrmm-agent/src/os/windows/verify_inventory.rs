@@ -363,7 +363,7 @@ fn verify_in_fixture(
         .map_err(|e| format!("failed to secure keys dir: {e}"))?;
 
     let storage = if check_ancestors_admin_only {
-        WindowsStorage::for_admin_dir(state_dir.to_path_buf())
+        WindowsStorage::for_service(state_dir.to_path_buf())
     } else {
         WindowsStorage::for_dir_unchecked_ancestors(state_dir.to_path_buf())
     }

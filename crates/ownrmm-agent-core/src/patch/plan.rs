@@ -168,6 +168,9 @@ impl PatchEngine {
         {
             self.plan.policy = family.map(|(sha256, _)| sha256).zip(next_settings);
             self.plan.raised_settings = input.raised_settings.clone();
+            // `PF-5`, `PF-16` item 4: invalidate cached decision basis immediately when effective settings or
+            // raised floor settings change within the same monotonic minute (e.g., on timed exception expiry).
+            self.plan.basis = None;
             self.plan.is_made = family.is_some() && input.has_policy;
             (self.plan.is_new, self.plan.look_mono_ms) = (true, now);
         } else {

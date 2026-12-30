@@ -10,8 +10,8 @@ use ownrmm_proto::update::{
 
 use super::record::read_record;
 use super::recovery::{
-    AgentService, File, Hashed, Ledger, Place, Registration, copy_is_ready, drop_unreadable, health, in_time, ledger,
-    program, save, say_lost, too_late, transaction,
+    AgentService, File, Hashed, Ledger, Notice, Place, Registration, copy_is_ready, drop_unreadable, health, in_time,
+    ledger, program, save, say_lost, too_late, transaction,
 };
 use super::transaction::{
     CANDIDATE_FILE, HEALTH_FILE, NOTE_FILE, OWN_FILE, Order, Process, ProgramInfo, SECOND_FILE, SPARE_BYTES,
@@ -330,7 +330,6 @@ fn take_over(place: &mut dyn Place, order: &Order, own: Sha256Hex) -> bool {
         package_took_over: false,
         has_a_copy: true,
     };
-    let is_good = |place: &dyn Place, file| place.hash(file) == Hashed::Is(order.predecessor);
     let outcome = if own != order.predecessor && own != order.candidate {
         Outcome::Failed(UpdateFailure::Superseded)
     } else if in_place == Program::Predecessor {
@@ -346,13 +345,52 @@ fn take_over(place: &mut dyn Place, order: &Order, own: Sha256Hex) -> bool {
         let is_healthy = state == Some(TransactionState::Probation) && same_boot && mark.is_some();
         if in_place == Program::Candidate && (state == Some(TransactionState::Committed) || is_healthy) {
             Outcome::Installed
-        } else if place.hash(File::Second) == Hashed::Unreadable {
-            // Nothing is decided about a copy that cannot be read at this moment (`UP-23`).
-            return false;
-        } else if is_good(place, File::Second) && record.as_ref().is_some_and(|record| record.takeovers < TAKEOVERS) {
-            return hand_back(place, order, record, &found, kept);
         } else {
-            Outcome::InstalledWithoutPredecessor
+            // `UP-10`: check both predecessor copies (`File::Second` and `File::Own`) before giving up.
+            let second = place.hash(File::Second);
+            let own_copy = place.hash(File::Own);
+            let has_copy = second == Hashed::Is(order.predecessor) || own_copy == Hashed::Is(order.predecessor);
+            let any_unreadable = second == Hashed::Unreadable || own_copy == Hashed::Unreadable;
+            if !has_copy && any_unreadable {
+                // Nothing is decided about a copy that cannot be read at this moment (`UP-23`).
+                return false;
+            } else if has_copy && record.as_ref().is_some_and(|record| record.takeovers < TAKEOVERS) {
+                return hand_back(place, order, record, &found, kept);
+            } else if in_place == Program::Candidate {
+                // `UP-24`: candidate stays after the third takeover, with no predecessor copy, or when
+                // `transaction.cache` cannot be read; the bar stays then too.
+                kept.bar(order.version);
+                Outcome::InstalledWithoutPredecessor
+            } else {
+                // `UP-23`: `in_place` is `Program::Other` (corrupted/unverified) or `Program::Nothing` (missing)
+                // and no usable predecessor copy can be handed back. Quarantine `OwnRMMAgent` instead of calling
+                // `protect()` or reporting `InstalledWithoutPredecessor`.
+                let quarantine_outcome = match recover(&found) {
+                    Step::PutBack(outcome) | Step::End(outcome) => outcome,
+                    _ => Outcome::Failed(UpdateFailure::Interrupted),
+                };
+                place.notice(Notice::Quarantined);
+                if let AgentService::There { disabled: false, .. } = place.agent() {
+                    if let Some(mut tx) = record
+                        && !tx.disabled
+                    {
+                        tx.disabled = true;
+                        tx.state = TransactionState::Quarantined;
+                        tx.outcome = Some(quarantine_outcome);
+                        let _ = tx.write(place.updates(), place.rng());
+                    }
+                    if !place.enable_agent(false) {
+                        return false;
+                    }
+                }
+                kept.bar(order.version);
+                kept.end(&order.transaction, order.version, quarantine_outcome);
+                if !save(place, &kept) {
+                    return false;
+                }
+                drop_unreadable(place);
+                return place.deregister();
+            }
         }
     };
     if outcome != Outcome::Failed(UpdateFailure::Superseded) && (!place.drop_scheduled() || !place.protect()) {

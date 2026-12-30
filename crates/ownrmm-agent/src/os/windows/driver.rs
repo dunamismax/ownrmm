@@ -798,7 +798,8 @@ pub struct WindowsAgentDriver {
     terminals: Terminals<ConPtyHost>,
     updates: super::wua::WuaBackend,
     notices: NoticeThread<super::notice::WindowsDesk>,
-    rustdesk_id: super::rustdesk_ask::IdOfRustDesk,
+    rustdesk_id: Arc<super::rustdesk_ask::IdOfRustDesk>,
+    rustdesk_observer: crate::os::remote_access_parse::BoundedRustDeskObserver,
     service_name: Option<String>,
     exe_path: Option<PathBuf>,
     /// The agent's own update. Only the service has it.
@@ -852,13 +853,13 @@ impl WindowsAgentDriver {
         let now_wall = wall.unix_ms();
         let boot_time_ms = now_wall.saturating_sub(now_mono);
         let boot_id = super::boot_id::ensure_boot_id();
-        let rustdesk_id = super::rustdesk_ask::IdOfRustDesk::open(
+        let rustdesk_id = Arc::new(super::rustdesk_ask::IdOfRustDesk::open(
             Arc::new(storage.clone()),
             Arc::new(OsRandom),
             boot_id,
             now_awake,
             now_wall,
-        );
+        ));
         let mut cpu_sampler = CpuUsageSampler::new();
         if let Some(raw_cpu) = read_windows_cpu_times() {
             cpu_sampler.seed(now_mono, raw_cpu);
@@ -888,6 +889,9 @@ impl WindowsAgentDriver {
             updates: super::wua::WuaBackend::default(),
             notices: NoticeThread::new(super::notice::WindowsDesk::new),
             rustdesk_id,
+            rustdesk_observer: crate::os::remote_access_parse::BoundedRustDeskObserver::new(
+                crate::os::remote_access_parse::DEFAULT_RUSTDESK_QUICK_WAIT,
+            ),
             service_name: None,
             exe_path: None,
             own_updates: None,
@@ -1545,7 +1549,13 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn observe_rustdesk_state(&self) -> ObservedRustDeskState {
-        super::remote_access::collect_windows_rustdesk_state(&self.rustdesk_id, self.awake_ms(), self.wall.unix_ms())
+        // `RT-51`, `TM-39`, `TM-40`: run user-profile `RustDesk2.toml` and RustDesk helper probes on a
+        // bounded background worker so an obstructed profile can never freeze the main `AgentLoop` thread.
+        let id = Arc::clone(&self.rustdesk_id);
+        let awake_ms = self.awake_ms();
+        let wall_ms = self.wall.unix_ms();
+        self.rustdesk_observer
+            .observe(move || super::remote_access::collect_windows_rustdesk_state(&id, awake_ms, wall_ms))
     }
 
     fn uninstall_actor(&self) -> UninstallActorReport {

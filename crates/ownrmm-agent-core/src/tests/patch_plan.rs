@@ -1031,3 +1031,73 @@ fn wu_150_the_decisions_are_worked_out_when_something_changed_and_once_a_minute(
     assert!(allows(&pc, 3, &[]), "a week before that it still had to wait");
     assert_eq!(pc.decision(1).0, PatchDecision::Waiting);
 }
+
+#[test]
+fn pf_5_pf_16_meet_policy_invalidates_basis_when_raised_settings_change_within_same_minute() {
+    use ownrmm_proto::policy::MeteredDownloads;
+
+    let mut pc = Pc::new(vec![downloaded(1)]);
+    pc.run(HOUR);
+    // Align to the start of a monotonic minute so both calls fall inside the exact same `now / MINUTE_MS`.
+    let now = pc.site.driver.clock.now_ms();
+    let align = MINUTE - (now % MINUTE);
+    pc.site.driver.clock.advance_both_ms(align);
+
+    let sha_same = sha(7);
+    let allow_metered = compiled(
+        WindowsUpdatePolicyDocument {
+            metered_downloads: Some(ScalarOverride::unlocked(MeteredDownloads::Allow)),
+            ..enforcing_document()
+        },
+        Vec::new(),
+    );
+    let pause_metered = compiled(
+        WindowsUpdatePolicyDocument {
+            metered_downloads: Some(ScalarOverride::unlocked(MeteredDownloads::Pause)),
+            ..enforcing_document()
+        },
+        Vec::new(),
+    );
+
+    let t1 = pc.site.driver.clock.now_ms();
+    let local = pc.site.driver.local_clock();
+    let input1 = PolicyInput {
+        family: Some((sha_same, &allow_metered)),
+        is_absent: false,
+        is_candidate: false,
+        has_policy: true,
+        local: local.as_ref(),
+        wall_ms: None,
+        raised_settings: Vec::new(),
+    };
+    let perm1 = pc
+        .site
+        .engine
+        .meet_policy(&pc.site.driver, &pc.site.estimator, &mut pc.site.timing, &input1, t1)
+        .expect("permission while timed exception is live");
+
+    // 5 seconds later (strictly within the same monotonic minute and with identical policy SHA-256),
+    // the timed exception expires so `floor.apply_to_windows_update` raises `metered_downloads` back to `Pause`.
+    pc.site.driver.clock.advance_both_ms(5_000);
+    let t2 = pc.site.driver.clock.now_ms();
+    assert_eq!(t1 / MINUTE, t2 / MINUTE, "must remain in the same monotonic minute");
+    let input2 = PolicyInput {
+        family: Some((sha_same, &pause_metered)),
+        is_absent: false,
+        is_candidate: false,
+        has_policy: true,
+        local: local.as_ref(),
+        wall_ms: None,
+        raised_settings: vec!["windows_update.metered_downloads".to_owned()],
+    };
+    let decided_before = pc.site.engine.decided();
+    let perm2 = pc
+        .site
+        .engine
+        .meet_policy(&pc.site.driver, &pc.site.estimator, &mut pc.site.timing, &input2, t2)
+        .expect("permission after timed exception expires");
+    assert!(
+        pc.site.engine.decided() > decided_before && perm2 != perm1,
+        "PF-5/PF-16: PatchEngine::meet_policy must invalidate Basis and recompute permission immediately when raised settings change"
+    );
+}

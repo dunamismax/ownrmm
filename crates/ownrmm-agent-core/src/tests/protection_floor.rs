@@ -1321,3 +1321,216 @@ fn up_9_pf_9_self_check_knows_floor_and_needs_floor() {
     let nc = update::needs(&driver);
     assert!(nc.mode && nc.floor);
 }
+
+#[test]
+fn pf_3_tm_19_tm_60_floor_only_enforces_on_startup_corrupt_cache_restart_and_withheld_policy() {
+    // 1. Fresh startup with active floor and NO policy.cache (hostile server withholds `policy.set`):
+    // Defender must still be held to the floor on startup/offline ticks (`PF-3`, `TM-60`).
+    let mut inner = make_driver();
+    let a = anchor(1);
+    inner.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    TrustRecord::joining(a.clone(), None, Some(inner.clock.unix_ms()), inner.clock.now_ms())
+        .write(inner.storage(), inner.rng(), inner.clock.now_ms())
+        .expect("writes trust.cache");
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+    }
+    inner = inner.with_defender_backend(backend);
+
+    let mut pc = Pc::start(inner);
+    assert!(pc.agent.store().policy().is_none());
+    pc.agent.tick_policy_offline(&mut pc.driver);
+    assert!(pc.agent.enforced_count() >= 1, "PF-3: floor-only must enforce even without policy.set");
+    let snap = pc.driver.defender_backend().expect("backend").observe_defender();
+    assert_eq!(snap.preferences.expect("prefs").disable_realtime_monitoring, Some(false));
+
+    // 2. Corrupt `policy.cache` on startup (`protection-floor.md §4` row 4): must spool corrupt report AND
+    // hold Defender to the floor until a valid policy arrives.
+    let mut inner2 = make_driver();
+    inner2.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    TrustRecord::joining(a, None, Some(inner2.clock.unix_ms()), inner2.clock.now_ms())
+        .write(inner2.storage(), inner2.rng(), inner2.clock.now_ms())
+        .expect("writes trust.cache");
+    inner2.storage.overwrite_raw(POLICY_CACHE_PATH, b"{corrupt".to_vec());
+    let mut backend2 = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend2.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+    }
+    inner2 = inner2.with_defender_backend(backend2);
+
+    let mut pc2 = Pc::start(inner2);
+    assert!(pc2.agent.store().policy().is_none());
+    pc2.agent.tick_policy_offline(&mut pc2.driver);
+    pc2.agent.tick_policy_offline(&mut pc2.driver);
+    assert!(pc2.agent.enforced_count() >= 1, "PF-3: corrupt policy.cache must fall back to floor-only enforcement");
+    let snap2 = pc2.driver.defender_backend().expect("backend").observe_defender();
+    assert_eq!(snap2.preferences.expect("prefs").disable_realtime_monitoring, Some(false));
+
+    // 3. Service restart after refusing a weak policy while offline (`TM-19`): floor-only must persist across restart.
+    let mut restarted = pc.restarted();
+    let mut backend3 = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend3.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+    }
+    restarted.driver.inner = restarted.driver.inner.with_defender_backend(backend3);
+    restarted.agent.tick_policy_offline(&mut restarted.driver);
+    assert!(restarted.agent.enforced_count() >= 1, "PF-3: floor-only must persist across restart");
+    let snap3 = restarted.driver.defender_backend().expect("backend").observe_defender();
+    assert_eq!(snap3.preferences.expect("prefs").disable_realtime_monitoring, Some(false));
+}
+
+#[test]
+fn up_19_si_56_pf_9_signed_removal_refused_on_probation_without_format_3_write() {
+    let inner = make_driver();
+    let a = anchor(1);
+    let now = inner.clock.unix_ms();
+    inner.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    // Seed a pre-P4.7b format-1 trust.cache with a valid key list so format upgrade to 3 is observable.
+    let keys = vec![KeyEntry::for_scripts(&operator(ALICE).public_key(), "Alice")];
+    TrustRecord::joining(a, None, Some(now), inner.clock.now_ms())
+        .without_floor()
+        .write(inner.storage(), inner.rng(), inner.clock.now_ms())
+        .expect("writes format 1 trust.cache");
+    // Advance past the +20 min join mark (`SI-5`, `MARK_AHEAD_MS`) so fresh operator statements are accepted.
+    inner.clock.advance_both_ms(21 * MINUTE);
+    let now = inner.clock.unix_ms();
+    let list_env =
+        KeyListDraft { tenant_id: Id::from_bytes(TENANT), serial: 1, signed_ms: now, expires_ms: now + 30 * DAY, keys }
+            .sign(&root(1))
+            .expect("signs key list");
+    let mut estimator = crate::clock::ServerTimeEstimator::new();
+    estimator.on_welcome(now, inner.clock.now_ms(), true).expect("server time");
+    {
+        let mut setup = TrustKeeper::open(&inner, Phase::NoUpdate);
+        setup.take_keys(list_env, &inner, &estimator).expect("accepts key list in format 1");
+    }
+
+    // Verify trust.cache is format 1 before probation test.
+    let raw_before = inner.storage.raw_file(TRUST_RECORD_PATH).expect("trust.cache bytes");
+    assert_eq!(read_raw_trust_format(inner.storage()), 1, "precondition: format 1 trust.cache");
+
+    // 1. Direct `TrustKeeper::consume_signed_removal` in `Phase::Probation` must refuse with `OnProbation`
+    // and never rewrite `trust.cache` to format 3 (`SI-56` item 2, `UP-19`, `PF-9`).
+    let req_id = Id::from_bytes([0x61; 16]);
+    let host = inner.hostname();
+    let dev_id = Id::from_bytes(DEVICE);
+    let dev_key = SigningKey::from_seed(KeyFamily::Device, &[DEVICE_SEED; 32]).public_key();
+    let stmt = remove_statement(ALICE, DEVICE, &host, req_id.clone(), now, HOUR);
+    let mut keeper = TrustKeeper::open(&inner, Phase::Probation);
+    let own = crate::trust::OwnIdentity { device_id: &dev_id, device_key: &dev_key, hostname: Some(&host) };
+    let err = keeper
+        .consume_signed_removal(&req_id, Some(&stmt), own, &inner, &estimator)
+        .expect_err("UP-19/SI-56: consume_signed_removal must refuse on probation");
+    assert_eq!(err.reason(), "on_probation");
+    let raw_after_direct = inner.storage.raw_file(TRUST_RECORD_PATH).expect("trust.cache bytes");
+    assert_eq!(raw_after_direct, raw_before, "trust.cache must not be modified on probation");
+
+    // 2. End-to-end `AgentLoop` in `Phase::Probation` receiving `ServerFrame::AgentUninstall`:
+    // must refuse with `not_allowed` (`on_probation`), leave `trust.cache` in format 1 without
+    // `removal_in_progress`, and never uninstall upon restart during probation.
+    *inner.update_phase.lock().expect("phase") = Phase::Probation;
+    let mut pc = Pc::start(inner);
+    pc.session(vec![ServerFrame::AgentUninstall(AgentUninstall {
+        request_id: req_id.clone(),
+        requested_at_ms: now,
+        statement: Some(stmt),
+    })]);
+    assert!(
+        pc.errors().iter().any(|e| e.code == ErrorFrame::NOT_ALLOWED && e.message == "on_probation"),
+        "UP-19/PF-9: expected not_allowed/on_probation error, got {:?}",
+        pc.errors()
+    );
+    assert!(
+        !pc.sent.iter().any(|f| matches!(f.frame, AgentFrame::AgentUninstallReport(_))),
+        "never emit agent.uninstall_report on probation"
+    );
+    let stored = read_stored_trust(pc.driver.storage());
+    assert_eq!(stored.removal_in_progress, None, "must not persist removal_in_progress during probation");
+    assert_eq!(read_raw_trust_format(pc.driver.storage()), 1, "trust.cache must stay format 1 on probation");
+
+    // Restarting still in `Phase::Probation` must not trigger `begin_remote_uninstall`.
+    let mut restarted = pc.restarted();
+    restarted.driver.inner.remote_uninstall_action = LocalUninstallAction::Initiated;
+    let step = restarted.session(vec![]);
+    assert!(!matches!(step, LoopStep::Uninstalled { .. }), "must not uninstall during probation restart");
+    assert!(restarted.driver.inner.remote_uninstall_requests().is_empty());
+}
+
+#[test]
+fn pf_4_pf_5_pf_16_sr_003_agent_loop_refuses_schema_1_1_unknown_ring_with_expired_manual_exception() {
+    use ownrmm_proto::policy::{PolicyValue, SchemaVersion, UnknownPolicyValue};
+
+    let mut pc = Pc::in_mode(true);
+    let now = pc.wall();
+    // Sign an exception that is live when signed, then advance clock past its expiry before the crafted 1.1 policy.
+    let timed_manual = Exception {
+        family: WINDOWS_UPDATE_FAMILY.to_owned(),
+        setting: "own_ring_approval".to_owned(),
+        value: Value::Str("manual".to_owned()),
+        until_ms: Some(now + HOUR),
+    };
+
+    // Build a schema_version "1.1" windows_update policy carrying an unknown `ring` value ("frozen").
+    let mut raw_doc = wu_doc(DeviceRing::Standard, WindowsUpdatePolicyDocument::default());
+    if let Some(CompiledFamily::WindowsUpdate { schema_version, settings }) =
+        raw_doc.families.get_mut(WINDOWS_UPDATE_FAMILY)
+    {
+        *schema_version = SchemaVersion { major: 1, minor: 1 };
+        settings.ring = PolicyValue::Unknown(UnknownPolicyValue::Other(Value::Str("frozen".to_owned())));
+    }
+    let crafted_bytes = raw_doc.encode_canonical().expect("encode crafted 1.1 doc");
+    let crafted_sha = Sha256Hex::of(&crafted_bytes);
+    let mut supported = BTreeMap::new();
+    supported.insert(WINDOWS_UPDATE_FAMILY.to_owned(), WINDOWS_UPDATE_SCHEMA_V1_0.major);
+    supported.insert(DEFENDER_FAMILY.to_owned(), DEFENDER_SCHEMA_V1_0.major);
+    let _parsed = CompiledPolicyDocument::decode_canonical_bytes(
+        &crafted_bytes,
+        &crafted_sha,
+        &Id::from_bytes(DEVICE),
+        &supported,
+    )
+    .expect("valid 1.1 doc");
+
+    pc.session(vec![
+        key_list(1, 1, now, 30 * DAY, &[ALICE]),
+        ServerFrame::TrustExceptions(Box::new(TrustExceptions {
+            exceptions_list: tenant_exceptions(ALICE, now, 30 * DAY, vec![timed_manual]),
+        })),
+    ]);
+    // Advance clock past `until_ms` so the exception is now expired.
+    pc.driver.inner.clock.advance_both_ms(2 * HOUR);
+    pc.session(vec![ServerFrame::PolicySet(PolicySet {
+        version: 1,
+        sha256: crafted_sha,
+        document: Bytes(crafted_bytes),
+        statement: None,
+    })]);
+
+    let acks = pc.policy_acks();
+    assert_eq!(acks.len(), 1);
+    assert!(!acks[0].accepted, "SR-003/PF-4: unknown 1.1 ring must be refused even with expired manual exception");
+    assert_eq!(acks[0].reason, Some(PolicyRefusal::BelowFloor));
+    assert!(pc.agent.store().policy().is_none());
+}
+
+#[test]
+fn tm_10_protocol_16_agent_loop_rate_limits_inbound_server_frames_with_4429() {
+    use crate::retry::ConnectionEnding;
+    use ownrmm_proto::job::JobRef;
+
+    let mut pc = Pc::in_mode(false);
+    // Flood 200 valid server frames within the same millisecond (exceeds protocol.md §16 burst of 128).
+    let frames: Vec<ServerFrame> = (0..200)
+        .map(|i| {
+            ServerFrame::JobCancel(JobRef {
+                job_id: Id::from_bytes([0x99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i as u8]),
+            })
+        })
+        .collect();
+    let step = pc.session(frames);
+    assert!(
+        matches!(step, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(close::RATE_LIMITED), .. }),
+        "TM-10/protocol.md §16: agent must close 4429 when server exceeds 128 burst / 50/s, got {step:?}"
+    );
+}

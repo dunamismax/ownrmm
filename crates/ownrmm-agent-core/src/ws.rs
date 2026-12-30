@@ -23,6 +23,12 @@ const MAX_FRAGMENTS_PER_MESSAGE: usize = 1024;
 /// Maximum payload length of an RFC 6455 control frame.
 const MAX_CONTROL_PAYLOAD: usize = 125;
 
+/// Sustained inbound `Ping`/`Pong` control-frame rate allowed from the server (`TM-10`, `protocol.md §16`).
+const INBOUND_CONTROL_PER_SECOND: u64 = 10;
+
+/// Burst of inbound `Ping`/`Pong` control frames allowed from the server before closing `4429` (`TM-10`).
+const INBOUND_CONTROL_BURST: u64 = 32;
+
 /// Standard Base64 alphabet (RFC 4648 §4, with `=` padding) for RFC 6455 `Sec-WebSocket-Key` / `Accept`.
 const STD_B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -124,6 +130,8 @@ pub enum WsError {
     ProtocolError,
     /// Text frame or close reason was not valid UTF-8.
     InvalidUtf8,
+    /// Peer exceeded the inbound control-frame rate limit (`TM-10`, `4429`).
+    RateLimited,
     /// Random source failed while generating a client masking key.
     Random,
     /// Underlying read or write exceeded its deadline (`PR-127`, `PR-131`, `PR-62`).
@@ -141,6 +149,7 @@ impl fmt::Display for WsError {
             Self::BinaryNotAllowed => "WebSocket binary frames are not permitted in protocol v1",
             Self::ProtocolError => "WebSocket protocol framing error",
             Self::InvalidUtf8 => "WebSocket text payload was not valid UTF-8",
+            Self::RateLimited => "WebSocket peer exceeded inbound control-frame rate limit",
             Self::Random => "failed to draw WebSocket masking key",
             Self::Timeout => "WebSocket I/O timed out",
             Self::UnexpectedEof => "WebSocket connection closed unexpectedly",
@@ -199,6 +208,37 @@ impl RecvState {
     }
 }
 
+/// Token bucket capping inbound `Ping`/`Pong` frames per connection (`TM-10`, `protocol.md §16`).
+#[derive(Debug)]
+struct ControlRateLimiter {
+    tokens_milli: u64,
+    capacity_milli: u64,
+    rate_per_sec: u64,
+    last: Instant,
+}
+
+impl ControlRateLimiter {
+    fn new(rate_per_sec: u64, burst: u64) -> Self {
+        let capacity_milli = burst.saturating_mul(1_000);
+        Self { tokens_milli: capacity_milli, capacity_milli, rate_per_sec, last: Instant::now() }
+    }
+
+    fn admit(&mut self, now: Instant) -> bool {
+        let elapsed_ms = u64::try_from(now.saturating_duration_since(self.last).as_millis()).unwrap_or(u64::MAX);
+        if elapsed_ms > 0 {
+            self.last = now;
+            let refill = elapsed_ms.saturating_mul(self.rate_per_sec);
+            self.tokens_milli = self.tokens_milli.saturating_add(refill).min(self.capacity_milli);
+        }
+        if self.tokens_milli >= 1_000 {
+            self.tokens_milli -= 1_000;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Client-side RFC 6455 WebSocket stream over any [`DeadlineIo`] transport.
 #[derive(Debug)]
 pub struct WsStream<S> {
@@ -209,6 +249,7 @@ pub struct WsStream<S> {
     max_send_bytes: usize,
     close_sent: bool,
     recv_state: RecvState,
+    control_rate: ControlRateLimiter,
 }
 
 impl<S> WsStream<S> {
@@ -223,6 +264,7 @@ impl<S> WsStream<S> {
             max_send_bytes,
             close_sent: false,
             recv_state: RecvState::default(),
+            control_rate: ControlRateLimiter::new(INBOUND_CONTROL_PER_SECOND, INBOUND_CONTROL_BURST),
         }
     }
 
@@ -466,6 +508,11 @@ impl<S: DeadlineIo> WsStream<S> {
                     }
                     match opcode {
                         0x9 => {
+                            if !self.control_rate.admit(Instant::now()) {
+                                self.recv_state.reset_all();
+                                let _ = self.send_close_until(4429, "rate limited", deadline, rng);
+                                return Err(WsError::RateLimited);
+                            }
                             // PR-64 / F553: encode the masked Pong once so a timeout mid-write or mid-flush
                             // resumes from the exact byte offset without re-masking or duplicating the frame.
                             let frame = encode_masked_frame(0xA, &payload, rng)?;
@@ -474,6 +521,11 @@ impl<S: DeadlineIo> WsStream<S> {
                             continue;
                         }
                         0xA => {
+                            if !self.control_rate.admit(Instant::now()) {
+                                self.recv_state.reset_all();
+                                let _ = self.send_close_until(4429, "rate limited", deadline, rng);
+                                return Err(WsError::RateLimited);
+                            }
                             // Unsolicited or solicited Pong; ignore without resetting deadline.
                             continue;
                         }
@@ -553,7 +605,7 @@ impl<S: DeadlineIo> WsStream<S> {
         // Control frames (opcodes 8..=15) may be interleaved between fragments, must not be fragmented,
         // and must carry at most 125 bytes.
         if opcode >= 0x8 {
-            if !fin || payload_len > MAX_CONTROL_PAYLOAD {
+            if !fin || payload_len > MAX_CONTROL_PAYLOAD || !matches!(opcode, 0x8..=0xA) {
                 self.recv_state.reset_all();
                 let _ = self.send_close_until(4400, "protocol error", deadline, rng);
                 return Err(WsError::ProtocolError);

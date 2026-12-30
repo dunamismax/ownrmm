@@ -440,8 +440,8 @@ fn pk_22_nobody_takes_the_mark_away_while_a_removal_deletes() {
 #[test]
 fn pk_19_a_removal_that_cannot_write_its_mark_still_leaves_no_keys_and_no_identity() {
     let _shared = handle_activity_shared();
-    let folder = Folder::new();
-    let storage = WindowsStorage::for_admin_dir(folder.0.clone()).expect("storage");
+    let folder = Folder::ours();
+    let storage = WindowsStorage::for_service(folder.0.clone()).expect("storage");
     let keys = WindowsDpapiKeyCustody::for_current_user_test(folder.0.join("keys")).expect("keys");
     keys.store_seed(KeySlot::Active, &[7; 32]).expect("a key");
     write_atomic(&storage, IDENTITY_CACHE_PATH, b"{}", &OsRandom).expect("an identity");
@@ -596,8 +596,8 @@ fn pk_21_in_use_is_told_from_access_denied() {
 fn pk_15_the_undo_record_goes_although_a_scanner_has_it_open() {
     let _shared = handle_activity_shared();
     for share in [1, 7] {
-        let folder = Folder::new();
-        let storage = WindowsStorage::for_admin_dir(folder.0.clone()).expect("storage");
+        let folder = Folder::ours();
+        let storage = WindowsStorage::for_service(folder.0.clone()).expect("storage");
         for name in ["setup-undo/record", "setup-undo/config.json"] {
             write_atomic(&storage, name, b"x", &OsRandom).expect("write");
         }

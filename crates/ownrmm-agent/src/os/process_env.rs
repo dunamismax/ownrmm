@@ -203,6 +203,7 @@ pub fn build_windows_base_env(
     base.insert("COMPUTERNAME".to_owned(), clean_computer);
     base.insert("ComSpec".to_owned(), comspec);
     base.insert("LOCALAPPDATA".to_owned(), format!(r"{user_profile_dir}\AppData\Local"));
+    base.insert("NoDefaultCurrentDirectoryInExePath".to_owned(), "1".to_owned());
     base.insert("NUMBER_OF_PROCESSORS".to_owned(), processor_count.max(1).to_string());
     base.insert("OS".to_owned(), "Windows_NT".to_owned());
     base.insert("Path".to_owned(), fixed_path);
@@ -437,7 +438,7 @@ mod tests {
             assert_eq!(environment[name], folder);
         }
         assert_eq!(environment["NoDefaultCurrentDirectoryInExePath"], "1");
-        assert_eq!(environment.len(), base.len() + 1);
+        assert_eq!(environment.len(), base.len());
         assert_eq!((&environment["Path"], &environment["USERPROFILE"]), (&base["Path"], &base["USERPROFILE"]));
     }
 
@@ -548,5 +549,29 @@ mod tests {
             entries.contains(&r#"META_VAL=& | > < ^ % ! $ ( ) ; ` ' " $(calc) %COMSPEC%"#.to_owned()),
             "shell metacharacters must be preserved verbatim as data"
         );
+    }
+
+    #[test]
+    fn tm_49_pr_150_build_windows_base_env_sets_no_default_current_directory_in_exe_path() {
+        let base = sample_base();
+        assert_eq!(
+            base.get("NoDefaultCurrentDirectoryInExePath").map(String::as_str),
+            Some("1"),
+            "TM-49/PR-150: script base env must disable CWD-before-PATH executable search"
+        );
+        for bad in [
+            "NoDefaultCurrentDirectoryInExePath",
+            "nodefaultcurrentdirectoryinexepath",
+            "CORECLR_ENABLE_PROFILING",
+            "CORECLR_PROFILER_PATH",
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert(bad.to_owned(), "0".to_owned());
+            assert_eq!(
+                validate_windows_process_params(Interpreter::Cmd, &[], &env, &base),
+                Err(ProcessEnvError::ReservedEnvName),
+                "PR-150 must reject {bad}"
+            );
+        }
     }
 }

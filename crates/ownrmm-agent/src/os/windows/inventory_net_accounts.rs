@@ -196,14 +196,16 @@ fn query_if_row_admin_and_media(luid_value: u64) -> (Option<i32>, Option<i32>) {
 fn collect_network_adapters() -> Observed<Vec<NetworkAdapter>> {
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut buf_len: u32 = 32 * 1024;
-    let mut buf: Vec<u8> = Vec::new();
+    let mut buf: Vec<u64> = Vec::new();
     let mut last_rc: u32 = ERROR_BUFFER_OVERFLOW;
 
     for _ in 0..4usize {
         let cap = (buf_len as usize).clamp(4096, MAX_ADAPTERS_BUFFER_BYTES);
-        buf.resize(cap, 0);
-        buf_len = u32::try_from(cap).unwrap_or(u32::MAX);
-        // SAFETY: `buf` has length `buf_len` bytes, writable by `GetAdaptersAddresses`.
+        let words = cap.div_ceil(size_of::<u64>());
+        buf.resize(words, 0);
+        let buf_bytes = buf.len().saturating_mul(size_of::<u64>());
+        buf_len = u32::try_from(buf_bytes).unwrap_or(u32::MAX);
+        // SAFETY: `buf` is 8-byte aligned and has length `buf_len` bytes, writable by `GetAdaptersAddresses`.
         let rc = unsafe {
             GetAdaptersAddresses(
                 u32::from(AF_UNSPEC),
@@ -235,7 +237,8 @@ fn collect_network_adapters() -> Observed<Vec<NetworkAdapter>> {
     if last_rc != ERROR_SUCCESS {
         return Observed::unavailable(Some(format!("GetAdaptersAddresses did not succeed (win32 {last_rc})")));
     }
-    if buf.len() < size_of::<IP_ADAPTER_ADDRESSES_LH>() {
+    let buf_bytes = buf.len().saturating_mul(size_of::<u64>());
+    if buf_bytes < size_of::<IP_ADAPTER_ADDRESSES_LH>() {
         return Observed::ok(Vec::new());
     }
 
@@ -811,17 +814,23 @@ fn query_wts_session_sid(session_id: u32) -> Option<String> {
     if needed == 0 || needed > 4096 {
         return None;
     }
-    let mut buf = vec![0u8; needed as usize];
-    // SAFETY: `buf` has length `needed`.
-    if unsafe { GetTokenInformation(token.raw(), TokenUser, buf.as_mut_ptr().cast::<c_void>(), needed, &mut needed) }
-        == 0
+    let min_words = size_of::<TOKEN_USER>().div_ceil(size_of::<u64>());
+    let words = (needed as usize).div_ceil(size_of::<u64>()).max(min_words);
+    let mut buf = vec![0u64; words];
+    let buf_bytes = buf.len().saturating_mul(size_of::<u64>());
+    let buf_bytes_u32 = u32::try_from(buf_bytes).ok()?;
+    let mut returned: u32 = 0;
+    // SAFETY: `buf` is 8-byte aligned and has length `buf_bytes` (>= `size_of::<TOKEN_USER>()`).
+    if unsafe {
+        GetTokenInformation(token.raw(), TokenUser, buf.as_mut_ptr().cast::<c_void>(), buf_bytes_u32, &mut returned)
+    } == 0
     {
         return None;
     }
-    if buf.len() < size_of::<TOKEN_USER>() {
+    if (returned as usize) < size_of::<TOKEN_USER>() || buf_bytes < size_of::<TOKEN_USER>() {
         return None;
     }
-    // SAFETY: `TokenUser` populates a `TOKEN_USER` struct at the start of `buf`.
+    // SAFETY: `buf` is 8-byte aligned (>= `align_of::<TOKEN_USER>()`) and `TokenUser` populated a `TOKEN_USER`.
     let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
     sid_ptr_to_string(user.User.Sid)
 }

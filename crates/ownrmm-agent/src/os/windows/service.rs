@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -780,15 +780,25 @@ fn query_service_config_handle(
         // SAFETY: thread-local error code.
         return Err(format!("QueryServiceConfigW size probe failed: Win32 error {}", unsafe { GetLastError() }));
     }
-    let mut cfg_buf = vec![0u8; needed as usize];
-    // SAFETY: `cfg_buf` is allocated to `needed` bytes.
-    if unsafe { QueryServiceConfigW(svc, cfg_buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(), needed, &mut needed) }
-        == 0
+    let min_cfg_words = size_of::<QUERY_SERVICE_CONFIGW>().div_ceil(size_of::<u64>());
+    let cfg_words = (needed as usize).div_ceil(size_of::<u64>()).max(min_cfg_words);
+    let mut cfg_buf = vec![0u64; cfg_words];
+    let cfg_bytes = cfg_buf.len().saturating_mul(size_of::<u64>());
+    let cfg_bytes_u32 = u32::try_from(cfg_bytes).map_err(|_| "QueryServiceConfigW buffer overflow".to_owned())?;
+    let mut returned: u32 = 0;
+    // SAFETY: `cfg_buf` is 8-byte aligned and holds `cfg_bytes` bytes (>= `size_of::<QUERY_SERVICE_CONFIGW>()`).
+    if unsafe {
+        QueryServiceConfigW(svc, cfg_buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(), cfg_bytes_u32, &mut returned)
+    } == 0
     {
         // SAFETY: thread-local error code.
         return Err(format!("QueryServiceConfigW failed: Win32 error {}", unsafe { GetLastError() }));
     }
-    // SAFETY: `cfg_buf` holds a valid `QUERY_SERVICE_CONFIGW` and its trailing UTF-16 strings.
+    if cfg_bytes < size_of::<QUERY_SERVICE_CONFIGW>() {
+        return Err("QueryServiceConfigW returned undersized buffer".to_owned());
+    }
+    // SAFETY: `cfg_buf` is 8-byte aligned (>= `align_of::<QUERY_SERVICE_CONFIGW>()`) and holds a valid
+    // `QUERY_SERVICE_CONFIGW` and its trailing UTF-16 strings.
     let cfg = unsafe { &*(cfg_buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
     let binary_path_name = unsafe { wide_ptr_to_string(cfg.lpBinaryPathName, 8192) }.unwrap_or_default();
     let service_start_name = unsafe { wide_ptr_to_string(cfg.lpServiceStartName, 1024) }.unwrap_or_default();
@@ -800,13 +810,26 @@ fn query_service_config_handle(
     let mut failure_reset_period_s = 0u32;
     let mut failure_restart_delays_ms = Vec::new();
     if fa_needed as usize >= size_of::<SERVICE_FAILURE_ACTIONSW>() {
-        let mut fa_buf = vec![0u8; fa_needed as usize];
-        // SAFETY: `fa_buf` is allocated to `fa_needed` bytes.
-        if unsafe {
-            QueryServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, fa_buf.as_mut_ptr(), fa_needed, &mut fa_needed)
-        } != 0
+        let min_fa_words = size_of::<SERVICE_FAILURE_ACTIONSW>().div_ceil(size_of::<u64>());
+        let fa_words = (fa_needed as usize).div_ceil(size_of::<u64>()).max(min_fa_words);
+        let mut fa_buf = vec![0u64; fa_words];
+        let fa_bytes = fa_buf.len().saturating_mul(size_of::<u64>());
+        let fa_bytes_u32 = u32::try_from(fa_bytes).unwrap_or(0);
+        let mut fa_returned: u32 = 0;
+        // SAFETY: `fa_buf` is 8-byte aligned and holds `fa_bytes` bytes (>= `size_of::<SERVICE_FAILURE_ACTIONSW>()`).
+        if fa_bytes >= size_of::<SERVICE_FAILURE_ACTIONSW>()
+            && unsafe {
+                QueryServiceConfig2W(
+                    svc,
+                    SERVICE_CONFIG_FAILURE_ACTIONS,
+                    fa_buf.as_mut_ptr().cast::<u8>(),
+                    fa_bytes_u32,
+                    &mut fa_returned,
+                )
+            } != 0
         {
-            // SAFETY: `fa_buf` holds a valid `SERVICE_FAILURE_ACTIONSW`.
+            // SAFETY: `fa_buf` is 8-byte aligned (>= `align_of::<SERVICE_FAILURE_ACTIONSW>()`) and holds a valid
+            // `SERVICE_FAILURE_ACTIONSW`.
             let fa = unsafe { &*(fa_buf.as_ptr().cast::<SERVICE_FAILURE_ACTIONSW>()) };
             failure_reset_period_s = fa.dwResetPeriod;
             if !fa.lpsaActions.is_null() && fa.cActions > 0 && fa.cActions <= 32 {
@@ -822,25 +845,19 @@ fn query_service_config_handle(
     }
 
     // Query `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG`.
-    let mut flag_buf = [0u8; size_of::<SERVICE_FAILURE_ACTIONS_FLAG>()];
+    let mut flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 0 };
     let mut flag_needed: u32 = 0;
-    // SAFETY: `flag_buf` matches `SERVICE_FAILURE_ACTIONS_FLAG`.
-    let failure_actions_on_non_crash = if unsafe {
+    // SAFETY: `flag` is properly aligned as `SERVICE_FAILURE_ACTIONS_FLAG` and has its exact byte size.
+    let failure_actions_on_non_crash = unsafe {
         QueryServiceConfig2W(
             svc,
             SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-            flag_buf.as_mut_ptr(),
-            u32::try_from(flag_buf.len()).unwrap_or(0),
+            ptr::from_mut(&mut flag).cast::<u8>(),
+            u32::try_from(size_of::<SERVICE_FAILURE_ACTIONS_FLAG>()).unwrap_or(0),
             &mut flag_needed,
         )
     } != 0
-    {
-        // SAFETY: `flag_buf` holds `SERVICE_FAILURE_ACTIONS_FLAG`.
-        let flag = unsafe { *(flag_buf.as_ptr().cast::<SERVICE_FAILURE_ACTIONS_FLAG>()) };
-        flag.fFailureActionsOnNonCrashFailures != 0
-    } else {
-        false
-    };
+        && flag.fFailureActionsOnNonCrashFailures != 0;
 
     Ok(ServiceConfigInfo {
         binary_path_name,
@@ -937,7 +954,7 @@ static DISPATCH_CONFIG: OnceLock<Mutex<Option<DispatchConfig>>> = OnceLock::new(
 
 #[derive(Debug)]
 struct ControlState {
-    status_handle: usize,
+    status_handle: AtomicUsize,
     signal: Arc<ServiceSignal>,
     checkpoint: AtomicU32,
     stopping: AtomicBool,
@@ -989,6 +1006,9 @@ fn report_service_status(
     checkpoint: u32,
     wait_hint_ms: u32,
 ) {
+    if status_handle.is_null() {
+        return;
+    }
     let controls_accepted = if state == SERVICE_RUNNING {
         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_POWEREVENT
     } else {
@@ -1018,10 +1038,10 @@ unsafe extern "system" fn service_control_handler(
     if context.is_null() {
         return NO_ERROR;
     }
-    // SAFETY: `context` is the raw pointer to the pinned `Arc<ControlState>` kept alive for the entire
-    // duration of `service_main` until after `SERVICE_STOPPED`.
+    // SAFETY: `context` is the raw pointer to the pinned `ControlState` kept alive for the entire
+    // duration of `service_main` until after `SERVICE_STOPPED`. `status_handle` is atomic (`Release`/`Acquire`).
     let state = unsafe { &*(context.cast::<ControlState>()) };
-    let handle = state.status_handle as SERVICE_STATUS_HANDLE;
+    let handle = state.status_handle.load(Ordering::Acquire) as SERVICE_STATUS_HANDLE;
 
     match control {
         SERVICE_CONTROL_STOP => {
@@ -1084,7 +1104,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
     // Allocate `ControlState` on the heap so its address stays fixed across SCM control callbacks until we
     // reclaim it after `SERVICE_STOPPED`.
     let ctrl_box = Box::new(ControlState {
-        status_handle: 0,
+        status_handle: AtomicUsize::new(0),
         signal: Arc::clone(&signal),
         checkpoint: AtomicU32::new(1),
         stopping: AtomicBool::new(false),
@@ -1101,9 +1121,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
         let _ = unsafe { Box::from_raw(ctrl_ptr) };
         return;
     }
-    // SAFETY: `status_handle` is written before we report `SERVICE_RUNNING` and accept stop controls.
+    // SAFETY: `ctrl_ptr` is alive until after `SERVICE_STOPPED`; atomic `Release` store synchronizes with the
+    // `Acquire` load in `service_control_handler` without creating a mutable alias (`TM-45`).
     unsafe {
-        (*ctrl_ptr).status_handle = status_handle as usize;
+        (*ctrl_ptr).status_handle.store(status_handle as usize, Ordering::Release);
     }
 
     report_service_status(status_handle, SERVICE_START_PENDING, NO_ERROR, 1, 15_000);
@@ -1408,7 +1429,7 @@ mod terminal_tests {
         let folder = State::new("service");
         let mut terminals = folder.terminals();
         let state = ControlState {
-            status_handle: 0,
+            status_handle: AtomicUsize::new(0),
             signal: Arc::new(ServiceSignal::new().expect("a signal")),
             checkpoint: AtomicU32::new(1),
             stopping: AtomicBool::new(false),

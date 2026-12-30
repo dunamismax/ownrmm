@@ -628,11 +628,11 @@ struct CycleInput {
 enum Question {
     /// What Defender is like, for the report on a cache that was damaged (`DF-55`).
     CorruptCache,
-    /// Whether Defender is ready, or will not be (`DF-49`).
-    Grace(Box<crate::store::VerifiedPolicy>),
+    /// Whether Defender is ready, or will not be (`DF-49`). `None` covers `PF-3` floor-only enforcement without a cached policy.
+    Grace(Option<Box<crate::store::VerifiedPolicy>>),
     /// One whole cycle. The state goes with it and comes back changed.
     Cycle(Box<CycleInput>),
-    /// Fresh enrollment holding no policy after a `below_floor` refusal: hold Defender to the floor (`PF-3`).
+    /// Active protection floor while holding no cached policy: hold Defender to the floor (`PF-3`, `TM-19`, `TM-60`).
     FloorOnly(Box<(Floor, Clocks, DefenderEnforcementState)>),
 }
 
@@ -706,7 +706,7 @@ impl Asked {
                 let judged = evaluate_defender_observation(&snapshot, None, None, DEFENDER_SCHEMA_V1_0, &profile, &ctx);
                 Said::Report(judged.ok().map(|judged| Box::new(judged.report)))
             }
-            Question::Grace(policy) => Said::IsReady(is_ready(machine, policy, profile)),
+            Question::Grace(policy) => Said::IsReady(is_ready(machine, policy.as_deref(), profile)),
             Question::Cycle(cycle) => {
                 let CycleInput { policy, state, floor_ctx } = &mut **cycle;
                 let ctx = DefenderObservationContext { max_frame_bytes: FRAME_BYTES_TO_SERVER, ..base };
@@ -767,7 +767,7 @@ impl Asked {
 /// Whether the startup grace of `DF-49` is over: Defender is active, or it is clear that it will not be.
 fn is_ready(
     machine: &mut dyn PolicyMachine,
-    policy: &crate::store::VerifiedPolicy,
+    policy: Option<&crate::store::VerifiedPolicy>,
     mut effective_profile: DeviceProfile,
 ) -> bool {
     let Some(backend) = machine.defender_backend() else {
@@ -802,7 +802,7 @@ fn is_ready(
     // `DF-49`, `DF-60`). Never exit early on a WSC-capable client merely because an inherited tenant policy
     // sets `server_primary_antivirus = third_party` (which is `not_applicable(server_only)` there).
     if effective_profile.requires_server_primary_av_declaration()
-        && let Some((_, settings)) = policy.defender_policy()
+        && let Some((_, settings)) = policy.and_then(crate::store::VerifiedPolicy::defender_policy)
         && matches!(settings.server_primary_antivirus.value, PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty))
     {
         return true;
@@ -833,8 +833,9 @@ pub struct PolicyEnforcementEngine {
     startup_grace_next_poll_mono_ms: u64,
     fallback_enforce_interval_ms: u64,
     corrupt_cache_report_pending: bool,
-    /// Set when a `policy.set` is refused by the protection floor while holding no cached policy (`PF-3`).
-    floor_only_refused: bool,
+    /// True whenever the PC holds a durable protection floor so `next_wake_mono_ms` schedules `PF-3` floor-only
+    /// cycles even without a cached policy (across restarts, corrupt cache, re-enrollment, or withheld `policy.set`).
+    floor_only_active: bool,
     /// Not before this, after a try that came to nothing.
     corrupt_cache_next_mono_ms: u64,
     next_cycle_mono_ms: Option<u64>,
@@ -872,7 +873,7 @@ impl PolicyEnforcementEngine {
             startup_grace_next_poll_mono_ms: agent_start_mono_ms,
             fallback_enforce_interval_ms,
             corrupt_cache_report_pending: policy_corrupt_on_open,
-            floor_only_refused: false,
+            floor_only_active: false,
             corrupt_cache_next_mono_ms: 0,
             next_cycle_mono_ms: Some(agent_start_mono_ms),
             pending_immediate_rerun: false,
@@ -975,16 +976,20 @@ impl PolicyEnforcementEngine {
     /// an immediate enforcement cycle (non-overlapping).
     pub fn on_policy_accepted(&mut self, mono_now: u64) {
         self.corrupt_cache_report_pending = false;
-        self.floor_only_refused = false;
         // The old policy writes nothing more, so that an acknowledged change to observation only holds (`DF-64`).
         self.stand_down();
         self.trigger_immediate(mono_now);
     }
 
+    /// Updates whether the PC currently holds an active protection floor (`PF-3`, `TM-19`, `TM-60`).
+    pub fn set_floor_active(&mut self, active: bool) {
+        self.floor_only_active = active;
+    }
+
     /// Marks that a policy was refused by the protection floor while holding no cached policy, so Defender is held to
-    /// the floor until a policy is accepted (`PF-3`).
+    /// the floor immediately until a policy is accepted (`PF-3`).
     pub fn on_floor_refused_without_policy(&mut self, mono_now: u64) {
-        self.floor_only_refused = true;
+        self.floor_only_active = true;
         self.startup_grace_done = true;
         self.trigger_immediate(mono_now);
     }
@@ -1014,7 +1019,7 @@ impl PolicyEnforcementEngine {
         self.startup_grace_done = self.startup_grace_ms == 0;
         self.startup_grace_next_poll_mono_ms = mono_now;
         self.corrupt_cache_report_pending = false;
-        self.floor_only_refused = false;
+        self.floor_only_active = false;
         self.next_cycle_mono_ms = Some(mono_now);
         self.pending_immediate_rerun = false;
         self.asking = None;
@@ -1054,7 +1059,7 @@ impl PolicyEnforcementEngine {
             consider(self.corrupt_cache_next_mono_ms.max(mono_now));
         }
 
-        if self.asking.is_none() && (store.policy().is_some() || self.floor_only_refused) {
+        if self.asking.is_none() && (store.policy().is_some() || self.floor_only_active) {
             if self.pending_immediate_rerun {
                 consider(mono_now);
             } else if !self.startup_grace_done {
@@ -1123,14 +1128,29 @@ impl PolicyEnforcementEngine {
             }
         }
 
-        // Enforce verified policy if one is held (`PR-93`: no policy -> enforce nothing, except `PF-3` floor-only).
+        // Enforce verified policy if one is held (`PR-93`: no policy -> enforce nothing, except `PF-3` floor-only
+        // whenever a durable protection floor is active in `trust.cache`, including across restarts, corrupt/missing
+        // `policy.cache`, re-enrollment, or a hostile server withholding `policy.set`).
         let Some(policy) = store.policy().cloned() else {
-            if self.floor_only_refused
-                && let Some((floor, clocks)) = floor_ctx
-            {
+            if let Some((floor, clocks)) = floor_ctx {
+                self.floor_only_active = true;
                 let due =
                     self.pending_immediate_rerun || self.next_cycle_mono_ms.is_none_or(|deadline| mono_now >= deadline);
                 if due {
+                    if !self.startup_grace_done {
+                        let grace_end = self.agent_start_mono_ms.saturating_add(self.startup_grace_ms);
+                        if mono_now >= grace_end {
+                            self.startup_grace_done = true;
+                        } else {
+                            if mono_now < self.startup_grace_next_poll_mono_ms {
+                                return;
+                            }
+                            self.ask(driver, store, Question::Grace(None), time_estimator, online);
+                            if !self.startup_grace_done {
+                                return;
+                            }
+                        }
+                    }
                     self.pending_immediate_rerun = false;
                     let state = store.policy_store().defender_state().clone();
                     self.ask(
@@ -1141,6 +1161,8 @@ impl PolicyEnforcementEngine {
                         online,
                     );
                 }
+            } else {
+                self.floor_only_active = false;
             }
             return;
         };
@@ -1160,7 +1182,7 @@ impl PolicyEnforcementEngine {
                 if mono_now < self.startup_grace_next_poll_mono_ms {
                     return;
                 }
-                self.ask(driver, store, Question::Grace(Box::new(policy.clone())), time_estimator, online);
+                self.ask(driver, store, Question::Grace(Some(Box::new(policy.clone()))), time_estimator, online);
                 if !self.startup_grace_done {
                     return;
                 }
@@ -1312,7 +1334,11 @@ impl PolicyEnforcementEngine {
             }
             (Question::Grace(policy), Said::IsReady(is_ready)) => {
                 // Whether Defender will come at all also depends on the policy, so an answer counts for that one alone.
-                if is_ready && store.policy().is_some_and(|now| now.sha256 == policy.sha256) {
+                let still_matches = match policy {
+                    Some(policy) => store.policy().is_some_and(|now| now.sha256 == policy.sha256),
+                    None => store.policy().is_none(),
+                };
+                if is_ready && still_matches {
                     self.startup_grace_done = true;
                 } else {
                     self.look_for_defender_again(asked.began_mono_ms);

@@ -24,6 +24,7 @@ use ownrmm_agent_core::update::recovery::{
 };
 use ownrmm_agent_core::update::transaction::{CANDIDATE_FILE, OWN_FILE, Order, Process, SECOND_FILE};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
+use ownrmm_proto::limits::RELEASE_FILE_BYTES;
 use ownrmm_proto::update::UpdateFailure;
 use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
@@ -190,11 +191,13 @@ fn open_file(path: &Path, access: u32, share: u32, flags: u32) -> Result<OwnedHa
     OwnedHandle::new(raw).ok_or(ERROR_INVALID_PARAMETER)
 }
 
-/// Reads a program and gives its SHA-256. A link is none.
+/// Reads a program (bounded to `RELEASE_FILE_BYTES`) and gives its SHA-256. A link is none.
 pub(super) fn hash_program(path: &Path) -> Hashed {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Hashed::Nothing,
-        Ok(metadata) if !metadata.is_file() => return Hashed::Is(Sha256Hex([0; 32])),
+        Ok(metadata) if !metadata.is_file() || metadata.len() > RELEASE_FILE_BYTES => {
+            return Hashed::Is(Sha256Hex([0; 32]));
+        }
         _ => {}
     }
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -204,7 +207,8 @@ pub(super) fn hash_program(path: &Path) -> Hashed {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let mut bytes = Vec::new();
-    match options.open(path).and_then(|mut file| file.read_to_end(&mut bytes)) {
+    match options.open(path).and_then(|file| file.take(RELEASE_FILE_BYTES.saturating_add(1)).read_to_end(&mut bytes)) {
+        Ok(_) if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > RELEASE_FILE_BYTES => Hashed::Is(Sha256Hex([0; 32])),
         Ok(_) => Hashed::Is(Sha256Hex::of(&bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Hashed::Nothing,
         Err(_) => Hashed::Unreadable,
@@ -336,10 +340,16 @@ impl Service {
         let mut needed = 0;
         // SAFETY: asks only for the size.
         unsafe { QueryServiceConfigW(self.handle.raw(), ptr::null_mut(), 0, &mut needed) };
-        let mut buffer = vec![0_u64; (needed as usize).div_ceil(8).max(1)];
+        let min_words = size_of::<QUERY_SERVICE_CONFIGW>().div_ceil(size_of::<u64>());
+        let mut buffer = vec![0_u64; (needed as usize).div_ceil(size_of::<u64>()).max(min_words)];
+        let buf_bytes = buffer.len().saturating_mul(size_of::<u64>());
+        if buf_bytes < size_of::<QUERY_SERVICE_CONFIGW>() {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-        let size = u32::try_from(buffer.len() * 8).unwrap_or(0);
-        // SAFETY: `buffer` is aligned for the structure and has `size` bytes.
+        let size = u32::try_from(buf_bytes).unwrap_or(0);
+        // SAFETY: `buffer` is 8-byte aligned (>= `align_of::<QUERY_SERVICE_CONFIGW>()`) and has `size` bytes
+        // (>= `size_of::<QUERY_SERVICE_CONFIGW>()`).
         if unsafe { QueryServiceConfigW(self.handle.raw(), config, size, &mut needed) } == 0 {
             return Err(last_error());
         }
@@ -912,21 +922,45 @@ impl Place for WindowsPlace {
     }
 }
 
-/// Copies a program into the update folder, in the place of what is there, and puts it on the disk.
+/// Copies a program into the update folder in bounded 64 KiB chunks (capped at `RELEASE_FILE_BYTES`), in the
+/// place of what is there, and puts it on the disk.
 pub(super) fn copy_program(from: &Path, updates: &WindowsStorage, name: &str) -> Result<(), StorageError> {
-    let bytes = fs::read(from).map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => StorageError::NotFound,
-        kind => StorageError::Io(kind),
-    })?;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let mut src = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(from)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => StorageError::NotFound,
+            kind => StorageError::Io(kind),
+        })?;
+    let meta = src.metadata().map_err(|error| StorageError::Io(error.kind()))?;
+    if !meta.is_file() || meta.len() > RELEASE_FILE_BYTES {
+        return Err(StorageError::Io(std::io::ErrorKind::InvalidData));
+    }
     match updates.remove_file(name) {
         Ok(()) | Err(StorageError::NotFound) => {}
         Err(error) => return Err(error),
     }
     let written = updates.create_temp(name).and_then(|mut file| {
-        let mut rest = bytes.as_slice();
-        while !rest.is_empty() {
-            let count = file.write_chunk(rest)?;
-            rest = rest.get(count..).filter(|_| count > 0).ok_or(StorageError::Io(std::io::ErrorKind::WriteZero))?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let read_n = src.read(&mut buf).map_err(|error| StorageError::Io(error.kind()))?;
+            if read_n == 0 {
+                break;
+            }
+            total = total.saturating_add(u64::try_from(read_n).unwrap_or(u64::MAX));
+            if total > RELEASE_FILE_BYTES {
+                return Err(StorageError::Io(std::io::ErrorKind::InvalidData));
+            }
+            let mut rest = &buf[..read_n];
+            while !rest.is_empty() {
+                let count = file.write_chunk(rest)?;
+                rest =
+                    rest.get(count..).filter(|_| count > 0).ok_or(StorageError::Io(std::io::ErrorKind::WriteZero))?;
+            }
         }
         file.sync_data()
     });
@@ -1062,11 +1096,11 @@ impl EarlyPlace for WindowsEarlyPlace<'_> {
 
 /// If `service_name` currently points at `ownrmm-agent.rollback.exe` inside `canonical_program`'s folder, retargets
 /// SCM back to `canonical_program` (`ownrmm-agent.exe`) before starting the service (`PK-18` item 3, `PK-26`).
-/// Returns `false` if SCM points at the rollback copy and retargeting fails so a barred candidate is never started.
+/// Fails closed (`false`) if SCM config cannot be read or if retargeting fails so a barred candidate is never started.
 fn ensure_agent_not_on_rollback(service_name: &str, canonical_program: &Path) -> bool {
-    let Some(canonical_str) = canonical_program.to_str() else { return true };
-    let Ok(service) = open_service(service_name, SERVICE_QUERY_CONFIG) else { return true };
-    let Ok((line, _)) = service.config() else { return true };
+    let Some(canonical_str) = canonical_program.to_str() else { return false };
+    let Ok(service) = open_service(service_name, SERVICE_QUERY_CONFIG) else { return false };
+    let Ok((line, _)) = service.config() else { return false };
     let on_rollback = classify_service_command(&line, canonical_str, true)
         .is_some_and(|target| target.kind == ServiceProgramKind::Rollback);
     if !on_rollback {

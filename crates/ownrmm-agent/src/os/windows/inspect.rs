@@ -128,9 +128,9 @@ fn collect_tcp4_listeners(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyErr
     if size == 0 {
         return Ok(());
     }
-    let mut buf = vec![0u8; (size as usize).saturating_add(64)];
-    let mut actual_size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-    // SAFETY: `buf` is sized to hold the table returned by `GetExtendedTcpTable`.
+    let mut buf = vec![0u64; (size as usize).saturating_add(64).div_ceil(std::mem::size_of::<u64>())];
+    let mut actual_size = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(u32::MAX);
+    // SAFETY: `buf` is 8-byte aligned and sized to hold the table returned by `GetExtendedTcpTable`.
     let rc = unsafe {
         GetExtendedTcpTable(
             buf.as_mut_ptr().cast::<c_void>(),
@@ -142,9 +142,9 @@ fn collect_tcp4_listeners(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyErr
         )
     };
     if rc == ERROR_INSUFFICIENT_BUFFER {
-        buf.resize((actual_size as usize).saturating_add(256), 0);
-        actual_size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        // SAFETY: resized buffer meets `actual_size`.
+        buf.resize((actual_size as usize).saturating_add(256).div_ceil(std::mem::size_of::<u64>()), 0);
+        actual_size = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(u32::MAX);
+        // SAFETY: resized 8-byte-aligned buffer meets `actual_size`.
         let rc2 = unsafe {
             GetExtendedTcpTable(
                 buf.as_mut_ptr().cast::<c_void>(),
@@ -161,18 +161,25 @@ fn collect_tcp4_listeners(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyErr
     } else if rc != NO_ERROR {
         return Err(map_win32_error(rc));
     }
-    if buf.len() < std::mem::size_of::<u32>() {
+    let buf_bytes = buf.len().saturating_mul(std::mem::size_of::<u64>());
+    if buf_bytes < std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
         return Ok(());
     }
-    // SAFETY: `buf` starts with `MIB_TCPTABLE_OWNER_PID` (`dwNumEntries` followed by `dwNumEntries` rows).
+    // SAFETY: `buf` is 8-byte aligned (>= `align_of::<MIB_TCPTABLE_OWNER_PID>()`) and starts with
+    // `MIB_TCPTABLE_OWNER_PID` (`dwNumEntries` followed by `dwNumEntries` rows).
     let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
     let count = unsafe { (*table_ptr).dwNumEntries as usize };
     let rows_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-    let max_fit = buf.len().saturating_sub(rows_offset) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let max_fit = buf_bytes.saturating_sub(rows_offset) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
     let safe_count = count.min(max_fit);
-    // SAFETY: `safe_count` rows fit completely within `buf`.
-    let rows =
-        unsafe { std::slice::from_raw_parts(buf.as_ptr().add(rows_offset).cast::<MIB_TCPROW_OWNER_PID>(), safe_count) };
+    // SAFETY: `buf` is 8-byte aligned and `rows_offset` preserves `align_of::<MIB_TCPROW_OWNER_PID>()`;
+    // `safe_count` rows fit completely within `buf_bytes`.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            buf.as_ptr().cast::<u8>().add(rows_offset).cast::<MIB_TCPROW_OWNER_PID>(),
+            safe_count,
+        )
+    };
     for row in rows {
         if row.dwOwningPid == pid {
             out.push(port_from_network_u32(row.dwLocalPort));
@@ -190,9 +197,9 @@ fn collect_tcp6_listeners(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyErr
     if size == 0 {
         return Ok(());
     }
-    let mut buf = vec![0u8; (size as usize).saturating_add(64)];
-    let mut actual_size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-    // SAFETY: `buf` holds `MIB_TCP6TABLE_OWNER_PID`.
+    let mut buf = vec![0u64; (size as usize).saturating_add(64).div_ceil(std::mem::size_of::<u64>())];
+    let mut actual_size = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(u32::MAX);
+    // SAFETY: `buf` is 8-byte aligned and holds `MIB_TCP6TABLE_OWNER_PID`.
     let rc = unsafe {
         GetExtendedTcpTable(
             buf.as_mut_ptr().cast::<c_void>(),
@@ -208,9 +215,9 @@ fn collect_tcp6_listeners(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyErr
         return Ok(());
     }
     if rc == ERROR_INSUFFICIENT_BUFFER {
-        buf.resize((actual_size as usize).saturating_add(256), 0);
-        actual_size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        // SAFETY: resized buffer meets `actual_size`.
+        buf.resize((actual_size as usize).saturating_add(256).div_ceil(std::mem::size_of::<u64>()), 0);
+        actual_size = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(u32::MAX);
+        // SAFETY: resized 8-byte-aligned buffer meets `actual_size`.
         let rc2 = unsafe {
             GetExtendedTcpTable(
                 buf.as_mut_ptr().cast::<c_void>(),
@@ -225,18 +232,22 @@ fn collect_tcp6_listeners(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyErr
             return Err(map_win32_error(rc2));
         }
     }
-    if buf.len() < std::mem::size_of::<u32>() {
+    let buf_bytes = buf.len().saturating_mul(std::mem::size_of::<u64>());
+    if buf_bytes < std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() {
         return Ok(());
     }
-    // SAFETY: `buf` starts with `MIB_TCP6TABLE_OWNER_PID`.
+    // SAFETY: `buf` is 8-byte aligned and starts with `MIB_TCP6TABLE_OWNER_PID`.
     let table_ptr = buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
     let count = unsafe { (*table_ptr).dwNumEntries as usize };
     let rows_offset = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
-    let max_fit = buf.len().saturating_sub(rows_offset) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+    let max_fit = buf_bytes.saturating_sub(rows_offset) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
     let safe_count = count.min(max_fit);
-    // SAFETY: `safe_count` rows fit within `buf`.
+    // SAFETY: `safe_count` properly aligned rows fit within `buf_bytes`.
     let rows = unsafe {
-        std::slice::from_raw_parts(buf.as_ptr().add(rows_offset).cast::<MIB_TCP6ROW_OWNER_PID>(), safe_count)
+        std::slice::from_raw_parts(
+            buf.as_ptr().cast::<u8>().add(rows_offset).cast::<MIB_TCP6ROW_OWNER_PID>(),
+            safe_count,
+        )
     };
     for row in rows {
         if row.dwOwningPid == pid {
@@ -253,9 +264,9 @@ fn collect_udp4_bound(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyError> 
     if size == 0 {
         return Ok(());
     }
-    let mut buf = vec![0u8; (size as usize).saturating_add(64)];
-    let mut actual_size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-    // SAFETY: `buf` holds `MIB_UDPTABLE_OWNER_PID`.
+    let mut buf = vec![0u64; (size as usize).saturating_add(64).div_ceil(std::mem::size_of::<u64>())];
+    let mut actual_size = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(u32::MAX);
+    // SAFETY: `buf` is 8-byte aligned and holds `MIB_UDPTABLE_OWNER_PID`.
     let rc = unsafe {
         GetExtendedUdpTable(
             buf.as_mut_ptr().cast::<c_void>(),
@@ -267,9 +278,9 @@ fn collect_udp4_bound(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyError> 
         )
     };
     if rc == ERROR_INSUFFICIENT_BUFFER {
-        buf.resize((actual_size as usize).saturating_add(256), 0);
-        actual_size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        // SAFETY: resized buffer meets `actual_size`.
+        buf.resize((actual_size as usize).saturating_add(256).div_ceil(std::mem::size_of::<u64>()), 0);
+        actual_size = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(u32::MAX);
+        // SAFETY: resized 8-byte-aligned buffer meets `actual_size`.
         let rc2 = unsafe {
             GetExtendedUdpTable(
                 buf.as_mut_ptr().cast::<c_void>(),
@@ -286,18 +297,23 @@ fn collect_udp4_bound(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyError> 
     } else if rc != NO_ERROR {
         return Err(map_win32_error(rc));
     }
-    if buf.len() < std::mem::size_of::<u32>() {
+    let buf_bytes = buf.len().saturating_mul(std::mem::size_of::<u64>());
+    if buf_bytes < std::mem::size_of::<MIB_UDPTABLE_OWNER_PID>() {
         return Ok(());
     }
-    // SAFETY: `buf` starts with `MIB_UDPTABLE_OWNER_PID`.
+    // SAFETY: `buf` is 8-byte aligned and starts with `MIB_UDPTABLE_OWNER_PID`.
     let table_ptr = buf.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>();
     let count = unsafe { (*table_ptr).dwNumEntries as usize };
     let rows_offset = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
-    let max_fit = buf.len().saturating_sub(rows_offset) / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+    let max_fit = buf_bytes.saturating_sub(rows_offset) / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
     let safe_count = count.min(max_fit);
-    // SAFETY: `safe_count` rows fit within `buf`.
-    let rows =
-        unsafe { std::slice::from_raw_parts(buf.as_ptr().add(rows_offset).cast::<MIB_UDPROW_OWNER_PID>(), safe_count) };
+    // SAFETY: `safe_count` properly aligned rows fit within `buf_bytes`.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            buf.as_ptr().cast::<u8>().add(rows_offset).cast::<MIB_UDPROW_OWNER_PID>(),
+            safe_count,
+        )
+    };
     for row in rows {
         if row.dwOwningPid == pid {
             out.push(port_from_network_u32(row.dwLocalPort));
@@ -313,9 +329,9 @@ fn collect_udp6_bound(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyError> 
     if size == 0 {
         return Ok(());
     }
-    let mut buf = vec![0u8; (size as usize).saturating_add(64)];
-    let mut actual_size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-    // SAFETY: `buf` holds `MIB_UDP6TABLE_OWNER_PID`.
+    let mut buf = vec![0u64; (size as usize).saturating_add(64).div_ceil(std::mem::size_of::<u64>())];
+    let mut actual_size = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(u32::MAX);
+    // SAFETY: `buf` is 8-byte aligned and holds `MIB_UDP6TABLE_OWNER_PID`.
     let rc = unsafe {
         GetExtendedUdpTable(
             buf.as_mut_ptr().cast::<c_void>(),
@@ -330,9 +346,9 @@ fn collect_udp6_bound(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyError> 
         return Ok(());
     }
     if rc == ERROR_INSUFFICIENT_BUFFER {
-        buf.resize((actual_size as usize).saturating_add(256), 0);
-        actual_size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        // SAFETY: resized buffer meets `actual_size`.
+        buf.resize((actual_size as usize).saturating_add(256).div_ceil(std::mem::size_of::<u64>()), 0);
+        actual_size = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(u32::MAX);
+        // SAFETY: resized 8-byte-aligned buffer meets `actual_size`.
         let rc2 = unsafe {
             GetExtendedUdpTable(
                 buf.as_mut_ptr().cast::<c_void>(),
@@ -347,18 +363,22 @@ fn collect_udp6_bound(pid: u32, out: &mut Vec<u16>) -> Result<(), CustodyError> 
             return Err(map_win32_error(rc2));
         }
     }
-    if buf.len() < std::mem::size_of::<u32>() {
+    let buf_bytes = buf.len().saturating_mul(std::mem::size_of::<u64>());
+    if buf_bytes < std::mem::size_of::<MIB_UDP6TABLE_OWNER_PID>() {
         return Ok(());
     }
-    // SAFETY: `buf` starts with `MIB_UDP6TABLE_OWNER_PID`.
+    // SAFETY: `buf` is 8-byte aligned and starts with `MIB_UDP6TABLE_OWNER_PID`.
     let table_ptr = buf.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>();
     let count = unsafe { (*table_ptr).dwNumEntries as usize };
     let rows_offset = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
-    let max_fit = buf.len().saturating_sub(rows_offset) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+    let max_fit = buf_bytes.saturating_sub(rows_offset) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
     let safe_count = count.min(max_fit);
-    // SAFETY: `safe_count` rows fit within `buf`.
+    // SAFETY: `safe_count` properly aligned rows fit within `buf_bytes`.
     let rows = unsafe {
-        std::slice::from_raw_parts(buf.as_ptr().add(rows_offset).cast::<MIB_UDP6ROW_OWNER_PID>(), safe_count)
+        std::slice::from_raw_parts(
+            buf.as_ptr().cast::<u8>().add(rows_offset).cast::<MIB_UDP6ROW_OWNER_PID>(),
+            safe_count,
+        )
     };
     for row in rows {
         if row.dwOwningPid == pid {

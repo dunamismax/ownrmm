@@ -2205,3 +2205,66 @@ fn f553_pr_64_ws_resumes_partial_pong_write_and_flush_without_corruption() {
         assert_eq!(cursor.position() as usize, cursor.get_ref().len());
     }
 }
+
+#[test]
+fn tm_10_ws_stream_caps_inbound_ping_flood_with_4429() {
+    use crate::ws::DeadlineIo;
+
+    struct FloodIo {
+        incoming: Vec<u8>,
+        read_pos: usize,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+    impl Read for FloodIo {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.read_pos >= self.incoming.len() {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "eof"));
+            }
+            let take = buf.len().min(self.incoming.len() - self.read_pos);
+            buf[..take].copy_from_slice(&self.incoming[self.read_pos..self.read_pos + take]);
+            self.read_pos += take;
+            Ok(take)
+        }
+    }
+    impl Write for FloodIo {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl DeadlineIo for FloodIo {
+        fn set_io_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut flood = Vec::new();
+    for i in 0u16..200 {
+        write_server_ws_frame(&mut flood, true, 0x9, false, 0, &i.to_be_bytes());
+    }
+    write_server_ws_frame(&mut flood, true, 0x1, false, 0, b"never-reached");
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let io = FloodIo { incoming: flood, read_pos: 0, written: Arc::clone(&written) };
+    let mut ws = WsStream::new(io, Vec::new(), 65_536, 65_536);
+    let res = ws.recv_until(Some(Instant::now() + Duration::from_secs(5)), &OsRandom);
+    assert_eq!(res, Err(WsError::RateLimited), "TM-10: WsStream must reject inbound Ping flood with RateLimited");
+    let buf = written.lock().expect("lock").clone();
+    let mut cursor = io::Cursor::new(buf);
+    let mut saw_close_4429 = false;
+    let mut pong_count = 0usize;
+    while (cursor.position() as usize) < cursor.get_ref().len() {
+        let (op, payload) = read_client_ws_frame(&mut cursor).expect("client frame");
+        match op {
+            0xA => pong_count += 1,
+            0x8 if payload.len() >= 2 && u16::from_be_bytes([payload[0], payload[1]]) == 4429 => {
+                saw_close_4429 = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_close_4429, "TM-10: Ping flood must send Close 4429 (echoed {pong_count} pongs)");
+    assert!(pong_count < 200, "TM-10: must stop answering pings well before 200, answered {pong_count}");
+}

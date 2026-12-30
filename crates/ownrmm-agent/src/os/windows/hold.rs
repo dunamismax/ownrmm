@@ -6,10 +6,9 @@
 
 #![expect(unsafe_code, reason = "Win32 Registry FFI wrappers live exclusively under crates/ownrmm-agent/src/os/")]
 
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::Read;
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::FromRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Mutex, PoisonError, mpsc};
@@ -19,11 +18,12 @@ use ownrmm_agent_core::patch::{
     GroupPolicyValue, HeldValue, HoldFault, HoldOrder, HoldStore, RawHold, RawPolicyValue, Wrote, carry_out,
     remove_for_good,
 };
+use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_FOR_BACKUP_INTENT;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::NetManagement::{
     NetApiBufferFree, NetGetJoinInformation, NetSetupDomainName, NetSetupUnjoined, NetSetupWorkgroupName,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, READ_CONTROL};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD, RegDeleteValueW, RegOpenKeyExW,
 };
@@ -31,6 +31,10 @@ use windows_sys::core::GUID;
 
 use super::super::hold_net::{
     TASK_FOLDER, TASK_PATH, is_the_systems, policy_file_says, runs_as_system, task_time, task_xml,
+};
+use super::acl::{
+    RelativeOpenError, handle_is_directory, handle_is_reparse_point, open_user_file_no_follow,
+    open_user_path_metadata_no_follow,
 };
 use super::backup::is_the_machines;
 use super::handle::to_wide_null;
@@ -210,18 +214,54 @@ fn policy_files() -> Result<[PathBuf; 2], HoldFault> {
     Ok([Path::new(&data).join("ntuser.pol"), Path::new(&system).join(r"GroupPolicy\Machine\Registry.pol")])
 }
 
-/// What this policy file says of the value. Every user can make a file in `C:\ProgramData`, so one that is not the
-/// machine's own says nothing.
+/// What this policy file says of the value. Every user can make a file, directory, symlink, or oplocked
+/// obstruction in `C:\ProgramData`, so anything that is not a machine-owned regular policy file says nothing
+/// without blocking `ownrmm-wua` or failing the Windows Update hold (`WU-16`, `WU-166`, `TM-39`, `TM-40`).
 fn file_says(path: &Path, which: HeldValue) -> Result<Option<GroupPolicyValue>, HoldFault> {
-    // A link is opened itself, and is nobody's policy.
-    let file = match OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let (Some(parent), Some(file_name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err(HoldFault);
+    };
+    let handle = match open_user_file_no_follow(
+        parent,
+        &[],
+        file_name,
+        FILE_READ_DATA | READ_CONTROL,
+        FILE_OPEN_FOR_BACKUP_INTENT,
+    ) {
+        Ok(handle) => handle,
+        Err(RelativeOpenError::NotFound) => return Ok(None),
+        Err(
+            RelativeOpenError::ReparsePoint
+            | RelativeOpenError::Hardlinked
+            | RelativeOpenError::NotRegularFile
+            | RelativeOpenError::Oplocked
+            | RelativeOpenError::AccessDenied
+            | RelativeOpenError::SharingViolation,
+        ) => {
+            // Inspect metadata without triggering oplock breaks: if the path is missing, a directory, a reparse
+            // point, or not owned by SYSTEM/Administrators, it is a user-controlled obstruction rather than a
+            // machine Group Policy file and says nothing.
+            let meta = match open_user_path_metadata_no_follow(parent, file_name) {
+                Ok(meta) => meta,
+                Err(RelativeOpenError::NotFound) => return Ok(None),
+                Err(_) => return Err(HoldFault),
+            };
+            if !is_the_machines(meta.raw())
+                || handle_is_reparse_point(meta.raw()).unwrap_or(true)
+                || handle_is_directory(meta.raw()).unwrap_or(true)
+            {
+                return Ok(None);
+            }
+            return Err(HoldFault);
+        }
         Err(_) => return Err(HoldFault),
     };
-    if !is_the_machines(file.as_raw_handle()) {
+    if !is_the_machines(handle.raw()) {
         return Ok(None);
     }
+    // SAFETY: `handle` is an owned, valid Win32 file handle; transferring ownership to `std::fs::File` closes it
+    // cleanly on drop.
+    let file = unsafe { File::from_raw_handle(handle.into_raw()) };
     let mut bytes = Vec::new();
     file.take(MAX_POLICY_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(failed)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_POLICY_FILE_BYTES {
@@ -501,5 +541,20 @@ mod tests {
         for which in HeldValue::ALL {
             assert!(WindowsHoldStore.group_policy(which).is_ok());
         }
+    }
+
+    #[test]
+    fn wu_16_wu_166_tm_39_file_says_ignores_directory_obstruction_instead_of_hold_fault() {
+        let base = std::env::temp_dir().join(format!("ownrmm-hold-test-{}", std::process::id()));
+        let dir_pol = base.join("ntuser.pol");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_pol).expect("create directory obstructing ntuser.pol");
+        let res = file_says(&dir_pol, HeldValue::AuOptions);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            res,
+            Ok(None),
+            "WU-16/WU-166: directory planted at ntuser.pol must return Ok(None), never HoldFault"
+        );
     }
 }

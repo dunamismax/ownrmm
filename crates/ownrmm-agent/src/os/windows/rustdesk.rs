@@ -90,11 +90,17 @@ fn config(service: &OwnedScHandle) -> Option<(String, String)> {
     let mut needed = 0;
     // SAFETY: asks only for the size.
     unsafe { QueryServiceConfigW(service.raw(), ptr::null_mut(), 0, &mut needed) };
+    let min_words = size_of::<QUERY_SERVICE_CONFIGW>().div_ceil(size_of::<u64>());
     // Windows names 8 KiB as the most.
-    let mut buffer = vec![0_u64; (needed.min(8 * 1024) as usize).div_ceil(8).max(1)];
+    let mut buffer = vec![0_u64; (needed.min(8 * 1024) as usize).div_ceil(size_of::<u64>()).max(min_words)];
+    let buf_bytes = buffer.len().saturating_mul(size_of::<u64>());
+    if buf_bytes < size_of::<QUERY_SERVICE_CONFIGW>() {
+        return None;
+    }
     let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-    let size = u32::try_from(buffer.len() * 8).ok()?;
-    // SAFETY: `buffer` is aligned for the structure and has `size` bytes.
+    let size = u32::try_from(buf_bytes).ok()?;
+    // SAFETY: `buffer` is 8-byte aligned (>= `align_of::<QUERY_SERVICE_CONFIGW>()`) and has `size` bytes
+    // (>= `size_of::<QUERY_SERVICE_CONFIGW>()`).
     if unsafe { QueryServiceConfigW(service.raw(), config, size, &mut needed) } == 0 {
         return None;
     }

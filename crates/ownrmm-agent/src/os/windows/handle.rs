@@ -115,6 +115,14 @@ impl OwnedHandle {
     pub fn raw(&self) -> HANDLE {
         self.0
     }
+
+    /// Consumes `self` and returns the raw Win32 handle without closing it (transfers ownership to caller).
+    #[must_use]
+    pub fn into_raw(mut self) -> HANDLE {
+        let raw = self.0;
+        self.0 = ptr::null_mut();
+        raw
+    }
 }
 
 impl Drop for OwnedHandle {

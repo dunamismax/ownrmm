@@ -53,6 +53,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
+use super::acl::{AclPolicy, is_shared_windows_root, verify_path_custody};
 use super::deleting;
 use super::dpapi::WindowsDpapiKeyCustody;
 use super::handle::{OwnedHandle, path_to_wide_null, to_wide_null};
@@ -461,6 +462,11 @@ impl WindowsUpdates {
     /// For the service whose program lies here. It is read once, when the agent starts.
     pub(super) fn new(program: PathBuf, state_dir: PathBuf, service: String, version: Version) -> Option<Self> {
         let folder = update_folder(&program)?;
+        // `PK-9`, `TM-39`, `TM-40`: refuse self-update if the sibling update folder would sit directly under a
+        // shared OS root (`C:\`, `C:\ProgramData`) where standard users can pre-create directories.
+        if folder.parent().is_none_or(is_shared_windows_root) {
+            return None;
+        }
         let mut own = Hashed::Unreadable;
         // A scanner may have it open for a moment.
         can_read_within(|| {
@@ -610,6 +616,9 @@ impl UpdateBackend for WindowsUpdates {
         let windows = Path::new(&system).parent().map(Path::to_path_buf).unwrap_or_default();
         // Fixed arguments, nothing from the server, and no environment but what Windows itself needs.
         let exe = self.folder.join(CANDIDATE_FILE);
+        // `PK-9`, `TM-39`: re-verify candidate binary custody immediately before spawning as `SYSTEM`.
+        verify_path_custody(&exe, AclPolicy::ProtectedState, true)
+            .map_err(|error| io::Error::other(error.to_string()))?;
         let args = [OsStr::new("update-check"), OsStr::new("--state-dir"), self.state_dir.as_os_str()];
         self.checking = Some(Checking::spawn(&exe, &args, Path::new(&system), &windows)?);
         Ok(())

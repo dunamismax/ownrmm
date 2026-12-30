@@ -17,25 +17,21 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::mem::size_of;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use ownrmm_proto::inventory::ObservationStatus;
 use ownrmm_proto::remote_access::{
     ObservedProcesses, ObservedRustDeskState, RUSTDESK_TOML_MAX_BYTES, RustDeskConfigSource,
 };
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, GENERIC_READ, GetLastError, HANDLE};
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_TYPE_DISK, GetFileSizeEx, GetFileType, GetFinalPathNameByHandleW, ReadFile,
-};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, GetLastError};
+use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, GetFileSizeEx, ReadFile};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 
-use super::acl::{
-    CustodyError, handle_is_delete_pending, handle_is_directory, handle_is_reparse_point, open_no_follow,
-};
+use super::acl::{RelativeOpenError, open_user_file_no_follow};
 use super::handle::OwnedHandle;
 use super::registry::{RegReadError, enum_hklm_subkeys_checked, read_hklm_string};
 use super::rustdesk_ask::IdOfRustDesk;
@@ -141,151 +137,38 @@ pub(super) fn windows_directory() -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&wide[..len2])))
 }
 
-fn get_final_path_name(handle: HANDLE) -> Option<String> {
-    let mut buf = vec![0u16; 512];
-    // SAFETY: `handle` is an open Win32 file/directory handle; 0 == FILE_NAME_NORMALIZED | VOLUME_NAME_DOS.
-    let len =
-        unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), u32::try_from(buf.len()).unwrap_or(512), 0) };
-    if len == 0 {
-        return None;
-    }
-    let final_len = if (len as usize) >= buf.len() {
-        let needed = (len as usize).saturating_add(1);
-        if needed > 8_192 {
-            return None;
-        }
-        buf.resize(needed, 0);
-        // SAFETY: `buf` now has capacity `needed`.
-        let len2 =
-            unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), u32::try_from(buf.len()).unwrap_or(0), 0) };
-        if len2 == 0 || (len2 as usize) >= buf.len() {
-            return None;
-        }
-        len2 as usize
-    } else {
-        len as usize
-    };
-    Some(String::from_utf16_lossy(&buf[..final_len]))
-}
-
-fn map_open_err(err: CustodyError) -> RustDeskFileRead {
+fn map_relative_open_err(err: RelativeOpenError) -> RustDeskFileRead {
     match err {
-        CustodyError::NotFound => RustDeskFileRead::NotFound,
-        CustodyError::ReparsePoint
-        | CustodyError::PermissionDenied
-        | CustodyError::InvalidPath
-        | CustodyError::DeletePending
-        | CustodyError::SharingViolation
-        | CustodyError::InvalidAcl(_)
-        | CustodyError::WritableNonAdminAncestor
-        | CustodyError::Win32(_) => RustDeskFileRead::Unreadable,
+        RelativeOpenError::NotFound => RustDeskFileRead::NotFound,
+        RelativeOpenError::ReparsePoint
+        | RelativeOpenError::Oplocked
+        | RelativeOpenError::AccessDenied
+        | RelativeOpenError::SharingViolation
+        | RelativeOpenError::NotRegularFile
+        | RelativeOpenError::Hardlinked
+        | RelativeOpenError::InvalidPath
+        | RelativeOpenError::NtStatus(_) => RustDeskFileRead::Unreadable,
     }
 }
 
-/// Safely reads `<profile_root>\AppData\Roaming\RustDesk\config\RustDesk2.toml` without following any
-/// symlink, junction, or NTFS reparse point, verifying `FILE_TYPE_DISK`, final path identity against
-/// TOCTOU swaps, and a strict `64 KiB` (`RUSTDESK_TOML_MAX_BYTES`) byte cap (`PR-190.5`, `TM-39`).
+/// Safely reads `<profile_root>\AppData\Roaming\RustDesk\config\RustDesk2.toml` component-by-component via
+/// `NtCreateFile` + `OBJECT_ATTRIBUTES.RootDirectory` with `FILE_OPEN_REPARSE_POINT`,
+/// `FILE_COMPLETE_IF_OPLOCKED`, `SecurityAnonymous` SQOS, `FILE_TYPE_DISK`, `nNumberOfLinks == 1`, and a strict
+/// `64 KiB` (`RUSTDESK_TOML_MAX_BYTES`) byte cap (`PR-190.5`, `TM-39`, `TM-40`).
 #[must_use]
 pub(crate) fn read_windows_rustdesk_config(profile_root: &Path) -> RustDeskFileRead {
-    let mut current = PathBuf::new();
-    let mut saw_prefix = false;
-    let mut saw_root = false;
-    let mut last_dir_handle: Option<OwnedHandle> = None;
-
-    // 1. Walk every component of `profile_root` without following reparse points.
-    for comp in profile_root.components() {
-        match comp {
-            Component::Prefix(prefix) => {
-                let s = prefix.as_os_str().to_string_lossy();
-                let b = s.as_bytes();
-                if b.len() != 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
-                    return RustDeskFileRead::Unreadable;
-                }
-                saw_prefix = true;
-                current.push(comp.as_os_str());
-            }
-            Component::RootDir => {
-                saw_root = true;
-                current.push(comp.as_os_str());
-                let h = match open_no_follow(&current, 0) {
-                    Ok(h) => h,
-                    Err(err) => return map_open_err(err),
-                };
-                if handle_is_reparse_point(h.raw()).unwrap_or(true) || !handle_is_directory(h.raw()).unwrap_or(false) {
-                    return RustDeskFileRead::Unreadable;
-                }
-                last_dir_handle = Some(h);
-            }
-            Component::Normal(part) => {
-                if !saw_prefix || !saw_root {
-                    return RustDeskFileRead::Unreadable;
-                }
-                current.push(part);
-                let h = match open_no_follow(&current, 0) {
-                    Ok(h) => h,
-                    Err(err) => return map_open_err(err),
-                };
-                if handle_is_reparse_point(h.raw()).unwrap_or(true)
-                    || !handle_is_directory(h.raw()).unwrap_or(false)
-                    || handle_is_delete_pending(h.raw()).unwrap_or(true)
-                {
-                    return RustDeskFileRead::Unreadable;
-                }
-                last_dir_handle = Some(h);
-            }
-            Component::CurDir | Component::ParentDir => return RustDeskFileRead::Unreadable,
-        }
-    }
-
-    // 2. Walk `AppData\Roaming\RustDesk\config` without following reparse points.
-    for seg in RUSTDESK_CONFIG_DIR_SEGMENTS {
-        current.push(seg);
-        let h = match open_no_follow(&current, 0) {
-            Ok(h) => h,
-            Err(err) => return map_open_err(err),
-        };
-        if handle_is_reparse_point(h.raw()).unwrap_or(true)
-            || !handle_is_directory(h.raw()).unwrap_or(false)
-            || handle_is_delete_pending(h.raw()).unwrap_or(true)
-        {
-            return RustDeskFileRead::Unreadable;
-        }
-        last_dir_handle = Some(h);
-    }
-
-    let Some(dir_handle) = last_dir_handle else {
-        return RustDeskFileRead::Unreadable;
-    };
-    let Some(final_dir) = get_final_path_name(dir_handle.raw()) else {
-        return RustDeskFileRead::Unreadable;
-    };
-
-    // 3. Open `RustDesk2.toml` with `FILE_FLAG_OPEN_REPARSE_POINT` and verify handle identity and type.
-    let file_path = current.join(RUSTDESK_CONFIG_FILE_NAME);
-    let file_handle = match open_no_follow(&file_path, GENERIC_READ) {
+    let file_handle = match open_user_file_no_follow(
+        profile_root,
+        RUSTDESK_CONFIG_DIR_SEGMENTS,
+        RUSTDESK_CONFIG_FILE_NAME,
+        FILE_READ_DATA,
+        0,
+    ) {
         Ok(h) => h,
-        Err(err) => return map_open_err(err),
+        Err(err) => return map_relative_open_err(err),
     };
 
-    // SAFETY: `file_handle` is a valid opened Win32 handle.
-    if unsafe { GetFileType(file_handle.raw()) } != FILE_TYPE_DISK {
-        return RustDeskFileRead::Unreadable;
-    }
-    if handle_is_reparse_point(file_handle.raw()).unwrap_or(true)
-        || handle_is_directory(file_handle.raw()).unwrap_or(true)
-        || handle_is_delete_pending(file_handle.raw()).unwrap_or(true)
-    {
-        return RustDeskFileRead::Unreadable;
-    }
-    let Some(final_file) = get_final_path_name(file_handle.raw()) else {
-        return RustDeskFileRead::Unreadable;
-    };
-    let expected_file = format!("{}\\{RUSTDESK_CONFIG_FILE_NAME}", final_dir.trim_end_matches('\\'));
-    if !final_file.eq_ignore_ascii_case(&expected_file) {
-        return RustDeskFileRead::Unreadable;
-    }
-
-    // 4. Enforce `64 KiB` (`RUSTDESK_TOML_MAX_BYTES`) cap via both `GetFileSizeEx` and bounded `ReadFile`.
+    // Enforce `64 KiB` (`RUSTDESK_TOML_MAX_BYTES`) cap via both `GetFileSizeEx` and bounded `ReadFile`.
     let mut raw_size: i64 = 0;
     // SAFETY: `file_handle` is a valid disk file handle; `raw_size` receives the 64-bit byte length.
     if unsafe { GetFileSizeEx(file_handle.raw(), &mut raw_size) } == 0 || raw_size < 0 {

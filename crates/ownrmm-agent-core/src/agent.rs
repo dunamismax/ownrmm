@@ -1034,6 +1034,43 @@ pub struct AgentLoop<H = JobEngine> {
     next_connection_id: u64,
 }
 
+/// Sustained server-to-agent frame rate (`docs/spec/protocol.md §16`, `TM-10`).
+const SERVER_TO_AGENT_FRAMES_PER_SECOND: u64 = 50;
+
+/// Burst server-to-agent frames allowed before closing `4429` (`docs/spec/protocol.md §16`, `TM-10`).
+const SERVER_TO_AGENT_FRAMES_BURST: u64 = 128;
+
+/// Deterministic monotonic token bucket enforcing `protocol.md §16` server-to-agent frame limits (`TM-10`).
+#[derive(Debug)]
+struct InboundFrameRateLimiter {
+    tokens_milli: u64,
+    capacity_milli: u64,
+    rate_per_sec: u64,
+    last_mono_ms: u64,
+}
+
+impl InboundFrameRateLimiter {
+    const fn new(rate_per_sec: u64, burst: u64, now_mono_ms: u64) -> Self {
+        let capacity_milli = burst.saturating_mul(1_000);
+        Self { tokens_milli: capacity_milli, capacity_milli, rate_per_sec, last_mono_ms: now_mono_ms }
+    }
+
+    fn admit(&mut self, now_mono_ms: u64) -> bool {
+        let elapsed_ms = now_mono_ms.saturating_sub(self.last_mono_ms);
+        if elapsed_ms > 0 {
+            self.last_mono_ms = now_mono_ms;
+            let refill = elapsed_ms.saturating_mul(self.rate_per_sec);
+            self.tokens_milli = self.tokens_milli.saturating_add(refill).min(self.capacity_milli);
+        }
+        if self.tokens_milli >= 1_000 {
+            self.tokens_milli -= 1_000;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// What the server sent to be stored while an update may still go back: of each the newest, unanswered (`UP-19`). The server
 /// sends all of it again on the next connection, because nothing was acknowledged.
 #[derive(Debug, Default)]
@@ -1154,12 +1191,13 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             config.inventory_collect_interval_ms,
             config.inventory_full_refresh_interval_ms,
         );
-        let policy_engine = PolicyEnforcementEngine::new(
+        let mut policy_engine = PolicyEnforcementEngine::new(
             mono_now,
             config.policy_startup_grace_ms,
             config.enforce_interval_ms,
             report.policy_corrupt,
         );
+        policy_engine.set_floor_active(trust.floor().is_some());
         let patch_engine = PatchEngine::open(driver);
         let restart = RestartEngine::open(patch_engine.restart_notes(), driver.mono_clock().now_ms());
         // `WU-31`: an install of an earlier process may still run, and no script starts beside it.
@@ -1308,10 +1346,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.patch_engine.holds_machine() || self.updates.holds_work() || self.restart.holds_machine()
     }
 
-    /// Whether a remote uninstall waits: for the machine (`WU-39`), or for a policy cycle, which writes no more from now on
-    /// (`RT-51`).
+    /// Whether a remote uninstall waits: for the machine (`WU-39`), for an update on probation/checking (`UP-19`,
+    /// `SI-56` item 2), or for a policy cycle, which writes no more from now on (`RT-51`).
     fn uninstall_has_to_wait(&self) -> bool {
-        if self.machine_is_held() {
+        if self.machine_is_held() || self.updates.holds_trust() {
             return true;
         }
         self.policy_engine.stand_down();
@@ -1486,8 +1524,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
     }
 
-    /// Lets the rest of the agent go by what the PC trusts now (`SI-60`, `SI-62`, `SI-117`).
+    /// Lets the rest of the agent go by what the PC trusts now (`SI-60`, `SI-62`, `SI-117`, `PF-3`).
     fn follow_trust(&mut self, driver: &mut dyn AgentDriver) {
+        self.policy_engine.set_floor_active(self.trust.floor().is_some());
         if !self.pending_orphan_withdrawals.is_empty() {
             self.next_orphan_withdrawal_mono_ms = 0;
         }
@@ -1754,6 +1793,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             self.config.inventory_full_refresh_interval_ms,
         );
         self.policy_engine.reset(mono_now);
+        self.policy_engine.set_floor_active(self.trust.floor().is_some());
         self.event_log_engine.reset();
         self.remote_access_engine.reset();
         self.backup_engine.reset();
@@ -1909,9 +1949,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             return LoopStep::Shutdown;
         }
 
-        // `PF-23`, item 2: resume an interrupted signed removal recorded in `trust.cache` immediately on startup
-        // without re-verifying any signature.
-        if let Some(request_id) = self.removal_resume_pending.take()
+        // `PF-23`, item 2 & `UP-19`: resume an interrupted signed removal recorded in `trust.cache` on startup
+        // without re-verifying any signature, once no self-update is on probation or holding trust.
+        if !self.updates.holds_trust()
+            && let Some(request_id) = self.removal_resume_pending.take()
             && let Some(leave) = self.trust.removal_leave_for_resume()
         {
             driver.processes().kill_all();
@@ -2495,8 +2536,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         // `agent.uninstall_ack` in transit, immediately retry with the exact same `report_id` BEFORE sending
         // heartbeats/jobs/inventory (since an already-removed device only accepts `agent.uninstall_report`).
         // `WU-39`: while an update is being installed it waits, here and below.
+        let mut deferred_signed_uninstall: Option<(Id, Option<ownrmm_proto::sign::Envelope>, u64)> = None;
         let mut uninstall_waits =
             has_uninstall && self.pending_remote_uninstall.is_some() && self.uninstall_has_to_wait();
+        let mut inbound_frame_rate =
+            InboundFrameRateLimiter::new(SERVER_TO_AGENT_FRAMES_PER_SECOND, SERVER_TO_AGENT_FRAMES_BURST, auth_mono_ms);
         if has_uninstall
             && !uninstall_waits
             && self.pending_remote_uninstall.is_some()
@@ -2931,6 +2975,84 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
             if uninstall_waits && !self.uninstall_has_to_wait() {
                 uninstall_waits = false;
+                if let Some((request_id, statement, seq)) = deferred_signed_uninstall.take() {
+                    if !self.trust.allows_unsigned() {
+                        if self.updates.holds_trust() {
+                            driver.log().record(LogEvent::UnsignedRefused { what: "uninstall" });
+                            driver
+                                .log()
+                                .record(LogEvent::TrustRefused { what: "agent.uninstall", reason: "on_probation" });
+                            if let Some(ending) = send_rate_checked_error(
+                                opened.session.as_mut(),
+                                &opened.effective_limits,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                mono_now,
+                                seq,
+                                ErrorFrame::NOT_ALLOWED,
+                                "on_probation",
+                                driver.rng(),
+                            ) {
+                                return SessionOutcome::Ended(ending);
+                            }
+                        } else {
+                            let removal_res = with_own_identity(&self.store, driver, |own, driver| {
+                                self.trust.consume_signed_removal(
+                                    &request_id,
+                                    statement.as_ref(),
+                                    own,
+                                    driver,
+                                    &self.time_estimator,
+                                )
+                            });
+                            match removal_res {
+                                Ok(leave) => {
+                                    let report_id = match generate_report_id(driver.rng()) {
+                                        Ok(id) => id,
+                                        Err(_) => {
+                                            return SessionOutcome::Ended(ConnectionEnding::NetworkError);
+                                        }
+                                    };
+                                    self.pending_remote_uninstall = Some(PendingRemoteUninstall {
+                                        request_id,
+                                        report_id,
+                                        report_sent: false,
+                                        leave: Some(leave),
+                                    });
+                                }
+                                Err(refusal) => {
+                                    driver.log().record(LogEvent::UnsignedRefused { what: "uninstall" });
+                                    driver.log().record(LogEvent::TrustRefused {
+                                        what: "agent.uninstall",
+                                        reason: refusal.reason(),
+                                    });
+                                    if let Some(ending) = send_rate_checked_error(
+                                        opened.session.as_mut(),
+                                        &opened.effective_limits,
+                                        &mut send_seq,
+                                        &mut errors_sent,
+                                        mono_now,
+                                        seq,
+                                        ErrorFrame::NOT_ALLOWED,
+                                        refusal.reason(),
+                                        driver.rng(),
+                                    ) {
+                                        return SessionOutcome::Ended(ending);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let report_id = match generate_report_id(driver.rng()) {
+                            Ok(id) => id,
+                            Err(_) => {
+                                return SessionOutcome::Ended(ConnectionEnding::NetworkError);
+                            }
+                        };
+                        self.pending_remote_uninstall =
+                            Some(PendingRemoteUninstall { request_id, report_id, report_sent: false, leave: None });
+                    }
+                }
                 if self.pending_remote_uninstall.is_some()
                     && let Some(outcome) = self.execute_remote_uninstall_report(
                         driver,
@@ -3104,6 +3226,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         let _ = opened.session.send_close(close::TIMEOUT, "timeout", driver.rng());
                         return SessionOutcome::Ended(ConnectionEnding::Timeout);
                     }
+                    // `TM-10`, `protocol.md §16`: enforce 50/s sustained, 128 burst server-to-agent frame cap.
+                    if !inbound_frame_rate.admit(frame_mono) {
+                        let _ = opened.session.send_close(close::RATE_LIMITED, "rate limited", driver.rng());
+                        return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::RATE_LIMITED));
+                    }
                     match decode_server_frame(&bytes, &opened.effective_limits) {
                         Err(FrameError::TooLarge) => {
                             let _ = opened.session.send_close(close::TOO_LARGE, "too large", driver.rng());
@@ -3257,12 +3384,48 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                     .as_ref()
                                     .is_some_and(|existing| existing.request_id == cmd.request_id);
                                 if !self.trust.allows_unsigned() {
+                                    // `UP-19`, `SI-56` item 2, `PF-9`: refuse signed `agent.uninstall` while an
+                                    // update is on probation, restoring, checking, or handed over without writing
+                                    // `trust.cache` format 3 or persisting `removal_in_progress`.
+                                    if self.updates.holds_trust() {
+                                        driver.log().record(LogEvent::UnsignedRefused { what: "uninstall" });
+                                        driver.log().record(LogEvent::TrustRefused {
+                                            what: "agent.uninstall",
+                                            reason: "on_probation",
+                                        });
+                                        if let Some(ending) = send_rate_checked_error(
+                                            opened.session.as_mut(),
+                                            &opened.effective_limits,
+                                            &mut send_seq,
+                                            &mut errors_sent,
+                                            frame_mono,
+                                            framed.seq,
+                                            ErrorFrame::NOT_ALLOWED,
+                                            "on_probation",
+                                            driver.rng(),
+                                        ) {
+                                            return SessionOutcome::Ended(ending);
+                                        }
+                                        continue;
+                                    }
+                                    // End any open terminals before checking `uninstall_has_to_wait` (`RT-38`),
+                                    // and check `uninstall_has_to_wait()` BEFORE consuming the signed removal so
+                                    // `trust.cache` is never mutated while waiting (`PF-23`, `SI-56`).
+                                    self.terminals.end_all(driver, TerminalEnd::Stopping);
+                                    let already_consumed = existing_same
+                                        && self.pending_remote_uninstall.as_ref().is_some_and(|e| e.leave.is_some());
+                                    if self.uninstall_has_to_wait() {
+                                        if !already_consumed {
+                                            deferred_signed_uninstall =
+                                                Some((cmd.request_id, cmd.statement, framed.seq));
+                                        }
+                                        uninstall_waits = true;
+                                        continue;
+                                    }
                                     // `PR-274`, `SI-62`, `SI-117.3`: in signed-script mode, require either an
                                     // already-consumed removal retry for this `request_id` or a valid signed
                                     // `remove_agent` statement; otherwise answer `error` `not_allowed` (NEVER
                                     // `agent.uninstall_report`).
-                                    let already_consumed = existing_same
-                                        && self.pending_remote_uninstall.as_ref().is_some_and(|e| e.leave.is_some());
                                     if !already_consumed {
                                         let removal_res = with_own_identity(&self.store, driver, |own, driver| {
                                             self.trust.consume_signed_removal(
@@ -3328,12 +3491,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                         report_sent,
                                         leave,
                                     });
-                                }
-                                // It does not wait for a terminal, and ends it (`RT-38`).
-                                self.terminals.end_all(driver, TerminalEnd::Stopping);
-                                if self.uninstall_has_to_wait() {
-                                    uninstall_waits = true;
-                                    continue;
+                                    // It does not wait for a terminal, and ends it (`RT-38`).
+                                    self.terminals.end_all(driver, TerminalEnd::Stopping);
+                                    if self.uninstall_has_to_wait() {
+                                        uninstall_waits = true;
+                                        continue;
+                                    }
                                 }
                                 if let Some(outcome) = self.execute_remote_uninstall_report(
                                     driver,
