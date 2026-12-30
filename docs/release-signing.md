@@ -67,7 +67,7 @@ A test in `crates/ownrmm-proto/src/manifest.rs` (`pr_98_every_release_key_can_be
   ```
 
 - Ensure `AGENT_VERSION` in `crates/ownrmm-agent/src/main.rs` is higher than every previously signed version (leave room in the patch digit, e.g., `1.4.0` -> `1.5.0`, so `1.4.1` is free if [a release has to be repeated](#repeat-a-release)).
-- **Until `P4.7b` has landed, a release whose agent can install Windows updates goes to lab machines only.**
+- **Before `P6.4`, signed releases (such as `0.2.0` for `P4.5` self-update and rollback verification) go to lab machines only** (`P4.7b` protection-floor enforcement has landed).
 - Confirm CI passed on that exact commit and produced its Windows x64 artifacts (if CI skipped agent builds for a docs-only commit, trigger `gh workflow run ci.yml --ref main`).
 - Your Windows build PC (`lab-win11-ent`) has MSVC toolset 14.44.35207 (x64), Windows SDK 10.0.26100.0, CMake, NASM 2.16.01 and pinned Rust on `PATH`, reachable by SSH with no OwnRMM agent installed.
 
@@ -79,7 +79,7 @@ On your MacBook, pass the reviewed commit SHA and both key identifiers (`f70ebc7
 ./scripts/compare-release.sh --keys f70ebc75df3fd617,e234d5bfdb6bf3f7 <reviewed commit> <build-pc>
 ```
 
-The script builds the reviewed source independently on your Windows build PC, downloads CI's build artifacts for that same commit, compares all seven files byte-for-byte, and verifies that `ownrmm-agent.exe` trusts only your two release keys and never the development key.
+The script builds the reviewed source independently on your Windows build PC, downloads CI's build artifacts for that same commit, compares all nine files byte-for-byte, and verifies that `ownrmm-agent.exe` trusts only your two release keys and never the development key.
 
 - **`ALL THE SAME`: go on.** Note the version, program SHA-256 and list SHA-256 printed at the bottom.
 - **`SIGN NOTHING`: stop.** See [When the two builds differ](#when-the-two-builds-differ). Move `artifacts/release-<commit>` aside before trying again.
@@ -106,7 +106,9 @@ Using the verified files in `artifacts/release-<commit>/own`:
      artifacts/release-<commit>/own/Msi.cs \
      artifacts/release-<commit>/own/ownrmm-agent-x64.msi \
      artifacts/release-<commit>/own/ownrmm-agent.exe \
+     artifacts/release-<commit>/own/ownrmm-agent.THIRD-PARTY-NOTICES.txt \
      artifacts/release-<commit>/own/ownrmm-cli.exe \
+     artifacts/release-<commit>/own/ownrmm-cli.THIRD-PARTY-NOTICES.txt \
      artifacts/release-<commit>/own/write-input.ps1
    ```
 
@@ -122,7 +124,7 @@ Verify `SHA256SUMS.sig` and all file digests locally using the two lines from [d
 
 Then publish the signed artifacts (neither step needs a private key):
 
-- **To GitHub** (owner gate for tagging/publishing): the MSI, scripts, `ownrmm-cli.exe`, `SHA256SUMS` and `SHA256SUMS.sig`.
+- **To GitHub** (owner gate for tagging/publishing): the MSI, scripts, `ownrmm-cli.exe`, `ownrmm-agent.THIRD-PARTY-NOTICES.txt`, `ownrmm-cli.THIRD-PARTY-NOTICES.txt`, `SHA256SUMS` and `SHA256SUMS.sig`.
 - **To `ubuntu-vm`** (for enrolled agents, Q-176): copy `ownrmm-agent.exe` and `ownrmm-agent.exe.manifest.json` side by side and run:
 
   ```sh
