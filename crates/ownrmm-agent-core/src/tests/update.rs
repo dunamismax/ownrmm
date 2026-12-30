@@ -405,6 +405,90 @@ fn pr_151_a_pc_that_slept_through_a_change_of_keys_takes_the_way_over_the_releas
 }
 
 #[test]
+fn q_27_up_4_emergency_release_key_rotation_key_a_to_b_to_c_survives_restart_and_rollback() {
+    // Throwaway scratch keys ONLY (never production keys, D-12 / Q-9):
+    //   Key A (seed 11) -> compromised/lost
+    //   Key B (seed 12) -> surviving backup key that retires Key A and ships replacement Key C
+    //   Key C (seed 13) -> new replacement backup key compiled into 0.3.0
+    let (key_a, key_b, key_c) = (11_u8, 12_u8, 13_u8);
+    let mut pc = Pc::start(enrolled(88), Version::new(0, 1, 0), &[key_a, key_b]);
+
+    // 1. Key A is refused if it tries to retire itself (UP-4 self-retirement guard).
+    let mut self_retire = ReleaseManifest {
+        version: Version::new(0, 2, 0),
+        min_version: Version::new(0, 0, 0),
+        retired_keys: vec![key_id(key_a)],
+        ..release(2, FILE)
+    };
+    let payload = ownrmm_proto::json::encode(&self_retire, 4096).expect("json");
+    let bad_env = ownrmm_proto::sign::Envelope::seal(
+        &release_key(key_a),
+        ownrmm_proto::sign::Purpose::ReleaseManifest,
+        &key_id(key_a),
+        payload,
+    )
+    .expect("sealed");
+    assert_eq!(pc.refusal(ServerFrame::UpdateOffer(UpdateOffer { manifest: bad_env })), "retires_signer");
+    assert!(pc.record().retired_keys().is_empty());
+
+    // 2. Key B signs 0.2.0 retiring Key A (UP-4). Update record persists Key A as retired before swap.
+    self_retire.version = Version::new(0, 2, 0);
+    let mut ans_020 = answer(2);
+    ans_020.version = Version::new(0, 2, 0);
+    ans_020.release_keys = vec![key_id(key_b)];
+    pc.updates().prints = ans_020.to_bytes().ok();
+    let said = pc.session(whole_way(offer(key_b, &self_retire)));
+    assert!(said.iter().any(|s| s.state == UpdateState::Verified && s.version == Version::new(0, 2, 0)), "{said:?}");
+    assert_eq!(pc.updates().handed_over.len(), 1);
+    assert_eq!(pc.record().retired_keys(), [key_id(key_a)]);
+
+    // 3. Even if 0.2.0 rolls back and the PC restarts on 0.1.0 (which still has [Key A, Key B] compiled in),
+    //    Key A remains permanently retired in update-trust.cache and any 0.3.0 signed by Key A is REFUSED!
+    pc.remember(|record| {
+        record.end(&a_transaction(1), Version::new(0, 2, 0), Outcome::RolledBack(RollbackReason::Exited))
+    });
+    pc.set_phase(Phase::NoUpdate);
+    let mut driver = pc.driver;
+    driver.updates = Some(updates_for(&driver, 3));
+    let mut pc_after_rollback = Pc::start(driver, Version::new(0, 1, 0), &[key_a, key_b]);
+    let mut release_030 =
+        ReleaseManifest { version: Version::new(0, 3, 0), min_version: Version::new(0, 0, 0), ..release(3, FILE) };
+    assert_eq!(pc_after_rollback.refusal(offer(key_a, &release_030)), "retired_key");
+
+    // 4. Surviving Key B signs 0.3.0 (carrying [Key B, Key C] compiled in) -> ACCEPTED!
+    let mut ans_030 = answer(3);
+    ans_030.version = Version::new(0, 3, 0);
+    ans_030.release_keys = vec![key_id(key_b), key_id(key_c)];
+    pc_after_rollback.updates().prints = ans_030.to_bytes().ok();
+    let said_030 = pc_after_rollback.session(whole_way(offer(key_b, &release_030)));
+    assert!(
+        said_030.iter().any(|s| s.state == UpdateState::Verified && s.version == Version::new(0, 3, 0)),
+        "{said_030:?}"
+    );
+    pc_after_rollback.remember(|record| record.end(&a_transaction(2), Version::new(0, 3, 0), Outcome::Installed));
+    pc_after_rollback.set_phase(Phase::NoUpdate);
+
+    // 5. After upgrading to 0.3.0 ([Key B, Key C]), Key A is still refused (untrusted_key / retired_key)
+    //    and replacement Key C signs 0.4.0 -> ACCEPTED!
+    let mut driver = pc_after_rollback.driver;
+    driver.updates = Some(updates_for(&driver, 4));
+    let mut pc_on_030 = Pc::start(driver, Version::new(0, 3, 0), &[key_b, key_c]);
+    release_030.version = Version::new(0, 4, 0);
+    assert_eq!(pc_on_030.refusal(offer(key_a, &release_030)), "untrusted_key");
+
+    let mut ans_040 = answer(4);
+    ans_040.version = Version::new(0, 4, 0);
+    ans_040.release_keys = vec![key_id(key_b), key_id(key_c)];
+    pc_on_030.updates().prints = ans_040.to_bytes().ok();
+    let said_040 = pc_on_030.session(whole_way(offer(key_c, &release_030)));
+    assert!(
+        said_040.iter().any(|s| s.state == UpdateState::Verified && s.version == Version::new(0, 4, 0)),
+        "{said_040:?}"
+    );
+    assert_eq!(pc_on_030.record().retired_keys(), [key_id(key_a)]);
+}
+
+#[test]
 fn up_7_up_8_a_file_that_is_not_the_release_is_deleted_and_reported() {
     let longer = [FILE, b"x"].concat();
     let mut other = FILE.to_vec();

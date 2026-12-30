@@ -29,6 +29,7 @@ mod event_log_alerts;
 mod exports;
 mod factors;
 mod health;
+mod incident_recovery;
 mod installs;
 mod inventory;
 mod jobs_integration;

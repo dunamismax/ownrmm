@@ -162,7 +162,7 @@ The tool refuses to let a key retire itself, so a PC always retains at least one
 
 ## A key is stolen
 
-Treat a compromised MacBook, exposed key file + passphrase, or lost unencrypted copy as a stolen key. An attacker needs both the key + passphrase **and** control of the server (or DNS/TLS) to push an unauthorized update, or can independently sign a fraudulent `SHA256SUMS.sig` for new downloads ([threat model](spec/threat-model.md#6-what-remains), item 9).
+Treat a compromised MacBook, exposed key file + passphrase, or lost unencrypted copy as a stolen key. An attacker needs both the key + passphrase **and** control of the server (or DNS/TLS) to push an unauthorized update, or can independently sign a fraudulent `SHA256SUMS.sig` for new downloads ([threat model](spec/threat-model.md#6-what-remains), item 9). For the full end-to-end incident workflow and rehearsed `Q-27` rotation drill, see [docs/incident-runbook.md §7](incident-runbook.md#7-emergency-release-key-rotation-q-27).
 
 1. **Audit the server first** and pause every active rollout.
 2. Remove the stolen key from `RELEASE_PUBLIC_KEYS` and `docs/deploying.md`, leaving only the uncompromised key. Sign and ship a release **with the uncompromised key** that retires the stolen key's identifier, jumping `AGENT_VERSION` well above the previous release (e.g., `1.20.0` after `1.4.0`). Pass `--keys <good-id>` to `compare-release.sh`.

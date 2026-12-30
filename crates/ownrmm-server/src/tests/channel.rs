@@ -95,13 +95,23 @@ impl TestWsClient {
         extra_headers: &[(&str, &str)],
         pipelined_after_upgrade: &[u8],
     ) -> (Reply, Self) {
+        Self::upgrade_raw_with_mark(addr, AGENT_MARK, from, extra_headers, pipelined_after_upgrade).await
+    }
+
+    pub(super) async fn upgrade_raw_with_mark(
+        addr: SocketAddr,
+        mark: &str,
+        from: &str,
+        extra_headers: &[(&str, &str)],
+        pipelined_after_upgrade: &[u8],
+    ) -> (Reply, Self) {
         let mut stream =
             tokio::time::timeout(PATIENCE, TcpStream::connect(addr)).await.expect("connect in time").expect("connect");
         let _ = stream.set_nodelay(true);
         let mut req = format!(
             "GET /v1/agent/channel HTTP/1.1\r\n\
              host: {AGENT_ORIGIN}\r\n\
-             x-ownrmm-proxy: {AGENT_MARK}\r\n\
+             x-ownrmm-proxy: {mark}\r\n\
              x-ownrmm-client-address: {from}\r\n"
         );
         for (name, val) in extra_headers {
@@ -141,8 +151,13 @@ impl TestWsClient {
     }
 
     pub(super) async fn connect(addr: SocketAddr, from: &str, protocols: &str) -> Self {
-        let (reply, client) = Self::upgrade_raw(
+        Self::connect_with_mark(addr, AGENT_MARK, from, protocols).await
+    }
+
+    pub(super) async fn connect_with_mark(addr: SocketAddr, mark: &str, from: &str, protocols: &str) -> Self {
+        let (reply, client) = Self::upgrade_raw_with_mark(
             addr,
+            mark,
             from,
             &[
                 ("connection", "Upgrade"),

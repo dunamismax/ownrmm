@@ -1,6 +1,6 @@
 # Off-host backup restore drill (`P6.3c`)
 
-This runbook documents OwnRMM's repeatable isolated restore drill (`deploy/restore-drill.sh`, `MT-320`–`MT-323`, `TM-33`, `TM-34`, `TM-53`, `Q-17`, `Q-48`, `Q-55`, `Q-56`), the complete `threat-model.md` §6 item 12 post-backup withdrawal and loss reconciliation matrix, the `Q-17` off-host audit anchor contract for the host's nightly backup system, and the measured drill timings.
+This runbook documents OwnRMM's repeatable isolated restore drill (`deploy/restore-drill.sh`, `MT-320`–`MT-323`, `TM-33`, `TM-34`, `TM-53`, `Q-17`, `Q-48`, `Q-55`, `Q-56`), the complete `threat-model.md` §6 item 12 post-backup withdrawal and loss reconciliation matrix, the `Q-17` off-host audit anchor contract for the host's nightly backup system, and the measured drill timings. For a **compromised-server incident** (secret rotation, bulk device revocation, clean OS recovery, and `Q-27` emergency release-key rotation), follow [docs/incident-runbook.md](incident-runbook.md).
 
 > **Never run a restore drill against a live database or live state directory.** `deploy/restore-drill.sh` always allocates a fresh, disposable, loopback-only PostgreSQL 18 cluster (`UTF8`/`C`), mode-`0700` temporary state directories, and ephemeral loopback ports, and verifies post-release readiness in **`ownrmm-server serve --candidate`** mode (zero background workers, zero alert deliveries, zero sweeps, zero agent dispatch).
 
