@@ -13,7 +13,7 @@ use sqlx::postgres::PgConnection;
 use sqlx::types::Uuid;
 
 use crate::audit::AuditRecord;
-use crate::authority::{self, Held, Hold, ONE, Place};
+use crate::authority::{self, ConnectionRollbackGuard, Held, Hold, ONE, Place};
 use crate::convert;
 use crate::db::Db;
 use crate::error::{Error, ErrorKind};
@@ -557,17 +557,34 @@ impl PcRow {
 }
 
 /// The PCs of one tenant that have an agent. The connection is in that tenant's scope.
-async fn pcs_of(connection: &mut PgConnection, tenant: Uuid) -> Result<Vec<(Uuid, DeviceRing, Pc)>, Error> {
+///
+/// Only a `barred_version` matching `rollout_version` or an existing `app.agent_rollouts` row counts as a
+/// rollout-stopping bar (`SR-014`, `Q-310`), preventing an unoffered forged future bar (e.g. `65535.65535.65535`)
+/// from halting rollouts across tenants while preserving the device's own `Q-57` self-bar in `offer_release`.
+async fn pcs_of(
+    connection: &mut PgConnection,
+    tenant: Uuid,
+    rollout_version: Version,
+) -> Result<Vec<(Uuid, DeviceRing, Pc)>, Error> {
+    let version = numbers(rollout_version);
     let rows = sqlx::query_as!(
         PcRow,
         r#"SELECT d.id AS device_id, d.ring, d.agent_version AS running, d.agent_target AS target,
-                d.agent_updates AS speaks, u.barred_version AS "barred?",
+                d.agent_updates AS speaks,
+                CASE
+                    WHEN u.barred_version IS NULL THEN NULL
+                    WHEN u.barred_version = $2
+                      OR EXISTS (SELECT 1 FROM app.agent_rollouts AS ar WHERE ar.version = u.barred_version)
+                        THEN u.barred_version
+                    ELSE NULL
+                END AS "barred?",
                 CASE WHEN u.state = 'installed' AND u.reason = 'no_predecessor' THEN u.version END AS kept
          FROM app.devices AS d
          LEFT JOIN app.device_updates AS u ON u.tenant_id = d.tenant_id AND u.device_id = d.id
          WHERE d.tenant_id = $1 AND d.revoked_at IS NULL AND d.agent_removed_at IS NULL
          ORDER BY d.id"#,
         tenant,
+        &version,
     )
     .fetch_all(connection)
     .await?;
@@ -591,7 +608,7 @@ impl PlatformTx {
         for tenant in tenants {
             let tenant = convert::uuid(&tenant)?;
             set_tenant(&mut self.tx, Some(tenant)).await?;
-            for (device, ring, pc) in pcs_of(&mut self.tx, tenant).await? {
+            for (device, ring, pc) in pcs_of(&mut self.tx, tenant, version).await? {
                 let stands = pc.stands(version, programs);
                 if stands == Ok(TargetState::Waiting) {
                     reach.waiting.insert(convert::id(device));
@@ -653,7 +670,7 @@ impl PlatformTx {
         let mut reach = RolloutReach::default();
         for tenant in locked {
             set_tenant(&mut self.tx, Some(tenant)).await?;
-            let pcs = pcs_of(&mut self.tx, tenant).await?;
+            let pcs = pcs_of(&mut self.tx, tenant, new.version).await?;
             let mut rows = NewTargets::default();
             for (device, ring, pc) in pcs {
                 let stands = pc.stands(new.version, new.programs);
@@ -679,6 +696,36 @@ impl PlatformTx {
         tenants: Vec<Uuid>,
         budget: Duration,
     ) -> Result<Vec<Uuid>, Error> {
+        let prior_timeout: String = sqlx::query_scalar!(r#"SELECT current_setting('statement_timeout') AS "v!""#)
+            .fetch_one(&mut *self.tx)
+            .await?;
+        let result = self.lock_tenants_to_start_loop(tenants, budget).await;
+        match result {
+            Ok(locked) => {
+                set_tenant(&mut self.tx, None).await?;
+                // Nothing that comes after may wait for long either: every PC waits with it now.
+                sqlx::query_scalar!(
+                    r#"SELECT set_config('statement_timeout', $1, true) AS "limit!""#,
+                    budget.as_millis().max(1).to_string()
+                )
+                .fetch_one(&mut *self.tx)
+                .await?;
+                Ok(locked)
+            }
+            Err(err) => {
+                let _ = set_tenant(&mut self.tx, None).await;
+                let _ = sqlx::query_scalar!(
+                    r#"SELECT set_config('statement_timeout', $1, true) AS "limit!""#,
+                    prior_timeout
+                )
+                .fetch_one(&mut *self.tx)
+                .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn lock_tenants_to_start_loop(&mut self, tenants: Vec<Uuid>, budget: Duration) -> Result<Vec<Uuid>, Error> {
         let limit = |ms: u128| {
             sqlx::query_scalar!(r#"SELECT set_config('statement_timeout', $1, true) AS "limit!""#, ms.to_string())
         };
@@ -702,8 +749,6 @@ impl PlatformTx {
         if since.elapsed() >= budget {
             return Err(expired());
         }
-        // Nothing that comes after may wait for long either: every PC waits with it now.
-        limit(budget.as_millis().max(1)).fetch_one(&mut *self.tx).await?;
         Ok(locked)
     }
 
@@ -1064,6 +1109,28 @@ impl PlatformTx {
         times: &RolloutTimes,
         now_ms: u64,
     ) -> Result<SetAside, Error> {
+        let result = self.set_pcs_aside_inner(rollout, pcs, reason, by, times, now_ms).await;
+        match result {
+            Ok(outcome) => {
+                set_tenant(&mut self.tx, None).await?;
+                Ok(outcome)
+            }
+            Err(err) => {
+                let _ = set_tenant(&mut self.tx, None).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn set_pcs_aside_inner(
+        &mut self,
+        rollout: &Id,
+        pcs: &[AsidePc],
+        reason: &str,
+        by: &Id,
+        times: &RolloutTimes,
+        now_ms: u64,
+    ) -> Result<SetAside, Error> {
         let rollout = convert::uuid(rollout)?;
         self.held.require_exclusive(Place::AgentRollout, rollout)?;
         // `MT-192`, item 2: the tenants, the devices and their targets. The devices go by tenant and then by identifier, as
@@ -1120,7 +1187,6 @@ impl PlatformTx {
             .execute(&mut *self.tx)
             .await?;
         }
-        set_tenant(&mut self.tx, None).await?;
         Ok(SetAside::Done)
     }
 
@@ -1227,8 +1293,54 @@ impl TenantTx {
         if let Some(id) = open {
             self.held.take(Place::AgentRollout, id, Hold::Exclusive)?;
         }
-        self.held.checked_connection_rollback = true;
+        self.held.connection_rollback_guard = ConnectionRollbackGuard::Exclusive;
         Ok(())
+    }
+
+    /// Takes the report locks for `device_id` before the tenant (`MT-192`, item 3; `SR-017`), escalating to
+    /// `Place::PlatformState` (`FOR NO KEY UPDATE`) only when this device actually has an unmarked, previously
+    /// offered (`was_target AND offers > 0 AND NOT connection_rollback`) rollout target for `status.version`.
+    /// Returns `true` when the exclusive platform/rollout locks were acquired.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Invalid`], or a database error.
+    pub async fn hold_rollout_for_device_status(
+        &mut self,
+        device_id: &Id,
+        status: &UpdateStatus,
+    ) -> Result<bool, Error> {
+        if !UpdateNews::is_connection_rollback(status) {
+            self.hold_open_rollout().await?;
+            return Ok(false);
+        }
+        let device = convert::uuid(device_id)?;
+        let version = numbers(status.version);
+        let has_offered_target = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                   SELECT 1
+                   FROM app.agent_rollout_targets AS x
+                   JOIN app.agent_rollouts AS r ON r.id = x.rollout_id
+                   WHERE x.tenant_id = $1
+                     AND x.device_id = $2
+                     AND x.was_target
+                     AND x.offers > 0
+                     AND NOT x.connection_rollback
+                     AND r.version = $3
+               ) AS "has_target!""#,
+            self.tenant,
+            device,
+            &version,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        if !has_offered_target {
+            self.hold_open_rollout().await?;
+            self.held.connection_rollback_guard = ConnectionRollbackGuard::NoOfferedTarget;
+            return Ok(false);
+        }
+        self.hold_rollout_for_status(status).await?;
+        Ok(true)
     }
 
     /// Holds the open rollout, if there is one, so that no ring opens before this transaction ends (`MT-192`, item 3). It
@@ -1354,12 +1466,29 @@ impl TenantTx {
         let Some(found) = self.rollout_candidates(&rollout.id, std::slice::from_ref(device_id)).await?.pop() else {
             return Ok(Offering::Nothing(false));
         };
+        let barred_for_stands = match found.pc.barred {
+            Some(barred) if barred == rollout.version => Some(barred),
+            Some(barred) => {
+                let barred_nums = numbers(barred);
+                let known = sqlx::query_scalar!(
+                    r#"SELECT EXISTS (SELECT 1 FROM app.agent_rollouts WHERE version = $1) AS "known!""#,
+                    &barred_nums,
+                )
+                .fetch_one(&mut *self.tx)
+                .await?;
+                known.then_some(barred)
+            }
+            None => None,
+        };
+        let pc_for_stands = Pc { barred: barred_for_stands, ..found.pc.clone() };
+        let self_barred = found.pc.barred.is_some_and(|barred| barred >= rollout.version);
         let program = found.pc.target.as_ref().and_then(|target| rollout.programs.get(target));
         let moment = Moment {
             hello_at_ms: offer.hello_at_ms,
-            stands: found.pc.stands(rollout.version, &rollout.programs),
+            stands: pc_for_stands.stands(rollout.version, &rollout.programs),
             is_open: rollout.state == RolloutState::Running
                 && rollout.is_ring_open(found.ring)
+                && !self_barred
                 && program.is_some_and(|program| (offer.is_in_store)(&program.sha256, &found.pc)),
             has_place: offer.has_place && !found.is_asked_elsewhere(times, offer.now_ms),
             now_ms: offer.now_ms,
@@ -1438,7 +1567,8 @@ impl TenantTx {
     ) -> Result<bool, Error> {
         let answers = answers.map(convert::uuid).transpose()?;
         let of_pc = sqlx::query!(
-            r#"SELECT x.rollout_id, x.state, x.was_target, x.connection_rollback, r.version, r.state IN ('running', 'paused') AS "is_open!"
+            r#"SELECT x.rollout_id, x.state, x.offers, x.was_target, x.connection_rollback, r.version,
+                      r.state IN ('running', 'paused') AS "is_open!"
                FROM app.agent_rollout_targets AS x
                JOIN app.agent_rollouts AS r ON r.id = x.rollout_id
                WHERE x.tenant_id = $1 AND x.device_id = $2
@@ -1453,18 +1583,26 @@ impl TenantTx {
         }
         // Check before applying the bar to skipped rows. A duplicate can be the first match,
         // even when the stored running version cannot be read (UP-36, MT-190).
+        // Require `offers > 0` (`SR-014`, `Q-310`): only a PC that was actually offered this version
+        // can trigger a fleet-wide `connection_rollback` stop.
         let mut has_changed = false;
         if UpdateNews::is_connection_rollback(status) {
             let version = numbers(status.version);
-            let mut matching = of_pc.iter().filter(|row| row.was_target && row.version == version);
+            let mut matching = of_pc.iter().filter(|row| row.was_target && row.offers > 0 && row.version == version);
             if let Some(target) = matching.next()
                 && !target.connection_rollback
                 && !matching.any(|row| row.connection_rollback)
             {
+                if self.held.connection_rollback_guard != ConnectionRollbackGuard::Exclusive {
+                    return Err(Error::new(
+                        ErrorKind::LockOrder,
+                        "connection rollback mark without exclusive rollout lock",
+                    ));
+                }
                 self.held.take(Place::AgentRolloutTarget, device, Hold::Exclusive)?;
                 sqlx::query!(
                     "UPDATE app.agent_rollout_targets SET connection_rollback = true
-                     WHERE tenant_id = $1 AND device_id = $2 AND rollout_id = $3 AND was_target
+                     WHERE tenant_id = $1 AND device_id = $2 AND rollout_id = $3 AND was_target AND offers > 0
                      RETURNING id",
                     self.tenant,
                     device,
@@ -1476,7 +1614,12 @@ impl TenantTx {
             }
         }
         let known = sqlx::query!(
-            r#"SELECT d.agent_version, u.barred_version AS "barred_version?"
+            r#"SELECT d.agent_version,
+                      u.barred_version AS "barred_version?",
+                      (
+                          u.barred_version IS NOT NULL
+                          AND EXISTS (SELECT 1 FROM app.agent_rollouts AS ar WHERE ar.version = u.barred_version)
+                      ) AS "barred_has_rollout!"
                FROM app.devices AS d
                LEFT JOIN app.device_updates AS u ON u.tenant_id = d.tenant_id AND u.device_id = d.id
                WHERE d.tenant_id = $1 AND d.id = $2"#,
@@ -1494,6 +1637,7 @@ impl TenantTx {
             let version = read_version(&of.version)?;
             let names_it = version == status.version;
             let is_answer = answers == Some(of.rollout_id);
+            let effective_barred = barred.filter(|&b| b == version || known.barred_has_rollout);
             // `UP-34`, item 1: the newest rollout of that version, and wherever the PC still has an offer.
             let is_heard = is_answer || of.is_open || names_it && (is_newest || of.state == "offered");
             is_newest &= !names_it;
@@ -1501,7 +1645,7 @@ impl TenantTx {
                 has_changed |= self
                     .change_target(of.rollout_id, device, |target| {
                         target.on_time(times, now_ms);
-                        target.on_status(version, running, barred, status, is_answer, now_ms);
+                        target.on_status(version, running, effective_barred, status, is_answer, now_ms);
                     })
                     .await?;
             }

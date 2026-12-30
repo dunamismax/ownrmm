@@ -492,9 +492,20 @@ impl PlatformTx {
     pub async fn lock_pending_audit_chain(&mut self) -> Result<(), Error> {
         if !self.tenant_audit.is_empty() {
             self.held.take(Place::TenantHead, ONE, Hold::Exclusive)?;
+            let mut lock_err = None;
             for tenant in self.tenant_audit.keys() {
-                set_tenant(&mut self.tx, Some(*tenant)).await?;
-                audit::lock_tenant_head(&mut self.tx, *tenant).await?;
+                if let Err(err) = set_tenant(&mut self.tx, Some(*tenant)).await {
+                    lock_err = Some(err);
+                    break;
+                }
+                if let Err(err) = audit::lock_tenant_head(&mut self.tx, *tenant).await {
+                    lock_err = Some(err);
+                    break;
+                }
+            }
+            if let Some(err) = lock_err {
+                let _ = set_tenant(&mut self.tx, None).await;
+                return Err(err);
             }
             set_tenant(&mut self.tx, None).await?;
         }

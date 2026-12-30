@@ -229,7 +229,8 @@ fn q_180_up_36_a_repeat_on_the_same_connection_can_be_the_first_match() {
     ownrmm_db::testing::run(async {
         let Some(scene) = Scene::start(roomy_bounds()).await else { return };
         let mut pc = scene.pc(0, 221, "canary").await;
-        let _peer = scene.pc(1, 222, "canary").await;
+        let mut peer = scene.pc(1, 222, "canary").await;
+        // SR-014 (`Q-310`): an unoffered PC (`offers == 0`) repeating `timeout_connect` must NOT burn the version.
         pc.answers(UpdateState::RolledBack, Some("timeout_connect")).await;
         let rollout = scene.begin(24).await;
         let word = json!({ "pcs": [pc.aside("rolled_back", None)], "reason": "prior report" });
@@ -239,7 +240,18 @@ fn q_180_up_36_a_repeat_on_the_same_connection_can_be_the_first_match() {
         pc.answers(UpdateState::RolledBack, Some("timeout_connect")).await;
         let detail = scene.detail(&rollout).await;
         assert_eq!(detail.rings[0].blocking, 1, "the waiting peer alone");
-        assert!(detail.is_stopped);
+        assert!(!detail.is_stopped, "unoffered PC (offers == 0) repeat must not trigger version stop");
+
+        // Once `peer` is genuinely offered (`offers > 0`), its `timeout_connect` triggers `connection_rollback`
+        // and keeps the rollout stopped even after setting `peer` aside (`Q-180`, `R-5`).
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        assert_eq!(peer.offers().await, 1);
+        peer.answers(UpdateState::RolledBack, Some("timeout_connect")).await;
+        let word2 = json!({ "pcs": [peer.aside("rolled_back", Some("timeout_connect"))], "reason": "offered" });
+        let reply2 = scene.call("POST", &format!("{ROLLOUTS}/{rollout}/set-aside"), Some(&word2)).await;
+        assert_eq!(reply2.status, 200, "{}", reply2.text());
+        assert!(read::<AgentRolloutResponse>(&reply2).is_stopped);
         scene.world.stop().await;
     });
 }
@@ -1318,9 +1330,17 @@ fn q_248_q_254_q_258_late_matched_rollback_pauses_lower_versions_until_higher_re
         let mut c_v4 = scene.pc(1, 34, "canary").await;
         let mut s_v4 = scene.pc(1, 35, "standard").await;
 
-        // 1. Start and end a rollout of v3 so `c_v3` is a genuine target (`was_target = true`) of ended v3.
+        // 1. Start a rollout of v3, deliver an actual offer to `c_v3` (`offers == 1`, `SR-014`/`Q-310`), then end it
+        //    so `c_v3` is a genuinely offered target (`was_target = true, offers > 0`) of ended v3.
         let r_v3 = scene.begin_version(v3, 0).await;
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        assert_eq!(c_v3.offers_version(v3).await, 1);
+        assert_eq!(c_v2.offers_version(v3).await, 1);
+        assert_eq!(c_v4.offers_version(v3).await, 1);
         scene.end_rollout(&r_v3).await;
+        // Advance past offer_life so ended v3 offers do not hold rollout places for v2 (`PR-226`).
+        scene.world.wall().advance_ms(9 * HOUR);
 
         // Q-255: bar `c_v3` with a non-connection rollback and run+end a second v3 rollout where `c_v3` is skipped.
         // That later skip must NOT hide `c_v3`'s genuine target row in `r_v3`.
@@ -1436,7 +1456,12 @@ fn q_248_q_254_q_258_late_matched_rollback_pauses_lower_versions_until_higher_re
         let _std2 = scene2.pc(0, 43, "standard").await;
 
         let r3_early = scene2.begin_version(v3, 0).await;
+        scene2.world.wall().advance_ms(30_000);
+        scene2.look().await;
+        assert_eq!(late_c3.offers_version(v3).await, 1);
+        assert_eq!(prove_c4.offers_version(v3).await, 1);
         scene2.end_rollout(&r3_early).await;
+        scene2.world.wall().advance_ms(9 * HOUR);
 
         // Prove v4 to committed standard opening BEFORE `late_c3` reports.
         let r4_early = scene2.begin_version(v4, 0).await;

@@ -29,7 +29,7 @@ use hmac::{Hmac, Mac};
 use ownrmm_proto::encoding::{Id, b64_decode, b64_encode};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 mod key_file;
 mod passkey;
@@ -505,6 +505,18 @@ const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 #[derive(Clone, PartialEq, Eq)]
 pub struct TotpSeed([u8; TOTP_SEED_BYTES]);
 
+impl Zeroize for TotpSeed {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for TotpSeed {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl fmt::Debug for TotpSeed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("TotpSeed(..)")
@@ -859,6 +871,14 @@ mod tests {
         let step = TotpSeed::step_at(1_234_567_890_000);
         assert_eq!(seed.code_text_at(step), "005924");
         assert_eq!(seed.verify("5924", 1_234_567_890_000, None), None);
+    }
+
+    #[test]
+    fn h_01_totp_seed_zeroize_clears_bytes() {
+        let mut seed = rfc_seed();
+        assert_ne!(seed.bytes(), &[0u8; TOTP_SEED_BYTES]);
+        seed.zeroize();
+        assert_eq!(seed.bytes(), &[0u8; TOTP_SEED_BYTES]);
     }
 
     #[test]

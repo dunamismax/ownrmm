@@ -518,3 +518,84 @@ fn mt_177_si_38_five_bucket_partition_post_accept_transitions_and_answer_guard()
         world.end().await;
     });
 }
+
+/// `SR-009`, `MT-93`, `MT-95`, `PR-208`: `note_withdrawal_answer` racing `x_drop_signature_withdrawals` must wait on
+/// `Place::SignatureWithdrawal` (`FOR KEY SHARE`) and succeed cleanly (no `23503 foreign_key_violation`) when the
+/// sweep deletes the withdrawal; `x_drop_signature_withdrawals` must use `MATERIALIZED`, `lock_timeout`, and a
+/// tenant-scoped child delete.
+#[test]
+fn sr_009_mt_93_mt_95_pr_208_note_withdrawal_answer_survives_concurrent_sweep_without_23503() {
+    use sqlx::Connection;
+
+    use crate::testing::waiting_for_a_lock;
+
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        assert!(world.store(world.run(1, T0 - HOUR, T0 + DAY), "expiring run", T0).await);
+        must(
+            &mut world.admin,
+            "UPDATE app.signature_withdrawals SET withdrawn_signed_at = 'epoch', ends_at = now() - interval '2 days'",
+        )
+        .await;
+        let withdrawal_id = id(&text(&mut world.admin, "SELECT id::text FROM app.signature_withdrawals").await);
+
+        // Session A: run the sweep in an open transaction, holding FOR UPDATE on `W` (uncommitted delete).
+        let mut sweep = super::web(&world.database).await;
+        let mut sweep_tx = sweep.begin().await.expect("sweep begin");
+        let dropped: i32 = sqlx::query_scalar("SELECT app.x_drop_signature_withdrawals(500)")
+            .fetch_one(&mut *sweep_tx)
+            .await
+            .expect("sweep call");
+        assert_eq!(dropped, 1);
+
+        // Session B: concurrent agent answer on the same withdrawal.
+        let db = world.db.clone();
+        let scope = world.scope.clone();
+        let device = world.device.clone();
+        let row_id = world.row();
+        let w_clone = withdrawal_id.clone();
+        let answer_task = tokio::spawn(async move {
+            let mut tx = scope.begin(&db).await.expect("begin");
+            tx.lock_tenant(Hold::Shared).await.expect("tenant");
+            tx.lock_devices_for_trust_changes(std::slice::from_ref(&device)).await.expect("device");
+            let res = tx.note_withdrawal_answer(&row_id, &device, &w_clone, WithdrawalAnswer::Accepted, T0 + 5).await;
+            if res.is_ok() {
+                tx.commit().await.expect("commit");
+            }
+            res
+        });
+
+        // Wait until Session B blocks on Session A's lock on `W`.
+        for _ in 0..400 {
+            if waiting_for_a_lock(&world.db).await >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(waiting_for_a_lock(&world.db).await >= 1, "Session B must be waiting on W");
+
+        // Session A commits the deletion.
+        sweep_tx.commit().await.expect("sweep commit");
+        sweep.close().await.expect("close sweep");
+
+        // Session B must wake up and return Ok(()) cleanly instead of 23503 ForeignKey.
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), answer_task)
+            .await
+            .expect("answer timeout")
+            .expect("join");
+        assert!(res.is_ok(), "note_withdrawal_answer must ignore concurrently swept withdrawal, got: {res:?}");
+        assert_eq!(count(&mut world.admin, "SELECT count(*) FROM app.signature_withdrawal_devices").await, 0);
+
+        // Verify x_drop_signature_withdrawals uses MATERIALIZED CTE, lock_timeout, and tenant-scoped child delete.
+        let def: String =
+            sqlx::query_scalar("SELECT pg_get_functiondef('app.x_drop_signature_withdrawals(integer)'::regprocedure)")
+                .fetch_one(&mut world.admin)
+                .await
+                .expect("funcdef");
+        assert!(def.contains("MATERIALIZED"), "missing MATERIALIZED CTE in x_drop_signature_withdrawals: {def}");
+        assert!(def.contains("lock_timeout"), "missing lock_timeout in x_drop_signature_withdrawals: {def}");
+        assert!(def.contains("s.tenant_id"), "missing tenant_id predicate on child delete: {def}");
+
+        world.end().await;
+    });
+}

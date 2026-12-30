@@ -6,7 +6,7 @@ use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::update::{RollbackReason, UpdateRefusal};
 use sqlx::types::Uuid;
 
-use crate::authority::{Hold, Place};
+use crate::authority::{ConnectionRollbackGuard, Hold, Place};
 use crate::convert;
 use crate::error::{Error, ErrorKind};
 use crate::rollout::RolloutTimes;
@@ -132,7 +132,9 @@ impl TenantTx {
             return Ok(CommitUpdateStatusOutcome::Unchanged);
         }
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
-        if UpdateNews::is_connection_rollback(status) && !self.held.checked_connection_rollback {
+        if UpdateNews::is_connection_rollback(status)
+            && self.held.connection_rollback_guard == ConnectionRollbackGuard::None
+        {
             return Err(Error::new(ErrorKind::LockOrder, "connection rollback without its rollout locks"));
         }
         let device = convert::uuid(device_id)?;

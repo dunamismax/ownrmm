@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n         SET policy_statement = NULL,\n             policy_statement_id = NULL,\n             policy_statement_sha256 = NULL\n         WHERE policy_statement IS NOT NULL\n            OR policy_statement_id IS NOT NULL\n            OR policy_statement_sha256 IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "571c7e6fed066dd02ed95e8b5effe56ef02cc90cda234658d0cd556ac7f68c44"
+}

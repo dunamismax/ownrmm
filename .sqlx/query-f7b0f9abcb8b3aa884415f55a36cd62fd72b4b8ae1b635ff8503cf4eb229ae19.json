@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.device_uninstall_requests\n         SET status = CASE WHEN status = 'pending' THEN 'restore_quarantined' ELSE status END,\n             resolved_at = CASE\n                 WHEN status = 'pending' THEN 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'\n                 ELSE resolved_at\n             END,\n             statement = NULL\n         WHERE status = 'pending' OR statement IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f7b0f9abcb8b3aa884415f55a36cd62fd72b4b8ae1b635ff8503cf4eb229ae19"
+}

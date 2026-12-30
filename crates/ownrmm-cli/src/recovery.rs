@@ -117,17 +117,18 @@ TM-53 / threat-model.md §6 item 12 post-backup withdrawal & loss reconciliation
     4. Running agent rollouts -> paused (UP-41).
     5. Pending signed-mode trust changes -> deleted (MT-173); re-upload from root holder file if still wanted.
     6. Enabled signed rules -> disabled with signatures kept (MT-176); re-upload post-backup taken-back-*.json before re-enabling.
+    7. Pending remote uninstall requests & unused per-PC policy statements -> quarantined / cleared (MT-284, Q-280).
   [RECONCILE OFFLINE BEFORE RELEASE from the separate change record, or LOST]
-    7. Device revocations -> ownrmm-cli restore revoke-device <tenant_id> <device_id> (OWNRMM_MIGRATION_DATABASE_URL).
-    8. Disabled operators -> ownrmm-cli restore disable-operator <email> (OWNRMM_MIGRATION_DATABASE_URL).
-    9. Changed or removed passwords / second factors (TOTP/passkeys) -> ownrmm-cli operator recover <email> (OWNRMM_DATABASE_URL; run BEFORE restore quarantine-db to wipe old factors and void the temporary token, then re-issue after reopen).
+    8. Device revocations -> ownrmm-cli restore revoke-device <tenant_id> <device_id> (OWNRMM_MIGRATION_DATABASE_URL).
+    9. Disabled operators -> ownrmm-cli restore disable-operator <email> (OWNRMM_MIGRATION_DATABASE_URL).
+   10. Changed or removed passwords / second factors (TOTP/passkeys) -> ownrmm-cli operator recover <email> (OWNRMM_DATABASE_URL; run BEFORE restore quarantine-db to wipe old factors and void the temporary token, then re-issue after reopen).
   [RE-ENTER VIA CONSOLE ON REOPEN with public agent origin blocked at proxy, or ACCEPTED LOST within RPO]
-   10. Revoked enrollment tokens, removed operator roles, and archived tenants.
-   11. Withdrawn script approvals, withdrawn Windows Update approvals, and new update holds/declines (MT-181).
-   12. Deleted/edited unsigned schedules/rules and policy/Defender exclusion tightenings.
-   13. Rotated operator signing key lists, removed tenant protection exceptions (PF-n), and per-PC taken-back-*.json withdrawals (MT-284).
+   11. Revoked enrollment tokens, removed operator roles, and archived tenants.
+   12. Withdrawn script approvals, withdrawn Windows Update approvals, and new update holds/declines (MT-181).
+   13. Deleted/edited unsigned schedules/rules and policy/Defender exclusion tightenings.
+   14. Rotated operator signing key lists, removed tenant protection exceptions (PF-n), and per-PC taken-back-*.json withdrawals (MT-284).
   [LOST WITHIN BACKUP RPO (no server-side reconstruction)]
-   14. Devices enrolled after the backup snapshot -> agents receive 4401 and refuse automatic re-enrollment until locally reset and re-enrolled by an administrator (PR-133, Q-55).
+   15. Devices enrolled after the backup snapshot -> agents receive 4401 and refuse automatic re-enrollment until locally reset and re-enrolled by an administrator (PR-133, Q-55).
 ";
 
 fn now_ms() -> u64 {
@@ -988,7 +989,8 @@ pub(crate) fn restore_quarantine_db() -> ExitCode {
             println!(
                 "Restored database sanitized: sessions_voided={} ceremonies_voided={} setup_tokens_voided={} \
                  jobs_lost={} tenants_with_lost_jobs={} trust_changes_dropped={} \
-                 signed_rules_disabled={} rollouts_paused={} terminals_ended={} partitions_changed={} \
+                 signed_rules_disabled={} rollouts_paused={} terminals_ended={} \
+                 uninstall_requests_quarantined={} device_policy_statements_cleared={} partitions_changed={} \
                  expired_output_rows_deleted={} expired_patch_evidence_rows_deleted={} stale_auth_rows_deleted={}",
                 report.sessions_voided,
                 report.ceremonies_voided,
@@ -999,6 +1001,8 @@ pub(crate) fn restore_quarantine_db() -> ExitCode {
                 report.signed_rules_disabled,
                 report.rollouts_paused,
                 report.terminals_ended,
+                report.uninstall_requests_quarantined,
+                report.device_policy_statements_cleared,
                 report.partitions_changed,
                 report.expired_output_rows_deleted,
                 report.expired_patch_evidence_rows_deleted,
@@ -1149,6 +1153,18 @@ fn print_blockers(readiness: &RestoreReadinessReport) {
         eprintln!(
             "BLOCKED  open_terminals={} (run `ownrmm-cli restore quarantine-db` first)",
             readiness.open_terminals
+        );
+    }
+    if readiness.pending_uninstall_requests > 0 {
+        eprintln!(
+            "BLOCKED  pending_uninstall_requests={} (run `ownrmm-cli restore quarantine-db` first)",
+            readiness.pending_uninstall_requests
+        );
+    }
+    if readiness.device_policy_statements > 0 {
+        eprintln!(
+            "BLOCKED  device_policy_statements={} (run `ownrmm-cli restore quarantine-db` first)",
+            readiness.device_policy_statements
         );
     }
 }

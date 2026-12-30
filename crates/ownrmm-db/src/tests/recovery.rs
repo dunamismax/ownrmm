@@ -654,3 +654,247 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         database.destroy().await;
     });
 }
+
+/// `SR-010`, `TM-53`, `MT-284`, `MT-322`, `Q-280`: `restore_quarantine_db` must quarantine all pending
+/// `device_uninstall_requests` (clearing `statement`) and clear `devices.policy_statement*`; `release_restore_quarantine`
+/// must mechanically refuse to lift quarantine if either remains.
+#[test]
+fn sr_010_tm_53_mt_284_mt_322_restore_quarantine_clears_uninstall_requests_and_policy_statements() {
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let mut admin = database.connect_as_superuser(true).await;
+        seed_platform(&mut admin).await;
+        let db = database.connect(4).await;
+        let good_keys = keys(1, 0x5a);
+
+        let view = SuperAdminView::for_session(&db, &id(ADMIN), &id(ADMIN_SESSION)).await.expect("view").expect("some");
+        let tenant = new_id(401);
+        let scope = TenantScope::for_new_tenant(&view, &tenant).expect("scope");
+        let mut ttx = scope.begin(&db).await.expect("tx");
+        ttx.create_tenant("UninstallQuarantineCo", false, &id(ADMIN), T0).await.expect("create");
+        ttx.commit().await.expect("commit");
+
+        let site_id = new_id(402);
+        let device_id = new_id(403);
+        let req_id = new_id(404);
+        must(
+            &mut admin,
+            &format!(
+                "INSERT INTO app.sites (id, tenant_id, name, created_at)
+                 VALUES ('{site_id}', '{tenant}', 'HQ', now());
+                 INSERT INTO app.devices (id, tenant_id, site_id, enrolled_at, policy_statement, policy_statement_id, policy_statement_sha256)
+                 VALUES ('{device_id}', '{tenant}', '{site_id}', now(), '{{\"kind\":\"pc\"}}', '{req_id}', repeat('a', 64));
+                 INSERT INTO app.device_uninstall_requests (id, tenant_id, device_id, requested_by, status, requested_at, statement)
+                 VALUES ('{req_id}', '{tenant}', '{device_id}', '{ADMIN}', 'pending', now(), '{{\"kind\":\"remove_agent\"}}');"
+            ),
+        )
+        .await;
+
+        // First sanitize everything else, then check that pending uninstall requests & device policy statements were cleared.
+        let report =
+            maintenance::restore_quarantine_db_with(database.migration_options(), T0 + 100, 1000).await.expect("qdb");
+        assert_eq!(report.uninstall_requests_quarantined, 1);
+        assert_eq!(report.device_policy_statements_cleared, 1);
+
+        let remaining_pending_uninstalls = count(
+            &mut admin,
+            "SELECT count(*) FROM app.device_uninstall_requests WHERE status = 'pending' OR statement IS NOT NULL",
+        )
+        .await;
+        assert_eq!(remaining_pending_uninstalls, 0, "pending uninstall request and statement must be quarantined");
+
+        let quarantined_rows = count(
+            &mut admin,
+            &format!(
+                "SELECT count(*) FROM app.device_uninstall_requests
+                 WHERE id = '{req_id}' AND status = 'restore_quarantined' AND resolved_at IS NOT NULL AND statement IS NULL"
+            ),
+        )
+        .await;
+        assert_eq!(
+            quarantined_rows, 1,
+            "uninstall request must transition to restore_quarantined with resolved_at set"
+        );
+
+        let remaining_policy_stmts = count(
+            &mut admin,
+            "SELECT count(*) FROM app.devices
+             WHERE policy_statement IS NOT NULL OR policy_statement_id IS NOT NULL OR policy_statement_sha256 IS NOT NULL",
+        )
+        .await;
+        assert_eq!(remaining_policy_stmts, 0, "devices.policy_statement* must be cleared");
+
+        // Re-inserting a pending uninstall request alone must block release_restore_quarantine.
+        let req2 = new_id(405);
+        must(
+            &mut admin,
+            &format!(
+                "INSERT INTO app.device_uninstall_requests (id, tenant_id, device_id, requested_by, status, requested_at, statement)
+                 VALUES ('{req2}', '{tenant}', '{device_id}', '{ADMIN}', 'pending', now(), '{{\"kind\":\"remove_agent\"}}')"
+            ),
+        )
+        .await;
+        let blocked_uninstall =
+            maintenance::release_restore_quarantine_with(database.migration_options(), &good_keys, None, T0 + 200)
+                .await
+                .expect("check uninstall blocker");
+        assert!(
+            matches!(blocked_uninstall, RestoreReleaseResult::Blocked(ref r) if r.pending_uninstall_requests == 1),
+            "pending device_uninstall_requests must block restore release: {blocked_uninstall:?}"
+        );
+        must(
+            &mut admin,
+            &format!(
+                "UPDATE app.device_uninstall_requests SET status = 'restore_quarantined', resolved_at = now(), statement = NULL WHERE id = '{req2}'"
+            ),
+        )
+        .await;
+
+        // Re-setting devices.policy_statement alone must also block release_restore_quarantine.
+        must(
+            &mut admin,
+            &format!(
+                "UPDATE app.devices SET policy_statement = '{{\"kind\":\"pc\"}}', policy_statement_id = '{req2}', policy_statement_sha256 = repeat('b', 64) WHERE id = '{device_id}'"
+            ),
+        )
+        .await;
+        let blocked_policy =
+            maintenance::release_restore_quarantine_with(database.migration_options(), &good_keys, None, T0 + 210)
+                .await
+                .expect("check policy statement blocker");
+        assert!(
+            matches!(blocked_policy, RestoreReleaseResult::Blocked(ref r) if r.device_policy_statements == 1),
+            "devices.policy_statement* must block restore release: {blocked_policy:?}"
+        );
+
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+/// `SR-010`, `MT-140.4`, `MT-131.4`, `AL-17.2`: offline `restore_revoke_device` must match live `TenantTx::revoke_device`
+/// by resolving pending uninstall requests (`device_revoked`, `statement = NULL`), clearing site offline leases, resetting
+/// monitor states, resolving open device alerts with `alert_events`, and closing active `site_offline_members`.
+#[test]
+fn sr_010_mt_140_4_mt_131_4_restore_revoke_device_cleans_uninstall_monitors_alerts_and_offline_members() {
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let mut admin = database.connect_as_superuser(true).await;
+        seed_platform(&mut admin).await;
+        let db = database.connect(4).await;
+
+        let view = SuperAdminView::for_session(&db, &id(ADMIN), &id(ADMIN_SESSION)).await.expect("view").expect("some");
+        let tenant = new_id(421);
+        let scope = TenantScope::for_new_tenant(&view, &tenant).expect("scope");
+        let mut ttx = scope.begin(&db).await.expect("tx");
+        ttx.create_tenant("OfflineRevokeCo", false, &id(ADMIN), T0).await.expect("create");
+        ttx.commit().await.expect("commit");
+
+        let site_id = new_id(422);
+        let device_id = new_id(423);
+        let req_id = new_id(424);
+        let alert_id = new_id(425);
+        let monitor_id = new_id(426);
+        let site_alert_id = new_id(427);
+        let member_id = new_id(428);
+        let ev1_id = new_id(429);
+        let ev2_id = new_id(430);
+
+        must(
+            &mut admin,
+            &format!(
+                "INSERT INTO app.sites (id, tenant_id, name, created_at, site_offline_lease_until)
+                 VALUES ('{site_id}', '{tenant}', 'Branch', now(), now() + interval '5 minutes');
+                 INSERT INTO app.devices (id, tenant_id, site_id, enrolled_at, connected, presence_epoch)
+                 VALUES ('{device_id}', '{tenant}', '{site_id}', now(), true, 1);
+                 INSERT INTO app.device_uninstall_requests (id, tenant_id, device_id, requested_by, status, requested_at, statement)
+                 VALUES ('{req_id}', '{tenant}', '{device_id}', '{ADMIN}', 'pending', now(), '{{\"kind\":\"remove_agent\"}}');
+                 INSERT INTO app.alerts (id, tenant_id, device_id, site_id, kind, severity, dedup_key, title, state, opened_at, last_seen_at, last_event_seq, last_event_id)
+                 VALUES ('{alert_id}', '{tenant}', '{device_id}', '{site_id}', 'disk_space', 'warning', 'disk_space:{device_id}', 'Disk full', 'open', now(), now(), 1, '{ev1_id}');
+                 INSERT INTO app.alerts (id, tenant_id, device_id, site_id, kind, severity, dedup_key, title, state, opened_at, last_seen_at, last_event_seq, last_event_id)
+                 VALUES ('{site_alert_id}', '{tenant}', NULL, '{site_id}', 'site_offline', 'high', 'site_offline:{site_id}', 'Site offline', 'open', now(), now(), 1, '{ev2_id}');
+                 INSERT INTO app.monitor_states (id, tenant_id, device_id, kind, dedup_key, phase, alert_id, stale_due_at, lease_until, updated_at)
+                 VALUES ('{monitor_id}', '{tenant}', '{device_id}', 'disk_space', 'disk_space:{device_id}', 'open', '{alert_id}', now() + interval '1 minute', now() + interval '5 minutes', now());
+                 INSERT INTO app.site_offline_members (id, tenant_id, site_id, device_id, alert_id, offline_since, last_seen_at)
+                 VALUES ('{member_id}', '{tenant}', '{site_id}', '{device_id}', '{site_alert_id}', now(), now());"
+            ),
+        )
+        .await;
+
+        let res = maintenance::restore_revoke_device_with(database.migration_options(), &tenant, &device_id, T0 + 500)
+            .await
+            .expect("restore revoke device");
+        assert_eq!(res, HostDeviceRevoke::Revoked { jobs_revoked: 0 });
+
+        assert_eq!(
+            count(
+                &mut admin,
+                &format!(
+                    "SELECT count(*) FROM app.device_uninstall_requests
+                     WHERE id = '{req_id}' AND status = 'device_revoked' AND resolved_at IS NOT NULL AND statement IS NULL"
+                ),
+            )
+            .await,
+            1,
+            "MT-140.4: pending uninstall request must be marked device_revoked with statement NULL"
+        );
+        assert_eq!(
+            count(
+                &mut admin,
+                &format!("SELECT count(*) FROM app.sites WHERE id = '{site_id}' AND site_offline_lease_until IS NULL"),
+            )
+            .await,
+            1,
+            "MT-131.4: site_offline_lease_until must be cleared"
+        );
+        assert_eq!(
+            count(
+                &mut admin,
+                &format!(
+                    "SELECT count(*) FROM app.monitor_states
+                     WHERE id = '{monitor_id}' AND phase = 'healthy' AND alert_id IS NULL
+                       AND last_resolved_reason = 'device_revoked' AND stale_due_at IS NULL AND lease_until IS NULL"
+                ),
+            )
+            .await,
+            1,
+            "MT-131.4: monitor_states must be reset"
+        );
+        assert_eq!(
+            count(
+                &mut admin,
+                &format!(
+                    "SELECT count(*) FROM app.alerts
+                     WHERE id = '{alert_id}' AND state = 'resolved' AND resolved_reason = 'device_revoked' AND last_event_seq = 2"
+                ),
+            )
+            .await,
+            1,
+            "MT-131.4: open device alert must be resolved with device_revoked"
+        );
+        assert_eq!(
+            count(
+                &mut admin,
+                &format!(
+                    "SELECT count(*) FROM app.alert_events
+                     WHERE alert_id = '{alert_id}' AND seq = 2 AND event_kind = 'resolved'"
+                ),
+            )
+            .await,
+            1,
+            "MT-131.4: resolved alert_event must be recorded"
+        );
+        assert_eq!(
+            count(
+                &mut admin,
+                &format!("SELECT count(*) FROM app.site_offline_members WHERE id = '{member_id}' AND recovered_at IS NOT NULL"),
+            )
+            .await,
+            1,
+            "AL-17.2: active site_offline_members row must be closed"
+        );
+
+        db.close().await;
+        database.destroy().await;
+    });
+}

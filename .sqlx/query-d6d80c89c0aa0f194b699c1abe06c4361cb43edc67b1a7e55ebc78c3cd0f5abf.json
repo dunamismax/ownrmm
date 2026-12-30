@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE app.agent_rollout_targets SET connection_rollback = true\n                     WHERE tenant_id = $1 AND device_id = $2 AND rollout_id = $3 AND was_target\n                     RETURNING id",
+  "query": "UPDATE app.agent_rollout_targets SET connection_rollback = true\n                     WHERE tenant_id = $1 AND device_id = $2 AND rollout_id = $3 AND was_target AND offers > 0\n                     RETURNING id",
   "describe": {
     "columns": [
       {
@@ -26,5 +26,5 @@
       false
     ]
   },
-  "hash": "4374a58a591377f9ed22abcb3a4ecd1fb5e1a4bee24f25177fc0802c37962a70"
+  "hash": "d6d80c89c0aa0f194b699c1abe06c4361cb43edc67b1a7e55ebc78c3cd0f5abf"
 }

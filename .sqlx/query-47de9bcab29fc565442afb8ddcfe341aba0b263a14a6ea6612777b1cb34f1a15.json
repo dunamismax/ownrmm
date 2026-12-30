@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id AS device_id, d.ring, d.agent_version AS running, d.agent_target AS target,\n                d.agent_updates AS speaks, u.barred_version AS \"barred?\",\n                CASE WHEN u.state = 'installed' AND u.reason = 'no_predecessor' THEN u.version END AS kept\n         FROM app.devices AS d\n         LEFT JOIN app.device_updates AS u ON u.tenant_id = d.tenant_id AND u.device_id = d.id\n         WHERE d.tenant_id = $1 AND d.revoked_at IS NULL AND d.agent_removed_at IS NULL\n         ORDER BY d.id",
+  "query": "SELECT d.id AS device_id, d.ring, d.agent_version AS running, d.agent_target AS target,\n                d.agent_updates AS speaks,\n                CASE\n                    WHEN u.barred_version IS NULL THEN NULL\n                    WHEN u.barred_version = $2\n                      OR EXISTS (SELECT 1 FROM app.agent_rollouts AS ar WHERE ar.version = u.barred_version)\n                        THEN u.barred_version\n                    ELSE NULL\n                END AS \"barred?\",\n                CASE WHEN u.state = 'installed' AND u.reason = 'no_predecessor' THEN u.version END AS kept\n         FROM app.devices AS d\n         LEFT JOIN app.device_updates AS u ON u.tenant_id = d.tenant_id AND u.device_id = d.id\n         WHERE d.tenant_id = $1 AND d.revoked_at IS NULL AND d.agent_removed_at IS NULL\n         ORDER BY d.id",
   "describe": {
     "columns": [
       {
@@ -62,12 +62,7 @@
         "ordinal": 5,
         "name": "barred?",
         "type_info": "Int4Array",
-        "origin": {
-          "Table": {
-            "table": "device_updates",
-            "name": "barred_version"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 6,
@@ -78,7 +73,8 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Uuid",
+        "Int4Array"
       ]
     },
     "nullable": [
@@ -87,9 +83,9 @@
       true,
       true,
       true,
-      true,
+      null,
       null
     ]
   },
-  "hash": "87d13b3acfe729b5b8f6c7923a4e13c27e0599437867eb47e97ba184e62c6ee1"
+  "hash": "47de9bcab29fc565442afb8ddcfe341aba0b263a14a6ea6612777b1cb34f1a15"
 }

@@ -640,6 +640,7 @@ impl TenantTx {
         let assign_uuid = convert::uuid(assignment_id)?;
         let policy_uuid = convert::uuid(policy_id)?;
         let actor_uuid = convert::uuid(assigned_by)?;
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
         self.held.take(Place::PolicyAssignment, assign_uuid, Hold::Exclusive)?;
 
         let level = target.level_str();

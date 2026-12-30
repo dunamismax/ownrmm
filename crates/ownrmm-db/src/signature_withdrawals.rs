@@ -448,6 +448,20 @@ impl TenantTx {
     ) -> Result<(), Error> {
         let (device, withdrawal) = (convert::uuid(device_id)?, convert::uuid(withdrawal)?);
         self.held.require_exclusive(Place::Device, device)?;
+        // Acquire Place::SignatureWithdrawal (`FOR KEY SHARE`) before inserting/updating child rows so a
+        // concurrent `x_drop_signature_withdrawals` sweep either waits/skips or commits first and EvalPlanQual
+        // returns 0 rows cleanly instead of failing with SQLSTATE 23503 (`MT-95`, `PR-208`).
+        self.held.take(Place::SignatureWithdrawal, withdrawal, Hold::Shared)?;
+        let present = sqlx::query_scalar!(
+            "SELECT id FROM app.signature_withdrawals WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
+            self.tenant,
+            withdrawal,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        if present.is_none() {
+            return Ok(());
+        }
         self.held.take(Place::SignatureWithdrawalDevice, withdrawal, Hold::Exclusive)?;
         let (accepted, reason, detail) = match answer {
             WithdrawalAnswer::Accepted => (true, None, None),

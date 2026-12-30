@@ -612,3 +612,50 @@ fn mt_99_a_global_withdrawal_leaves_its_transaction_in_no_tenant() {
         database.destroy().await;
     });
 }
+
+/// `SR-012`, `MT-24`, `MT-26`, `MT-28`: `PlatformTx::lock_pending_audit_chain` and `withdraw_global_script_version`
+/// must leave `app.tenant_id` empty even when returning a non-aborting Rust error (`ErrorKind::Audit` or `LockOrder`).
+#[test]
+fn sr_012_mt_24_mt_28_withdrawal_and_lock_pending_audit_chain_clear_tenant_context_on_error() {
+    run(async {
+        let Some((database, mut admin, db)) = bench().await else { return };
+        make(&db, 1, &[of_global(1, &device(1))]).await;
+
+        // 1. `lock_pending_audit_chain` failing with `ErrorKind::Audit` (missing chain head) must clear `app.tenant_id`.
+        let head = format!("DELETE FROM app.audit_chain_heads WHERE tenant_id = '{}'", fixture_id(1, 1));
+        must(&mut admin, &head).await;
+        let mut tx = PlatformTx::begin(&db).await.expect("tx audit");
+        assert_eq!(withdraw_global(&mut tx).await.jobs.cancelled, 1);
+        let err = tx.lock_pending_audit_chain().await.expect_err("missing chain head must fail with Audit");
+        assert_eq!(err.kind(), ErrorKind::Audit);
+        let leaked: String = sqlx::query_scalar("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+            .fetch_one(&mut *tx.tx)
+            .await
+            .expect("read app.tenant_id");
+        assert_eq!(leaked, "", "lock_pending_audit_chain must clear app.tenant_id on Audit error");
+        let _ = tx.rollback().await;
+
+        // Restore chain head for test 2.
+        let again =
+            format!("INSERT INTO app.audit_chain_heads (id, tenant_id) VALUES ('{0}', '{0}')", fixture_id(1, 1));
+        must(&mut admin, &again).await;
+
+        // 2. `first_look` failing with `ErrorKind::LockOrder` (when a lower place is already held) must leave `app.tenant_id` empty.
+        let mut tx = PlatformTx::begin(&db).await.expect("tx lock order");
+        tx.lock_audit_chain().await.expect("take place 15 first");
+        let err = tx
+            .withdraw_global_script_version(&id(GLOBAL_VERSION), &id(ADMIN), LATER, 4)
+            .await
+            .expect_err("withdrawing after locking head must fail with LockOrder");
+        assert_eq!(err.kind(), ErrorKind::LockOrder);
+        let leaked: String = sqlx::query_scalar("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+            .fetch_one(&mut *tx.tx)
+            .await
+            .expect("read app.tenant_id");
+        assert_eq!(leaked, "", "withdrawal first_look must not leak app.tenant_id on LockOrder");
+        let _ = tx.rollback().await;
+
+        db.close().await;
+        database.destroy().await;
+    });
+}

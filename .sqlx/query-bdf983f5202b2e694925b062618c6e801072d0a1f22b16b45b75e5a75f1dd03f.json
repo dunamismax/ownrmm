@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"count!\"\n           FROM app.devices\n           WHERE policy_statement IS NOT NULL\n              OR policy_statement_id IS NOT NULL\n              OR policy_statement_sha256 IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bdf983f5202b2e694925b062618c6e801072d0a1f22b16b45b75e5a75f1dd03f"
+}

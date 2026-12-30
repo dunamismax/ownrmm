@@ -215,11 +215,22 @@ impl Withdrawal<'_> {
 
     /// Everything that waits now: every row in order, waiting for each.
     async fn first_look(&mut self) -> Result<(), Error> {
+        let result = self.first_look_inner().await;
+        match result {
+            Ok(()) => self.leave().await,
+            Err(err) => {
+                let _ = self.leave().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn first_look_inner(&mut self) -> Result<(), Error> {
         let tenants = self.waiting_tenants().await?;
         if matches!(self.library, Library::Global) {
             for tenant in &tenants {
-                self.enter(*tenant).await?;
                 self.held.take(Place::Tenant, *tenant, Hold::Shared)?;
+                self.enter(*tenant).await?;
                 sqlx::query!("SELECT id FROM app.tenants WHERE id = $1 FOR SHARE", *tenant)
                     .fetch_optional(&mut *self.tx)
                     .await?;
@@ -236,12 +247,26 @@ impl Withdrawal<'_> {
             self.enter(tenant).await?;
             self.cancel(tenant, &devices, Ask::Waiting).await?;
         }
-        self.leave().await
+        Ok(())
     }
 
     /// What was made since, with the version's row held: nothing is waited for. `false` when some row could
     /// not be had. These locks are above the version's and are not in the record: they cannot wait.
     async fn second_look(&mut self) -> Result<bool, Error> {
+        let result = self.second_look_inner().await;
+        match result {
+            Ok(done) => {
+                self.leave().await?;
+                Ok(done)
+            }
+            Err(err) => {
+                let _ = self.leave().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn second_look_inner(&mut self) -> Result<bool, Error> {
         for asked in 0..ASKS {
             let tenants = self.waiting_tenants().await?;
             if tenants.is_empty() {

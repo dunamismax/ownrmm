@@ -493,6 +493,12 @@ impl Db {
                 AND has_function_privilege(
                     to_regprocedure('app.x_service_queue_metrics()'), 'EXECUTE'
                 ) IS TRUE
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_constraint
+                    WHERE conrelid = to_regclass('app.device_uninstall_requests')
+                      AND conname = 'device_uninstall_requests_status'
+                      AND pg_get_constraintdef(oid) LIKE '%restore_quarantined%'
+                )
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

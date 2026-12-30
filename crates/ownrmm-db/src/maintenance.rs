@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Duration;
 
+use ownrmm_proto::alert::alert_event_id;
 use ownrmm_proto::audit::{AuditActor, AuditChain, ChainError, ChainVerifier};
 use ownrmm_proto::encoding::{Id, sha256};
 use ownrmm_proto::json::Value;
@@ -2054,6 +2055,10 @@ pub struct RestoreDatabaseReport {
     pub rollouts_paused: u64,
     /// Terminals that were open in the backup, ended (`MT-160`, item 5).
     pub terminals_ended: u64,
+    /// Pending `device_uninstall_requests` quarantined and/or signed statements cleared (`TM-53`, `MT-284`, `MT-322`, `Q-280`).
+    pub uninstall_requests_quarantined: u64,
+    /// Per-PC `devices.policy_statement*` columns cleared (`TM-53`, `MT-284`, `MT-322`).
+    pub device_policy_statements_cleared: u64,
     /// Partitions created or dropped by retention reconciliation.
     pub partitions_changed: u32,
     /// Expired `job_output` rows purged by retention reconciliation.
@@ -2177,6 +2182,37 @@ pub(crate) async fn restore_quarantine_db_with(
     .await?
     .rows_affected();
 
+    // TM-53, MT-284, MT-322, Q-280: quarantine pending remote uninstall requests and clear signed statements
+    // (a post-backup withdrawal may have taken back `remove_agent`, which cannot be undone once executed).
+    let uninstall_requests_quarantined = sqlx::query!(
+        "UPDATE app.device_uninstall_requests
+         SET status = CASE WHEN status = 'pending' THEN 'restore_quarantined' ELSE status END,
+             resolved_at = CASE
+                 WHEN status = 'pending' THEN 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'
+                 ELSE resolved_at
+             END,
+             statement = NULL
+         WHERE status = 'pending' OR statement IS NOT NULL",
+        now,
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    // TM-53, MT-284, MT-322: clear unused per-PC protection-floor exception statements before listeners reopen.
+    let device_policy_statements_cleared = sqlx::query!(
+        "UPDATE app.devices
+         SET policy_statement = NULL,
+             policy_statement_id = NULL,
+             policy_statement_sha256 = NULL
+         WHERE policy_statement IS NOT NULL
+            OR policy_statement_id IS NOT NULL
+            OR policy_statement_sha256 IS NOT NULL"
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
     if sessions_voided > 0
         || ceremonies_voided > 0
         || setup_tokens_voided > 0
@@ -2185,6 +2221,8 @@ pub(crate) async fn restore_quarantine_db_with(
         || signed_rules_disabled > 0
         || rollouts_paused > 0
         || terminals_ended > 0
+        || uninstall_requests_quarantined > 0
+        || device_policy_statements_cleared > 0
     {
         let record = AuditRecord {
             time_ms: now_ms,
@@ -2193,6 +2231,10 @@ pub(crate) async fn restore_quarantine_db_with(
             target: None,
             detail: BTreeMap::from([
                 ("ceremonies_voided".to_owned(), Value::Int(convert::ms(ceremonies_voided)?)),
+                (
+                    "device_policy_statements_cleared".to_owned(),
+                    Value::Int(convert::ms(device_policy_statements_cleared)?),
+                ),
                 ("jobs_lost".to_owned(), Value::Int(convert::ms(jobs.jobs_lost)?)),
                 ("rollouts_paused".to_owned(), Value::Int(convert::ms(rollouts_paused)?)),
                 ("sessions_voided".to_owned(), Value::Int(convert::ms(sessions_voided)?)),
@@ -2201,6 +2243,7 @@ pub(crate) async fn restore_quarantine_db_with(
                 ("tenants_with_lost_jobs".to_owned(), Value::Int(convert::ms(jobs.tenants_affected)?)),
                 ("terminals_ended".to_owned(), Value::Int(convert::ms(terminals_ended)?)),
                 ("trust_changes_dropped".to_owned(), Value::Int(convert::ms(trust_changes_dropped)?)),
+                ("uninstall_requests_quarantined".to_owned(), Value::Int(convert::ms(uninstall_requests_quarantined)?)),
             ]),
         };
         audit::append_platform(&mut tx, &[record]).await?;
@@ -2239,6 +2282,8 @@ pub(crate) async fn restore_quarantine_db_with(
         signed_rules_disabled,
         rollouts_paused,
         terminals_ended,
+        uninstall_requests_quarantined,
+        device_policy_statements_cleared,
         partitions_changed: retention.partitions_changed,
         expired_output_rows_deleted: retention.rows_deleted,
         expired_patch_evidence_rows_deleted,
@@ -2318,7 +2363,7 @@ pub(crate) async fn restore_revoke_device_with(
     }
 
     let device = sqlx::query!(
-        r#"SELECT revoked_at IS NOT NULL AS "revoked!"
+        r#"SELECT site_id, revoked_at IS NOT NULL AS "revoked!"
            FROM app.devices
            WHERE tenant_id = $1 AND id = $2
            FOR NO KEY UPDATE"#,
@@ -2387,6 +2432,176 @@ pub(crate) async fn restore_revoke_device_with(
          WHERE tenant_id = $1 AND device_id = $2 AND restore_reconcile_needed",
         tenant_uuid,
         device_uuid,
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    // Parity with `TenantTx::revoke_device` (`MT-140.4`): resolve pending remote uninstall requests and clear
+    // any attached `remove_agent` statement.
+    sqlx::query!(
+        "WITH targets AS MATERIALIZED (
+             SELECT r.id
+             FROM app.device_uninstall_requests AS r
+             WHERE r.tenant_id = $1 AND r.device_id = $2 AND r.status = 'pending'
+             ORDER BY r.id ASC
+             FOR NO KEY UPDATE OF r
+         )
+         UPDATE app.device_uninstall_requests AS r
+         SET status = 'device_revoked',
+             resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+             statement = NULL
+         FROM targets
+         WHERE r.tenant_id = $1 AND r.id = targets.id",
+        tenant_uuid,
+        device_uuid,
+        now,
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    // Parity with `TenantTx::revoke_device` (`MT-131.4`, `AL-17.2`): clear site offline lease on
+    // `{device.site_id} ∪ active member sites`, reset monitor states, resolve open device alerts with
+    // `alert_events`, and close active `site_offline_members`.
+    sqlx::query!(
+        "WITH targets AS MATERIALIZED (
+             SELECT s.id
+             FROM app.sites AS s
+             WHERE s.tenant_id = $1
+               AND (
+                   s.id = $2
+                   OR EXISTS (
+                       SELECT 1
+                       FROM app.site_offline_members AS m
+                       WHERE m.tenant_id = $1 AND m.device_id = $3
+                         AND m.site_id = s.id AND m.recovered_at IS NULL
+                   )
+               )
+             ORDER BY s.id ASC
+             FOR NO KEY UPDATE OF s
+         )
+         UPDATE app.sites AS s
+         SET site_offline_lease_until = NULL
+         FROM targets
+         WHERE s.tenant_id = $1 AND s.id = targets.id",
+        tenant_uuid,
+        device.site_id,
+        device_uuid,
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query!(
+        "WITH targets AS MATERIALIZED (
+             SELECT m.id
+             FROM app.monitor_states AS m
+             WHERE m.tenant_id = $1 AND m.device_id = $2
+             ORDER BY m.id ASC
+             FOR NO KEY UPDATE OF m
+         )
+         UPDATE app.monitor_states AS m
+         SET phase = 'healthy',
+             alert_id = NULL,
+             last_resolved_alert_id = COALESCE(m.alert_id, m.last_resolved_alert_id),
+             last_resolved_at = CASE
+                 WHEN m.alert_id IS NOT NULL THEN 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+                 ELSE m.last_resolved_at
+             END,
+             last_resolved_reason = CASE
+                 WHEN m.alert_id IS NOT NULL THEN 'device_revoked'
+                 ELSE m.last_resolved_reason
+             END,
+             consecutive_fail = 0,
+             first_fail_at = NULL,
+             consecutive_ok = 0,
+             first_ok_at = NULL,
+             flapping = false,
+             flapping_since = NULL,
+             flap_stable_since = NULL,
+             stale_due_at = NULL,
+             lease_until = NULL,
+             updated_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+         FROM targets
+         WHERE m.tenant_id = $1 AND m.id = targets.id",
+        tenant_uuid,
+        device_uuid,
+        now,
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let open_alerts = sqlx::query!(
+        r#"SELECT a.id, a.severity, a.last_event_seq
+           FROM app.alerts AS a
+           WHERE a.tenant_id = $1 AND a.device_id = $2 AND a.state <> 'resolved'
+           ORDER BY a.id ASC
+           FOR NO KEY UPDATE OF a"#,
+        tenant_uuid,
+        device_uuid,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for alert in open_alerts {
+        let next_seq = convert::unsigned(alert.last_event_seq)?.saturating_add(1);
+        let alert_id = convert::id(alert.id);
+        let event_id = alert_event_id(tenant_id, &alert_id, next_seq);
+        let event_uuid = convert::uuid(&event_id)?;
+        let next_seq_i64 = convert::ms(next_seq)?;
+        sqlx::query!(
+            "UPDATE app.alerts
+             SET state = 'resolved',
+                 resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                 resolved_reason = 'device_revoked',
+                 flapping = false,
+                 flapping_since = NULL,
+                 observation_stale = false,
+                 observation_stale_at = NULL,
+                 notify_due_at = NULL,
+                 lease_until = NULL,
+                 last_event_seq = $4,
+                 last_event_id = $5,
+                 version = CASE WHEN version < 9007199254740991 THEN version + 1 ELSE 9007199254740991 END
+             WHERE tenant_id = $1 AND id = $2",
+            tenant_uuid,
+            alert.id,
+            now,
+            next_seq_i64,
+            event_uuid,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            "INSERT INTO app.alert_events
+                 (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,
+                  actor_kind, actor_id, detail, occurred_at, notify_eligible)
+             VALUES ($1, $2, $3, $4, 'resolved', 'resolved', $5, false, false,
+                     'system', NULL, '{\"resolved_reason\":\"device_revoked\"}'::jsonb,
+                     'epoch'::timestamptz + $6::bigint * interval '1 millisecond', false)",
+            event_uuid,
+            tenant_uuid,
+            alert.id,
+            next_seq_i64,
+            alert.severity,
+            now,
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query!(
+        "WITH targets AS MATERIALIZED (
+             SELECT m.id
+             FROM app.site_offline_members AS m
+             WHERE m.tenant_id = $1 AND m.device_id = $2 AND m.recovered_at IS NULL
+             ORDER BY m.id ASC
+             FOR NO KEY UPDATE OF m
+         )
+         UPDATE app.site_offline_members AS m
+         SET recovered_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+         FROM targets
+         WHERE m.tenant_id = $1 AND m.id = targets.id",
+        tenant_uuid,
+        device_uuid,
+        now,
     )
     .execute(&mut *tx)
     .await?;
@@ -2584,6 +2799,10 @@ pub struct RestoreReadinessReport {
     pub running_rollouts: u64,
     /// Terminals that the database calls open (must be 0; `MT-160`, item 5).
     pub open_terminals: u64,
+    /// Pending `device_uninstall_requests` or non-null uninstall statements remaining (must be 0; `MT-284`, `MT-322`, `Q-280`).
+    pub pending_uninstall_requests: u64,
+    /// Non-null `devices.policy_statement*` rows remaining (must be 0; `MT-284`, `MT-322`).
+    pub device_policy_statements: u64,
 }
 
 impl RestoreReadinessReport {
@@ -2602,6 +2821,8 @@ impl RestoreReadinessReport {
             && self.enabled_signed_rules == 0
             && self.running_rollouts == 0
             && self.open_terminals == 0
+            && self.pending_uninstall_requests == 0
+            && self.device_policy_statements == 0
     }
 }
 
@@ -2620,7 +2841,7 @@ pub enum RestoreReleaseResult {
 }
 
 /// The rows that keep a restored server closed, in the order of [`RestoreReadinessReport`].
-async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 9], Error> {
+async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 11], Error> {
     let active_sessions =
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.sessions WHERE revoked_at IS NULL"#)
             .fetch_one(&mut *tx)
@@ -2663,6 +2884,22 @@ async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 9], Er
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.terminals WHERE ended_at IS NULL"#)
             .fetch_one(&mut *tx)
             .await?;
+    let pending_uninstall_requests = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!"
+           FROM app.device_uninstall_requests
+           WHERE status = 'pending' OR statement IS NOT NULL"#
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let device_policy_statements = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!"
+           FROM app.devices
+           WHERE policy_statement IS NOT NULL
+              OR policy_statement_id IS NOT NULL
+              OR policy_statement_sha256 IS NOT NULL"#
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     Ok([
         convert::unsigned(active_sessions)?,
         convert::unsigned(open_ceremonies)?,
@@ -2673,6 +2910,8 @@ async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 9], Er
         convert::unsigned(enabled_signed_rules)?,
         convert::unsigned(running_rollouts)?,
         convert::unsigned(open_terminals)?,
+        convert::unsigned(pending_uninstall_requests)?,
+        convert::unsigned(device_policy_statements)?,
     ])
 }
 
@@ -2762,6 +3001,8 @@ pub(crate) async fn release_restore_quarantine_with_options(
         enabled_signed_rules,
         running_rollouts,
         open_terminals,
+        pending_uninstall_requests,
+        device_policy_statements,
     ] = count_quarantine_blockers(&mut read_tx).await?;
     read_tx.rollback().await?;
 
@@ -2778,6 +3019,8 @@ pub(crate) async fn release_restore_quarantine_with_options(
         enabled_signed_rules,
         running_rollouts,
         open_terminals,
+        pending_uninstall_requests,
+        device_policy_statements,
     };
     if !readiness.is_ready() {
         connection.close().await?;
@@ -2801,6 +3044,8 @@ pub(crate) async fn release_restore_quarantine_with_options(
             rules_now,
             rollouts_now,
             terminals_now,
+            uninstalls_now,
+            policy_stmts_now,
         ] = counts;
         write_tx.rollback().await?;
         connection.close().await?;
@@ -2813,6 +3058,8 @@ pub(crate) async fn release_restore_quarantine_with_options(
         readiness.enabled_signed_rules = rules_now;
         readiness.running_rollouts = rollouts_now;
         readiness.open_terminals = terminals_now;
+        readiness.pending_uninstall_requests = uninstalls_now;
+        readiness.device_policy_statements = policy_stmts_now;
         return Ok(RestoreReleaseResult::Blocked(readiness));
     }
 

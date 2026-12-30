@@ -489,6 +489,7 @@ fn q_180_up_33_another_canary_cannot_prove_the_same_version_after_a_connection_r
         let pcs = [made(1, 1, "canary"), made(2, 2, "canary"), made(2, 3, "standard")];
         let Some(mut world) = World::start(&pcs).await else { return };
         world.reach(1).await;
+        assert!(matches!(world.offer(1, 1, T0 + HOUR, true).await, Offering::Offer(_)));
         world.installs(2, 2, T0 + HOUR).await;
         let back = said(UpdateState::RolledBack, Some("timeout_connect"));
         assert!(world.status(1, 1, &back, None, T0 + 2 * HOUR).await);
@@ -525,6 +526,7 @@ fn q_248_up_40_a_late_connection_rollback_counts_even_when_the_pc_leaves_before_
         let Some(mut world) = World::start(&[made(1, 1, "canary"), made(2, 2, "canary")]).await else { return };
         world.reach(1).await;
         let at = T0 + HOUR;
+        assert!(matches!(world.offer(1, 1, at, true).await, Offering::Offer(_)));
         let mut tx = world.begin().await;
         tx.lock_rollout(&new_id(1)).await.expect("locked");
         tx.set_rollout_state(&new_id(1), RolloutState::Ended, Some(&id(ADMIN)), at).await.expect("set");
@@ -532,7 +534,7 @@ fn q_248_up_40_a_late_connection_rollback_counts_even_when_the_pc_leaves_before_
         assert_eq!(open_rollout(&world.db).await.expect("read"), None);
         let back = said(UpdateState::RolledBack, Some("timeout_connect"));
         assert!(world.status(1, 1, &back, None, at + 1).await);
-        assert_eq!(world.state(1, 1).await, "rolled_back timeout_connect 0");
+        assert_eq!(world.state(1, 1).await, "rolled_back timeout_connect 1");
         // Only the ended rollout has this PC. Its individual bar cannot stop the new target.
         must(&mut world.admin, &format!("UPDATE app.devices SET revoked_at = now() WHERE id = '{}'", pc(1).as_str()))
             .await;
@@ -625,6 +627,7 @@ fn q_255_up_34_a_later_skip_cannot_hide_a_target_of_an_ended_rollout() {
         world.reach(1).await;
         assert_eq!(world.state(1, 1).await, "waiting 0");
         let at = T0 + HOUR;
+        assert!(matches!(world.offer(1, 1, at, true).await, Offering::Offer(_)));
         let mut tx = world.begin().await;
         tx.lock_rollout(&new_id(1)).await.expect("locked");
         tx.set_rollout_state(&new_id(1), RolloutState::Ended, Some(&id(ADMIN)), at).await.expect("set");
@@ -681,14 +684,15 @@ fn q_258_up_33_only_a_committed_higher_opening_counts_before_a_late_report() {
             let Some(mut world) = World::start(&pcs).await else { return };
             let (failed, higher) = (Version::new(1, 9, 9), Version::new(1, 10, 0));
             assert!(matches!(world.try_start(1, failed, T0).await, StartedRollout::Started(_)));
-            end_rollout(&world, 1, T0 + 1).await;
-            assert!(matches!(world.try_start(2, higher, T0 + 2).await, StartedRollout::Started(_)));
+            assert!(matches!(world.offer(1, 1, T0 + HOUR, true).await, Offering::Offer(_)));
+            end_rollout(&world, 1, T0 + HOUR + 1).await;
+            assert!(matches!(world.try_start(2, higher, T0 + HOUR + 2).await, StartedRollout::Started(_)));
             let waiting = [aside(1, 1, TargetState::Waiting, None), aside(2, 2, TargetState::Waiting, None)];
-            assert_eq!(world.set_aside(2, &waiting, T0 + 3).await, SetAside::Done);
+            assert_eq!(world.set_aside(2, &waiting, T0 + HOUR + 3).await, SetAside::Done);
             world.hello(2, 3, higher, true).await;
             let installed = UpdateStatus { version: higher, ..said(UpdateState::Installed, None) };
-            assert!(world.status(2, 3, &installed, None, T0 + HOUR).await);
-            let proof = T0 + 25 * HOUR;
+            assert!(world.status(2, 3, &installed, None, T0 + 2 * HOUR).await);
+            let proof = T0 + 26 * HOUR;
             world.seen(3, proof).await;
             let mut tx = PlatformTx::begin(&world.db).await.expect("begin");
             tx.lock_rollout(&new_id(2)).await.expect("locked");
@@ -720,14 +724,23 @@ fn q_258_up_33_only_a_committed_higher_opening_counts_before_a_late_report() {
 #[test]
 fn up_33_up_36_a_later_ring_blocks_promotion_only_for_a_connection_rollback() {
     run(async {
-        for (state, cause, may_open) in [
-            (UpdateState::Failed, "timeout_connect", true),
-            (UpdateState::RolledBack, "timeout_ack", true),
-            (UpdateState::RolledBack, "timeout_connect", false),
+        for (state, cause, offered, may_open) in [
+            (UpdateState::Failed, "timeout_connect", true, true),
+            (UpdateState::RolledBack, "timeout_ack", true, true),
+            (UpdateState::RolledBack, "timeout_connect", false, true),
+            (UpdateState::RolledBack, "timeout_connect", true, false),
         ] {
             let pcs = [made(1, 1, "critical"), made(2, 2, "canary")];
             let Some(mut world) = World::start(&pcs).await else { return };
             world.reach(1).await;
+            if offered {
+                // Simulate a critical target that already received an offer (e.g., after critical opened previously).
+                must(
+                    &mut world.admin,
+                    &format!("UPDATE app.agent_rollout_targets SET offers = 1 WHERE device_id = '{}'", pc(1).as_str()),
+                )
+                .await;
+            }
             world.installs(2, 2, T0 + HOUR).await;
             assert!(world.status(1, 1, &said(state, Some(cause)), None, T0 + 2 * HOUR).await);
             world.seen(2, T0 + 25 * HOUR).await;
@@ -746,13 +759,14 @@ fn q_254_up_36_a_lower_version_waits_for_a_proven_replacement_above_the_failed_v
         let Some(mut world) = World::start(&pcs).await else { return };
         let (lower, failed, higher) = (NEW, Version::new(1, 3, 1), Version::new(1, 4, 0));
         assert!(matches!(world.try_start(1, failed, T0).await, StartedRollout::Started(_)));
-        end_rollout(&world, 1, T0 + HOUR).await;
+        assert!(matches!(world.offer(1, 1, T0 + HOUR, true).await, Offering::Offer(_)));
+        end_rollout(&world, 1, T0 + HOUR + 1).await;
         assert!(matches!(world.try_start(2, lower, T0 + 2 * HOUR).await, StartedRollout::Started(_)));
         let at = T0 + 3 * HOUR;
         assert!(matches!(world.offer(2, 3, at, true).await, Offering::Offer(_)));
         let back = UpdateStatus { version: failed, ..said(UpdateState::RolledBack, Some("timeout_connect")) };
         assert!(world.status(1, 1, &back, None, at + 1).await);
-        assert_eq!(world.state(1, 1).await, "rolled_back timeout_connect 0");
+        assert_eq!(world.state(1, 1).await, "rolled_back timeout_connect 1");
         // Set aside the separate stop due to the reporting PC's bar on the lower version.
         let word = [aside(1, 1, TargetState::RolledBack, None)];
         assert_eq!(world.set_aside(2, &word, at + 2).await, SetAside::Done);
@@ -824,16 +838,25 @@ fn mt_190_up_36_a_repeat_can_supply_only_the_new_mark() {
         assert_eq!(count(&mut world.admin, marks).await, 0);
         must(&mut world.admin, &format!("UPDATE app.devices SET agent_version = NULL WHERE id = '{}'", pc(1).as_str()))
             .await;
-        // No ordinary target transition or new last outcome. The first repeat alone commits a mark.
-        assert!(world.status(1, 1, &back, None, T0 + 3).await);
-        assert!(!world.status(1, 1, &back, None, T0 + 4).await);
-        assert_eq!(world.state(1, 1).await, "rolled_back 0");
+        // SR-014 (`offers == 0`): repeating without an offer must NOT fabricate `connection_rollback = true`.
+        assert!(!world.status(1, 1, &back, None, T0 + 3).await);
+        assert_eq!(count(&mut world.admin, marks).await, 0);
+        // Once the target actually has `offers = 1` (e.g., offered before a repeat arrived with unreadable agent_version),
+        // the repeat commits ONLY the new `connection_rollback` mark and keeps the original outcome timestamp.
+        must(
+            &mut world.admin,
+            &format!("UPDATE app.agent_rollout_targets SET offers = 1 WHERE device_id = '{}'", pc(1).as_str()),
+        )
+        .await;
+        assert!(world.status(1, 1, &back, None, T0 + 4).await);
+        assert!(!world.status(1, 1, &back, None, T0 + 5).await);
+        assert_eq!(world.state(1, 1).await, "rolled_back 1");
         let mut read = scope(1).begin_read(&world.db).await.expect("begin");
         let last = read.device_update(&pc(1)).await.expect("read").outcome.expect("outcome");
         drop(read);
         assert_eq!((last.status, last.reported_at_ms), (back, T0));
         assert_eq!(count(&mut world.admin, marks).await, 1);
-        assert!(world.status(1, 1, &said(UpdateState::Failed, Some("download")), None, T0 + 5).await);
+        assert!(world.status(1, 1, &said(UpdateState::Failed, Some("download")), None, T0 + 6).await);
         assert_eq!(world.offer(2, 2, T0 + HOUR, true).await, Offering::Stopped);
         world.end().await;
     });
@@ -844,9 +867,10 @@ fn mt_44_up_36_an_empty_tally_still_checks_authority_and_the_version() {
     run(async {
         let Some(mut world) = World::start(&[made(1, 1, "canary"), made(2, 2, "canary")]).await else { return };
         world.reach(1).await;
+        assert!(matches!(world.offer(1, 1, T0 + HOUR, true).await, Offering::Offer(_)));
         let back = said(UpdateState::RolledBack, Some("timeout_connect"));
-        assert!(world.status(1, 1, &back, None, T0 + 1).await);
-        end_rollout(&world, 1, T0 + 2).await;
+        assert!(world.status(1, 1, &back, None, T0 + HOUR + 1).await);
+        end_rollout(&world, 1, T0 + HOUR + 2).await;
         for n in [1, 2] {
             must(
                 &mut world.admin,
@@ -854,15 +878,15 @@ fn mt_44_up_36_an_empty_tally_still_checks_authority_and_the_version() {
             )
             .await;
             if n == 1 {
-                assert!(matches!(world.try_start(2, NEW, T0 + 3).await, StartedRollout::Started(_)));
+                assert!(matches!(world.try_start(2, NEW, T0 + HOUR + 3).await, StartedRollout::Started(_)));
             }
         }
-        let worker = rollout_tally(&world.db, &new_id(2), &world.times, T0 + HOUR).await.expect("worker");
+        let worker = rollout_tally(&world.db, &new_id(2), &world.times, T0 + 2 * HOUR).await.expect("worker");
         assert!(worker.0.is_empty() && worker.is_stopped());
         let mut read = PlatformTx::begin_read(&world.db).await.expect("begin");
-        let view = read.sa_rollout_tally(&id(ADMIN), &new_id(2), &world.times, T0 + HOUR).await.expect("operator");
+        let view = read.sa_rollout_tally(&id(ADMIN), &new_id(2), &world.times, T0 + 2 * HOUR).await.expect("operator");
         assert_eq!(view, worker);
-        let denied = read.sa_rollout_tally(&id(&fixture_id(1, 0x40)), &new_id(2), &world.times, T0 + HOUR).await;
+        let denied = read.sa_rollout_tally(&id(&fixture_id(1, 0x40)), &new_id(2), &world.times, T0 + 2 * HOUR).await;
         assert_eq!(denied.expect_err("no super_admin").kind(), ErrorKind::Denied);
         drop(read);
         world.end().await;
@@ -1306,6 +1330,242 @@ fn mt_192_2_lock_tenants_to_start_aborts_when_budget_is_exhausted() {
             .expect("generous budget succeeds");
         assert_eq!(locked.len(), tenants.len());
         let _ = tx.rollback().await;
+
+        world.end().await;
+    });
+}
+
+/// `SR-012`, `MT-24`, `MT-26`, `MT-28`: `PlatformTx::set_pcs_aside` and `lock_tenants_to_start_within` must clear
+/// `app.tenant_id` (and restore `statement_timeout`) on every early `Ok(...)` or non-aborting `Err(...)` return.
+#[test]
+fn sr_012_mt_24_mt_26_mt_28_rollout_platform_helpers_clear_tenant_and_timeout_on_early_return() {
+    use std::time::Duration;
+
+    use sqlx::types::Uuid;
+
+    run(async {
+        let pcs = [made(1, 1, "canary"), made(2, 2, "canary")];
+        let Some(mut world) = World::start(&pcs).await else { return };
+        world.reach(1).await;
+
+        // 1. `set_pcs_aside` returning `Ok(SetAside::Changed)` must clear `app.tenant_id`.
+        let mut tx = world.begin().await;
+        tx.lock_rollout(&new_id(1)).await.expect("locked").expect("rollout");
+        let changed = tx
+            .set_pcs_aside(
+                &new_id(1),
+                &[aside(1, 1, TargetState::Failed, None)],
+                "wrong state",
+                &id(ADMIN),
+                &world.times,
+                T0,
+            )
+            .await
+            .expect("no error");
+        assert_eq!(changed, SetAside::Changed);
+        let leaked: String = sqlx::query_scalar("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+            .fetch_one(&mut *tx.tx)
+            .await
+            .expect("setting");
+        assert_eq!(leaked, "", "set_pcs_aside must clear app.tenant_id on SetAside::Changed");
+        let _ = tx.rollback().await;
+
+        // 2. `set_pcs_aside` returning `Ok(SetAside::Unknown)` must clear `app.tenant_id`.
+        let mut tx = world.begin().await;
+        tx.lock_rollout(&new_id(1)).await.expect("locked").expect("rollout");
+        let unknown = tx
+            .set_pcs_aside(
+                &new_id(1),
+                &[aside(1, 99, TargetState::Waiting, None)],
+                "missing device",
+                &id(ADMIN),
+                &world.times,
+                T0,
+            )
+            .await
+            .expect("no error");
+        assert_eq!(unknown, SetAside::Unknown);
+        let leaked: String = sqlx::query_scalar("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+            .fetch_one(&mut *tx.tx)
+            .await
+            .expect("setting");
+        assert_eq!(leaked, "", "set_pcs_aside must clear app.tenant_id on SetAside::Unknown");
+        let _ = tx.rollback().await;
+
+        // 3. `lock_tenants_to_start_within` returning `Err(Unavailable)` must clear `app.tenant_id` AND restore `statement_timeout`.
+        must(
+            &mut world.admin,
+            "INSERT INTO app.tenants (id, name, created_at)
+             SELECT md5('sr012-budget-' || n)::uuid, 'SR012 ' || n, now()
+             FROM generate_series(1, 30) AS n",
+        )
+        .await;
+        let rows = super::texts(&mut world.admin, "SELECT id::text FROM app.tenants ORDER BY id ASC").await;
+        let tenants: Vec<Uuid> = rows.iter().map(|s| Uuid::parse_str(s).expect("uuid")).collect();
+        let mut tx = world.begin().await;
+        let timeout_before: String = sqlx::query_scalar("SELECT current_setting('statement_timeout')")
+            .fetch_one(&mut *tx.tx)
+            .await
+            .expect("timeout before");
+        let err =
+            tx.lock_tenants_to_start_within(tenants, Duration::from_millis(1)).await.expect_err("exhausted budget");
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+        let leaked: String = sqlx::query_scalar("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+            .fetch_one(&mut *tx.tx)
+            .await
+            .expect("setting");
+        let timeout_after: String = sqlx::query_scalar("SELECT current_setting('statement_timeout')")
+            .fetch_one(&mut *tx.tx)
+            .await
+            .expect("timeout after");
+        assert_eq!(leaked, "", "lock_tenants_to_start_within must clear app.tenant_id on Unavailable");
+        assert_eq!(
+            timeout_after, timeout_before,
+            "lock_tenants_to_start_within must restore statement_timeout on Unavailable"
+        );
+        let _ = tx.rollback().await;
+
+        world.end().await;
+    });
+}
+
+/// `SR-014`, `Q-180`, `Q-248`, `Q-255`, `Q-310`:
+/// - An unoffered PC (`offers == 0`) reporting `rolled_back / timeout_connect` must NEVER set `connection_rollback = true`
+///   or permanently burn that version for other tenants; an actually offered PC (`offers > 0`) still triggers `R-5`.
+/// - A single compromised endpoint forging `barred_version = 65535.65535.65535` must keep its own per-device bar (`Q-57`)
+///   without pre-poisoning/stopping future rollouts across tenants.
+#[test]
+fn sr_014_q_310_unoffered_pc_cannot_burn_version_or_poison_future_rollouts_with_forged_bar() {
+    run(async {
+        let pcs = [made(1, 1, "critical"), made(2, 2, "canary"), made(2, 3, "canary")];
+        let Some(mut world) = World::start(&pcs).await else { return };
+
+        // Part A: forged `barred_version = 65535.65535.65535` from compromised critical PC in Tenant 1.
+        let forged = UpdateStatus {
+            version: Version::new(65_535, 65_535, 65_535),
+            state: UpdateState::RolledBack,
+            reason: Some("boot_limit".to_owned()),
+        };
+        assert!(world.status(1, 1, &forged, None, T0).await);
+        let mut read = scope(1).begin_read(&world.db).await.expect("read");
+        assert_eq!(
+            read.device_update(&pc(1)).await.expect("dev update").barred,
+            Some(Version::new(65_535, 65_535, 65_535)),
+            "Q-57 self-bar must remain stored for the reporting device"
+        );
+        drop(read);
+
+        // Start rollout 1 for 1.3.0 (`NEW`): must NOT be stopped by the forged unoffered bar!
+        assert!(matches!(world.try_start(1, NEW, T0 + 10).await, StartedRollout::Started(_)));
+        let tally1 = rollout_tally(&world.db, &new_id(1), &world.times, T0 + HOUR).await.expect("tally 1");
+        assert!(!tally1.is_stopped(), "forged 65535.65535.65535 bar must NOT immediately stop future rollouts");
+        assert!(
+            matches!(world.offer(2, 2, T0 + HOUR, true).await, Offering::Offer(_)),
+            "Tenant 2 canary must receive offer despite Tenant 1 forged bar"
+        );
+        end_rollout(&world, 1, T0 + 2 * HOUR).await;
+
+        // Part B: unoffered PC (`offers == 0`) in critical ring reporting `timeout_connect` for rollout 2 (`1.4.0`)
+        // must NOT set `connection_rollback = true` or burn `1.4.0` globally.
+        let v14 = Version::new(1, 4, 0);
+        assert!(matches!(world.try_start(2, v14, T0 + 3 * HOUR).await, StartedRollout::Started(_)));
+        let forged_conn =
+            UpdateStatus { version: v14, state: UpdateState::RolledBack, reason: Some("timeout_connect".to_owned()) };
+        assert!(world.status(1, 1, &forged_conn, None, T0 + 3 * HOUR + 1).await);
+        assert_eq!(
+            count(&mut world.admin, "SELECT count(*) FROM app.agent_rollout_targets WHERE connection_rollback").await,
+            0,
+            "unoffered PC (offers == 0) must never set connection_rollback = true"
+        );
+        // Set aside the individual rolled_back row on critical PC 1 -> rollout 2 is NOT stopped and Tenant 2 canaries proceed.
+        let word = [aside(1, 1, TargetState::RolledBack, Some("timeout_connect"))];
+        assert_eq!(world.set_aside(2, &word, T0 + 3 * HOUR + 2).await, SetAside::Done);
+        let tally2 = rollout_tally(&world.db, &new_id(2), &world.times, T0 + 4 * HOUR).await.expect("tally 2");
+        assert!(!tally2.is_stopped(), "setting aside unoffered critical PC must clear stop (no permanent burn)");
+        assert!(matches!(world.offer(2, 2, T0 + 4 * HOUR, true).await, Offering::Offer(_)));
+
+        // Control (`Q-180`, `R-5`): once canary PC 2 ACTUALLY received an offer (`offers == 1`) and reports
+        // `timeout_connect`, `connection_rollback = true` IS recorded and permanently stops `1.4.0` even after set-aside.
+        assert!(world.status(2, 2, &forged_conn, None, T0 + 4 * HOUR + 1).await);
+        assert_eq!(
+            count(&mut world.admin, "SELECT count(*) FROM app.agent_rollout_targets WHERE connection_rollback").await,
+            1,
+            "actually offered PC (offers > 0) must still record connection_rollback = true (Q-180 / R-5)"
+        );
+        let word2 = [aside(2, 2, TargetState::RolledBack, Some("timeout_connect"))];
+        assert_eq!(world.set_aside(2, &word2, T0 + 4 * HOUR + 2).await, SetAside::Done);
+        assert_eq!(world.offer(2, 3, T0 + 4 * HOUR + 3, true).await, Offering::Stopped);
+
+        world.end().await;
+    });
+}
+
+/// `SR-017`: `TenantTx::hold_rollout_for_device_status` skips locking `app.platform_state` when the device has no
+/// offered unmarked target for the reported version, and escalates to the exclusive `platform_state` lock only when
+/// an offered unmarked target exists.
+#[test]
+fn sr_017_hold_rollout_for_device_status_skips_platform_lock_without_offered_target() {
+    run(async {
+        let pcs = [made(1, 1, "canary"), made(2, 2, "canary")];
+        let Some(mut world) = World::start(&pcs).await else { return };
+        let back = said(UpdateState::RolledBack, Some("timeout_connect"));
+
+        // Hold `app.platform_state` exclusively: an unoffered device calling `hold_rollout_for_device_status`
+        // MUST NOT block on `app.platform_state` and returns `Ok(false)`.
+        let mut holder = PlatformTx::begin(&world.db).await.expect("begin holder");
+        holder.lock_platform_state().await.expect("lock platform_state");
+
+        let mut tx = scope(1).begin(&world.db).await.expect("begin tx");
+        let escalated =
+            tokio::time::timeout(std::time::Duration::from_secs(2), tx.hold_rollout_for_device_status(&pc(1), &back))
+                .await
+                .expect("unoffered device must not block on platform_state")
+                .expect("no error");
+        assert!(!escalated, "no offered target => must not acquire exclusive platform_state lock");
+        tx.lock_tenant(Hold::Shared).await.expect("tenant");
+        let out = tx
+            .commit_update_status(&new_id(91_001), &pc(1), &back, None, &world.times, T0)
+            .await
+            .expect("commit status");
+        assert_eq!(out, CommitUpdateStatusOutcome::Stored);
+        tx.commit().await.expect("commit");
+        let _ = holder.rollback().await;
+
+        // Now start a rollout for 1.4.0 and actually offer it to `pc(2)`: `hold_rollout_for_device_status`
+        // MUST escalate (`Ok(true)`) and serialize against `app.platform_state` before marking `connection_rollback`.
+        let v14 = Version::new(1, 4, 0);
+        let back14 =
+            UpdateStatus { version: v14, state: UpdateState::RolledBack, reason: Some("timeout_connect".to_owned()) };
+        assert!(matches!(world.try_start(1, v14, T0 + 10).await, StartedRollout::Started(_)));
+        assert!(matches!(world.offer(2, 2, T0 + HOUR, true).await, Offering::Offer(_)));
+
+        let mut tx = scope(2).begin(&world.db).await.expect("begin tx2");
+        let escalated = tx.hold_rollout_for_device_status(&pc(2), &back14).await.expect("escalate");
+        assert!(escalated, "offered target must acquire exclusive platform_state lock");
+        tx.lock_tenant(Hold::Shared).await.expect("tenant");
+        let out = tx
+            .commit_update_status(&new_id(91_002), &pc(2), &back14, None, &world.times, T0 + HOUR + 1)
+            .await
+            .expect("commit status 14");
+        assert_eq!(out, CommitUpdateStatusOutcome::Stored);
+        tx.commit().await.expect("commit 14");
+        assert_eq!(
+            count(&mut world.admin, "SELECT count(*) FROM app.agent_rollout_targets WHERE connection_rollback").await,
+            1
+        );
+
+        // Repeat from `pc(2)` AFTER `connection_rollback` is already marked must skip `platform_state` again!
+        let mut holder = PlatformTx::begin(&world.db).await.expect("begin holder 2");
+        holder.lock_platform_state().await.expect("lock platform_state 2");
+        let mut tx = scope(2).begin(&world.db).await.expect("begin tx3");
+        let escalated_again =
+            tokio::time::timeout(std::time::Duration::from_secs(2), tx.hold_rollout_for_device_status(&pc(2), &back14))
+                .await
+                .expect("already-marked target must not block on platform_state")
+                .expect("no error");
+        assert!(!escalated_again, "already-marked target must not re-acquire platform_state lock");
+        let _ = tx.rollback().await;
+        let _ = holder.rollback().await;
 
         world.end().await;
     });

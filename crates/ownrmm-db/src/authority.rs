@@ -181,6 +181,17 @@ pub(crate) const ONE: Uuid = Uuid::nil();
 /// greater than every real row identifier, so a later single-row lock at the same ordered place is refused.
 pub(crate) const ALL: Uuid = Uuid::max();
 
+/// How the transaction checked rollout locks before storing a `timeout_connect` rollback (`MT-192`, `SR-017`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ConnectionRollbackGuard {
+    #[default]
+    None,
+    /// Pre-check confirmed no matching offered (`offers > 0`) target exists; `platform_state` was not locked.
+    NoOfferedTarget,
+    /// Acquired `Place::PlatformState` (`E`) and any open `Place::AgentRollout` (`E`).
+    Exclusive,
+}
+
 /// The locks one transaction holds, in the order it took them.
 #[derive(Debug, Default)]
 pub(crate) struct Held {
@@ -188,8 +199,8 @@ pub(crate) struct Held {
     /// The operators this transaction inserted. Nobody can wait for a row that is not committed, so such a
     /// row and the rows made for it have no turn in the order.
     made: Vec<Uuid>,
-    /// MT-192. Includes the case where the protected lookup found no open rollout.
-    pub(crate) checked_connection_rollback: bool,
+    /// MT-192. Tracks whether rollout locks were checked for a `timeout_connect` status report.
+    pub(crate) connection_rollback_guard: ConnectionRollbackGuard,
 }
 
 fn out_of_order(context: &'static str) -> Error {

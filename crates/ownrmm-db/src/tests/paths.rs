@@ -270,6 +270,60 @@ fn mt_40_presence_touches_three_columns_of_the_pairs_it_was_given() {
     });
 }
 
+/// `SR-011`, `MT-35`, `MT-40`: `app.x_presence_flush` must reject 2D arrays (which bypass `array_length(..., 1)`)
+/// and `p_epoch IS NULL` with SQLSTATE `22023`.
+#[test]
+fn sr_011_mt_35_mt_40_x_presence_flush_rejects_2d_arrays_and_null_epoch() {
+    run(async {
+        let Some((database, _admin)) = two_tenants().await else { return };
+        let mut web = super::web(&database).await;
+
+        let two_d_over_cap = exec(
+            &mut web,
+            "SELECT app.x_presence_flush(
+                 1,
+                 array_fill('00000000-0000-0000-0000-000000000001'::uuid, ARRAY[5000, 2]),
+                 array_fill('00000000-0000-0000-0000-000000000002'::uuid, ARRAY[5000, 2]),
+                 array_fill(now(), ARRAY[5000, 2]),
+                 array_fill(true, ARRAY[5000, 2])
+             )",
+        )
+        .await
+        .expect_err("2D arrays exceeding 5000 elements must be refused");
+        assert_eq!(super::sqlstate(&two_d_over_cap), "22023");
+
+        let two_d_small = exec(
+            &mut web,
+            "SELECT app.x_presence_flush(
+                 1,
+                 array_fill('00000000-0000-0000-0000-000000000001'::uuid, ARRAY[2, 2]),
+                 array_fill('00000000-0000-0000-0000-000000000002'::uuid, ARRAY[2, 2]),
+                 array_fill(now(), ARRAY[2, 2]),
+                 array_fill(true, ARRAY[2, 2])
+             )",
+        )
+        .await
+        .expect_err("any 2D array must be refused");
+        assert_eq!(super::sqlstate(&two_d_small), "22023");
+
+        let null_epoch = exec(
+            &mut web,
+            "SELECT app.x_presence_flush(
+                 NULL,
+                 ARRAY['00000000-0000-0000-0000-000000000001'::uuid],
+                 ARRAY['00000000-0000-0000-0000-000000000002'::uuid],
+                 ARRAY[now()],
+                 ARRAY[true]
+             )",
+        )
+        .await
+        .expect_err("NULL epoch must be refused");
+        assert_eq!(super::sqlstate(&null_epoch), "22023");
+
+        database.destroy().await;
+    });
+}
+
 // Also MT-93: the limit holds, and the lease is what a second worker respects.
 #[test]
 fn mt_41_a_sweep_claims_with_a_lease_that_expires_and_skips_archived_tenants() {

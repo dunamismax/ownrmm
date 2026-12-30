@@ -295,7 +295,7 @@ impl Target {
         if self.state == TargetState::Offered && is_past(self.offered_at_ms, times.offer_life_ms, now_ms) {
             if self.answer == Some(Answer::Busy) {
                 // `UP-39`: a PC that is always busy does not take a place again and again.
-                self.offers = (self.offers + 1).min(ROLLOUT_OFFERS);
+                self.offers = self.offers.saturating_add(1).min(ROLLOUT_OFFERS);
             }
             self.become_(TargetState::Missing, None);
         }

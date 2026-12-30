@@ -429,6 +429,50 @@ fn mt_62_pr_175_save_compiled_policy_preserves_version_on_same_hash_and_clears_l
     });
 }
 
+/// `SR-013`, `MT-95`, `MT-114`: `TenantTx::assign_policy` must require `Place::Tenant` held exclusively.
+#[test]
+fn sr_013_mt_95_mt_114_assign_policy_requires_exclusive_tenant_lock() {
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let mut admin = database.connect_as_superuser(true).await;
+        seed_platform(&mut admin).await;
+        seed_tenant(&mut admin, 1).await;
+        admin.close().await.expect("close admin");
+
+        let device_id = id(&fixture_id(1, 6));
+        let db = database.connect(4).await;
+        let scope = TenantScope::for_device(&db, &device_id).await.expect("scope").expect("device scope");
+        let admin_id = id(ADMIN);
+        let policy_id = new_id(9201);
+        let mut tx = scope.begin(&db).await.expect("begin setup");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant excl"), Some(false));
+        tx.create_policy(&policy_id, DEFENDER_FAMILY, "GuardTest", "{}", &admin_id, T0).await.expect("create policy");
+        tx.commit().await.expect("commit setup");
+
+        // 1. No tenant lock at all -> LockOrder.
+        let mut tx = scope.begin(&db).await.expect("begin unlocked");
+        let err = tx
+            .assign_policy(&new_id(9202), &policy_id, DEFENDER_FAMILY, &PolicyTarget::Tenant, &admin_id, T0)
+            .await
+            .expect_err("unlocked assign_policy must fail with LockOrder");
+        assert_eq!(err.kind(), ErrorKind::LockOrder);
+        let _ = tx.rollback().await;
+
+        // 2. Shared tenant lock only -> LockOrder.
+        let mut tx = scope.begin(&db).await.expect("begin shared");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant shared"), Some(false));
+        let err = tx
+            .assign_policy(&new_id(9203), &policy_id, DEFENDER_FAMILY, &PolicyTarget::Tenant, &admin_id, T0)
+            .await
+            .expect_err("shared-locked assign_policy must fail with LockOrder");
+        assert_eq!(err.kind(), ErrorKind::LockOrder);
+        let _ = tx.rollback().await;
+
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
 /// `DF-56`, `PR-174`, `MT-113`: `commit_policy_report` stores and reads back all 9 `DF-56` states with full
 /// metadata (including near-`2^53 - 1` `collected_at_ms`), enforces idempotency (`Duplicate`) and monotonic
 /// `sequence` (`Stale` for lower sequence and equal sequence with different `report_id`), and clears compliance
