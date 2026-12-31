@@ -568,6 +568,7 @@ mod tests {
         use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
         use windows_sys::Win32::Security::{
             DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            SetKernelObjectSecurity,
         };
         use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
 
@@ -580,21 +581,19 @@ mod tests {
 
         impl Drop for RestoreOnDrop {
             fn drop(&mut self) {
-                if let Ok(open_sd) = OwnedSecurityDescriptor::from_sddl("D:P(A;;FA;;;WD)")
-                    && let Ok(dacl) = open_sd.dacl_ptr()
-                {
+                if let Ok(open_sd) = OwnedSecurityDescriptor::from_sddl("D:P(A;;FA;;;WD)") {
                     for path in &self.locked {
                         if let Ok(handle) = open_no_follow(path, WRITE_DAC) {
-                            // SAFETY: `handle` has `WRITE_DAC` via the `OW` ACE; `dacl` lives inside `open_sd`.
+                            // `SetKernelObjectSecurity` calls `NtSetSecurityObject` directly and requires only
+                            // `WRITE_DAC` (granted by the `OW` ACE), whereas `SetSecurityInfo` with
+                            // `PROTECTED_DACL_SECURITY_INFORMATION` also queries the descriptor (`READ_CONTROL`).
+                            // SAFETY: `handle` has `WRITE_DAC`; `open_sd` holds a valid self-relative security
+                            // descriptor for the duration of the call.
                             unsafe {
-                                let _ = SetSecurityInfo(
+                                let _ = SetKernelObjectSecurity(
                                     handle.raw(),
-                                    SE_FILE_OBJECT,
-                                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                                    ptr::null_mut(),
-                                    ptr::null_mut(),
-                                    dacl,
-                                    ptr::null_mut(),
+                                    DACL_SECURITY_INFORMATION,
+                                    open_sd.security_attributes().lpSecurityDescriptor,
                                 );
                             }
                         }
@@ -628,14 +627,20 @@ mod tests {
         let user_sid = (!is_system).then(|| SidBuf::current_process_user().expect("current process user SID"));
 
         for target in [&file_pol, &dir_pol] {
+            // `SetSecurityInfo` with `PROTECTED_DACL_SECURITY_INFORMATION` internally queries the existing
+            // security descriptor, so the handle must include `READ_CONTROL` alongside `WRITE_DAC`.
             let (access, info_flags, owner_ptr) = if let Some(ref sid) = user_sid {
                 (
-                    WRITE_OWNER | WRITE_DAC,
+                    WRITE_OWNER | WRITE_DAC | READ_CONTROL,
                     OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                     sid.as_psid(),
                 )
             } else {
-                (WRITE_DAC, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, ptr::null_mut())
+                (
+                    WRITE_DAC | READ_CONTROL,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                )
             };
             let handle = open_no_follow(target, access).expect("open target to apply deny DACL");
             // SAFETY: `handle` has the requested security write rights; `owner_ptr` and `deny_dacl` are valid.
