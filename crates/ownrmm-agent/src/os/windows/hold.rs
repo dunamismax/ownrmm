@@ -562,17 +562,72 @@ mod tests {
     #[test]
     fn wu_16_wu_166_tm_39_file_says_bypasses_user_deny_dacl_with_backup_privilege() {
         use super::super::acl::{
-            CustodyError, OwnedSecurityDescriptor, SidBuf, ThreadBackupPrivilege, is_current_process_local_system,
-            open_no_follow,
+            OwnedSecurityDescriptor, SidBuf, ThreadBackupPrivilege, is_current_process_local_system, open_no_follow,
+        };
+        use super::super::handle::OwnedHandle;
+        use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FILE_COMPLETE_IF_OPLOCKED, FILE_OPEN, FILE_OPEN_REPARSE_POINT, NtCreateFile,
+        };
+        use windows_sys::Win32::Foundation::{
+            HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED, UNICODE_STRING,
         };
         use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
         use windows_sys::Win32::Security::{
             DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
             SetKernelObjectSecurity,
         };
-        use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+            WRITE_DAC, WRITE_OWNER,
+        };
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
         let _shared = super::super::tests::handle_activity_shared();
+
+        /// Opens `name` under `parent` for `READ_CONTROL | FILE_READ_ATTRIBUTES` via `NtCreateFile` WITHOUT
+        /// `FILE_OPEN_FOR_BACKUP_INTENT`. Unlike `open_no_follow` (`CreateFileW` with `FILE_FLAG_BACKUP_SEMANTICS`)
+        /// or `std::fs::read_dir` (`FindFirstFileExW`, which also requests backup intent), omitting
+        /// `FILE_OPEN_FOR_BACKUP_INTENT` guarantees the kernel enforces the deny DACL on both files and
+        /// directories even when the process token already has `SeBackupPrivilege` enabled (as on CI runners).
+        fn open_metadata_without_backup_intent(parent: &Path, name: &str) -> NTSTATUS {
+            let dir = open_no_follow(parent, FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
+                .expect("open parent dir for non-backup-intent check");
+            let mut wide: Vec<u16> = name.encode_utf16().collect();
+            let bytes = u16::try_from(wide.len().saturating_mul(2)).expect("name fits in UNICODE_STRING");
+            let unicode = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: wide.as_mut_ptr() };
+            let attributes = OBJECT_ATTRIBUTES {
+                Length: u32::try_from(std::mem::size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(0),
+                RootDirectory: dir.raw(),
+                ObjectName: &unicode,
+                Attributes: OBJ_CASE_INSENSITIVE,
+                SecurityDescriptor: ptr::null(),
+                SecurityQualityOfService: ptr::null(),
+            };
+            let mut raw: HANDLE = ptr::null_mut();
+            let mut status_block = IO_STATUS_BLOCK::default();
+            // SAFETY: `attributes`, `unicode`, `wide`, and `dir` remain valid across `NtCreateFile`; `raw` and
+            // `status_block` are valid out-pointers. `CreateOptions` intentionally omits `FILE_OPEN_FOR_BACKUP_INTENT`.
+            let status: NTSTATUS = unsafe {
+                NtCreateFile(
+                    &mut raw,
+                    READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    &attributes,
+                    &mut status_block,
+                    ptr::null(),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    FILE_OPEN,
+                    FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED,
+                    ptr::null(),
+                    0,
+                )
+            };
+            if status >= 0 {
+                drop(OwnedHandle::new(raw));
+            }
+            status
+        }
 
         struct RestoreOnDrop {
             root: PathBuf,
@@ -626,7 +681,7 @@ mod tests {
         let deny_dacl = deny_sd.dacl_ptr().expect("extract deny DACL");
         let user_sid = (!is_system).then(|| SidBuf::current_process_user().expect("current process user SID"));
 
-        for target in [&file_pol, &dir_pol] {
+        for (parent, target) in [(&file_dir, &file_pol), (&dir_dir, &dir_pol)] {
             // `SetSecurityInfo` with `PROTECTED_DACL_SECURITY_INFORMATION` internally queries the existing
             // security descriptor, so the handle must include `READ_CONTROL` alongside `WRITE_DAC`.
             let (access, info_flags, owner_ptr) = if let Some(ref sid) = user_sid {
@@ -659,14 +714,29 @@ mod tests {
             drop(handle);
             cleanup.locked.push(target.clone());
 
-            // Without `SeBackupPrivilege`, `READ_CONTROL` must be denied even for the file owner.
+            // Without `FILE_OPEN_FOR_BACKUP_INTENT`, `READ_CONTROL` must be denied even for the file owner
+            // and even if the process token already has `SeBackupPrivilege` enabled.
             assert_eq!(
-                open_no_follow(target, READ_CONTROL).unwrap_err(),
-                CustodyError::PermissionDenied,
-                "normal READ_CONTROL must be blocked by deny DACL on {}",
+                open_metadata_without_backup_intent(parent, "ntuser.pol"),
+                STATUS_ACCESS_DENIED,
+                "non-backup-intent READ_CONTROL must be blocked by deny DACL on {}",
                 target.display()
             );
         }
+
+        // Standard non-backup-intent file opens must also be blocked on the planted file.
+        assert_eq!(
+            open_user_file_no_follow(&file_dir, &[], "ntuser.pol", FILE_READ_DATA | READ_CONTROL, 0).unwrap_err(),
+            RelativeOpenError::AccessDenied,
+            "open_user_file_no_follow without backup intent must be blocked by deny DACL on {}",
+            file_pol.display()
+        );
+        assert_eq!(
+            File::open(&file_pol).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "standard File::open must be blocked by deny DACL on {}",
+            file_pol.display()
+        );
 
         let has_backup_priv = {
             let probe = ThreadBackupPrivilege::try_enable();
