@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track O · Verified shared recovery permissions locally for `P5.3d` on the `69d26ac` baseline.**
+
+- Reproduced excess grants on both archive forms. Three [synthetic restores](restore-drill.md#synthetic-permission-regression-p53d) matched all 1,338 entries. Verified lz4 and omitted compression settings on a build with lz4.
+- Required independent source evidence before sanitation. The earlier rewind, offline revocation and fresh sign-in rehearsal now uses the same private socket drill.
+- Passed 42 restore cases, 51 workflow cases, 210 filter cases and 803 server tests with 6 ignored. The manual recovery commands passed for both archive forms.
+- Keep backups without protected evidence closed. Shared backup automation and a live drill need separate approval (`Q-313`). Independent validation of both corrections and the `P6.5b` re-audit remain open.
+
 - [x] **P5.3d · Verify shared recovery permissions** · Track O · Depends on: P5.3c (closed), P6.3 (closed)
   - Spec: TM-33, TM-34, TM-53, [TM-74](spec/docker-kit.md), MT-18–22, MT-320–323. Touches: `deploy/restore-drill.sh`, `deploy/README.md`, related tests and [recovery](restore-drill.md) and [incident](incident-runbook.md) instructions. Use disposable PostgreSQL 18 and synthetic data only.
   - [x] Reproduce the excess grants from the previous restore order. Correct the shared procedure and compare actual source and restored permissions for both the synchronized app-only archive and the full custom archive with create metadata. Check column grants, audit immutability, denied direct partition and migration ledger access, owner defaults, global PUBLIC restrictions and grants on fresh objects. Refuse missing or mismatched evidence. Preserve isolation, non-superuser restore, quarantine and all existing acceptance checks.

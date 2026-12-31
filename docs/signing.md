@@ -2,19 +2,21 @@
 
 How an operator signs a script, so that a PC can tell that a person wanted it to run and not only the server. The rules behind this guide are in [spec/signed-intent.md](spec/signed-intent.md).
 
-> **Where this stands (2026-12-29).** In **signed-script mode** (the default for every new tenant, `D-13`), a PC checks each script, each protection-weakening policy exception, and each remote agent removal against keys the server never holds, and accepts agent updates only from the offline release keys (`D-12`). A standalone hostile server holding the live PostgreSQL 18 database and server TLS key failed all 64 attacks across 7 categories on Windows 10, Windows 11, and Windows Server 2019 ([hostile-server proof](hostile-server-proof.md)), with explicit limits ([threat model §6](spec/threat-model.md#6-what-remains), including `Q-156` restarts). A rule, which runs a script by itself, is [signed once for many runs](#sign-a-rule). There is no public 1.0 release yet: lab builds come from this repository.
+> **Disposable labs only.** For an installer or update, see [Verify a signed release](deploying.md#verify-a-signed-release). This guide covers a different decision. A tenant operator authorizes work on a PC. The project's release key cannot grant that permission.
 
-**Your first time?** Do these three parts in order: [set up a tenant](#set-up-a-tenant), steps 1 to 5; put one PC into signed-script mode ([a new one](../installer/windows/msi/README.md), or [one that has the agent](#bring-pcs-that-are-enrolled-already-into-signed-script-mode)); and [sign a script](#sign-a-script). Allow half an hour. If you follow this guide as a test of it, use the [record of the walkthrough](lab-walkthrough.md#step-8--sign-a-script-and-time-it-r-17), and write the times down as you go.
+New tenants default to signed-script mode. The agent checks scripts, rules, protection exceptions and remote removal against keys held separately from the server. It refuses an interactive shell. The [hostile-server test](hostile-server-proof.md) at `45349ea` covered 64 cases on each of Windows 10, Windows 11 and Server 2019. [Limits](#what-a-signature-does-not-do) include restarts. The [release-candidate repeat and further internal review](security.md#16-reporting-a-vulnerability) are pending.
+
+**First run.** [Set up the tenant](#set-up-a-tenant), [install the agent](deploying.md#one-pc) on one lab PC or [join an enrolled PC](#bring-pcs-that-are-enrolled-already-into-signed-script-mode), then [sign a script](#sign-a-script). The [timed walkthrough](lab-walkthrough.md#step-8--sign-a-script-and-time-it-r-17) is still open. Use synthetic data and throwaway tenant keys.
 
 ## What you need
 
-- **Your own PC with Windows 10 or 11** (macOS and Linux work too), and the one program `ownrmm-cli.exe`. Nothing else has to be installed.
+- **A trusted operator computer** with `ownrmm-cli.exe` on Windows x64 or `ownrmm-cli` built from source on macOS or Linux. The [Windows platform limits](deploying.md#windows-platforms-and-builds) apply to the managed PC.
 - **The right PC.** If a server is taken over, it can run its own code on any PC that it manages and that does not check signatures. There it could read your key. So the tool makes and uses your key only on
   - a PC without the OwnRMM agent, or
   - a PC **in signed-script mode for a tenant that you have entered in the tool** ([step 4](#set-up-a-tenant)). The tool asks the agent there each time, and refuses if it gets no clear answer.
 
   **The root key is never used on a PC with the agent.** And if a PC had the agent for a while without the mode, think of it as one where somebody else may have been: install Windows again before you keep a key there.
-- **The program from a source you trust**, which is never the OwnRMM server. Take it from where you got the server's release, and compare its checksum. For now that means building it: `cargo build -p ownrmm-cli --release --locked`.
+- **A trusted copy of the tool.** Build from reviewed source with `cargo build -p ownrmm-cli --release --locked`. Run the resulting program from a trusted directory. On Windows, use its full path if it is outside your trusted search path. Never use a copy supplied by the management server. A CI checksum alone requires trusting CI.
 - **A terminal window** of at least 60 columns and 15 lines. The tool shows everything in it, a page at a time.
 
 Two kinds of key are involved:
@@ -28,7 +30,7 @@ The server has neither. It holds only the list, which is public.
 
 ## Set up a tenant
 
-You do this once. If you are the only operator, you do all of it yourself, in ten minutes.
+Create a lab tenant with signed scripts enabled. Start with a trusted computer without the agent so that you can establish the first operator and root independently. Keep the root media away from the browser and the managed PC.
 
 **1. Make your signing key.** On your own PC. If that PC has the OwnRMM agent, it has to be in signed-script mode, and you do step 4 first:
 
@@ -36,9 +38,9 @@ You do this once. If you are the only operator, you do all of it yourself, in te
 ownrmm-cli signing new-key
 ```
 
-Choose a passphrase of four or five random words, 12 characters at least. The tool prints one line that starts with `ownrmm-operator-v1.` It is no secret. Give it to whoever holds the root key, in person or by a message from an account they already trust, and not through OwnRMM.
+Choose a long, unique passphrase of 12 to 128 bytes. The tool prints one line that starts with `ownrmm-operator-v1.` It is no secret. Give it to whoever holds the root key, in person or by a message from an account they already trust, and not through OwnRMM.
 
-**2. Make the root key.** Put in a USB stick, say `E:`, and run:
+**2. Make the root key.** On an offline computer without the agent, use a new directory on removable media. In this example the drive is `E:`. Run
 
 ```text
 ownrmm-cli signing new-root E:\clinic
@@ -48,7 +50,7 @@ The tool asks for the tenant's identifier. It is in the console, on the **Script
 
 When the list is signed, the tool prints a line that starts with `ownrmm-trust-v1.` This is the **trust line**. It is also in `trust-line.txt` in the same folder.
 
-**3. Upload the list.** On the same page of the console, upload `key-list.json` from that folder. You have to be an administrator of the tenant or a super admin, and if you signed in or confirmed more than five minutes ago, the console asks you to confirm that it is you. The list on the page shows each name with the number of its key, which `ownrmm-cli signing show-key` prints too. Then take the USB stick out and put it in a safe place.
+**3. Upload the list.** Transfer only the public `key-list.json` to the console computer and upload it under **Scripts → Signing keys**. You have to be an administrator of the tenant or a super admin, and if you signed in or confirmed more than five minutes ago, the console asks you to confirm that it is you. The list on the page shows each name with the number of its key, which `ownrmm-cli signing show-key` prints too. Store the root media offline.
 
 **4. Enter the tenant in your tool.** Every operator does this once for each tenant:
 
@@ -58,23 +60,17 @@ ownrmm-cli signing add-tenant
 
 It asks for the trust line, for a name of your own choice, and for the address of the console. **Take the trust line from whoever holds the root key, never from the server.** Whoever gives you that line decides whose keys you believe in. The tool does not try the address yet: you find out with the first script whether it is right. If your server has a certificate from a maker of your own, add `--ca` and the maker's PEM file.
 
-**5. Tell each PC which root key to trust.** This is what puts a PC in signed-script mode. New PCs get the trust line when the agent is installed ([installer/windows/msi/README.md](../installer/windows/msi/README.md)):
-
-```powershell
-.\write-input.ps1 -TrustLine ownrmm-trust-v1.<the rest of the line>
-```
-
-For PCs that have the agent already, see [below](#bring-pcs-that-are-enrolled-already-into-signed-script-mode). **For now do this on lab machines only,** like everything else before the first release.
+**5. Tell each PC which root key to trust.** Give the independently obtained trust line to the [verified installer](deploying.md#one-pc) with `-TrustLine`. For [an already enrolled PC](#bring-pcs-that-are-enrolled-already-into-signed-script-mode), follow the join procedure. Check the result on the PC itself with `ownrmm-agent trust show`.
 
 ## Sign a script
 
-This is the daily part. One signature covers up to 100 PCs.
+One signing operation can target up to 100 PCs. The tool signs a separate one-run statement for each PC (`SI-15`).
 
 The script has to be in the library. To put one there, open **Scripts** in the console, press **New script**, fill in the form and press **Save script**.
 
 1. In the console, open **Scripts**, press **Inspect & run** beside the script (a script you have just saved is open already), choose its version, choose the PCs, fill in the parameters, and press **Sign and run**. The page does not ask for secret parameters: the tool does. An administrator can run a script that is not approved for technicians; a technician cannot.
 2. The console shows a code such as `K7QF-2MXD`. On your own PC run `ownrmm-cli sign` and **type the code**.
-3. Read what the tool shows: the tenant, the limits, every parameter, every PC and the whole script. Press Enter for the next page, and once more at the end. Esc or Ctrl-C stops at any moment, and until the tool says that it is sending the signatures, nothing is signed.
+3. Read what the tool shows: the tenant, the limits, every parameter, every PC and the whole script. Press Enter for the next page, and once more at the end. Stop before entering your passphrase if anything differs from the intended run. A failure after signing can leave valid signatures on the server.
 4. **Verify any new or shared-name PC.** The first time you sign for a PC (or whenever its name conflicts with a PC you verified before), the tool stops and asks for that PC's 16-character **verification code** (like `K7QF-2MXD-9W4R-8H3P`). Run `ownrmm-agent trust show` on that PC itself and type the code — the console never shows it. Once verified, the tool remembers the PC in `verified-pcs.json` and does not ask again. If two verified PCs share a name, the tool shows your own local notes for both and asks you to confirm which one you mean. You can also record PCs ahead of time when you install or join them with `ownrmm-cli signing trust-pc`.
 5. Type the secret parameters, if there are any. Then type your passphrase. That signs it for every PC in the list. Enter alone signs nothing.
 6. Go back to the console. It starts the script by itself and shows the result. If you read for more than five minutes, it may first ask you to confirm that it is you.
@@ -160,7 +156,7 @@ A **rule** runs a script by itself: at set times, when a PC enrolls, or when an 
 - a script for an **alert** can run as often as its limits allow, whether or not there is an alert. The PC cannot know. So sign only what may safely run that often, and choose the cooldown and the cutoff with care;
 - an **onboarding** script can run once on every PC that has not run it yet.
 
-A PC that is not in the mode checks nothing. And as said at the top, a signature is not yet protection against everything that such a server can do.
+Outside signed-script mode a compromised server can run its own code. In either mode, review the [limits](#what-a-signature-does-not-do) before enabling a rule.
 
 **When you change a rule,** anything but its name, its signature is gone and you sign again. The old signature is still valid on paper: a server that was taken over could go on running the old rule until its end, on each PC that has not yet run the new one. A short life limits that.
 
@@ -182,7 +178,7 @@ A PC that is not in the mode checks nothing. And as said at the top, a signature
 
 ## Sign protection exceptions and remote removal
 
-In signed-script mode, every PC keeps a **protection floor** ([spec/protection-floor.md](spec/protection-floor.md)). Raising protection needs no signature. Weakening Microsoft Defender, adding Defender exclusions, declining or holding Windows updates, changing the Windows Update plan, or removing the agent remotely requires a signature from an operator key on the tenant's key list:
+In signed-script mode, every PC keeps a **protection floor** ([spec/protection-floor.md](spec/protection-floor.md)). Raising protection needs no signature. Weakening Microsoft Defender, adding Defender exclusions, declining or holding Windows updates, weakening the Windows Update plan, or removing the agent remotely requires a signature from an operator key on the tenant's key list:
 
 - **Tenant protection exceptions list (`ownrmm-cli signing exceptions [<file>]`):** signs the tenant's whole exceptions list (used when a tenant, site, ring, or tag policy weakens protection). The tool shows every added, unchanged, and removed item compared with the verified current list, proposes a 365-day expiry (up to 400 days), writes a local copy, and submits it with a console code (or reads `<file>` offline).
 - **Single-PC protection exception (`ownrmm-cli signing pc-exception [<file>]`):** signs a single-use exception bound to one PC (for an exception that must not be reusable across the tenant, or to resolve a `below_floor` refusal on one PC). Verifies the target PC against `verified-pcs.json` (or its `Pin code` from `ownrmm-agent trust show`) before signing.
@@ -224,7 +220,7 @@ The tool checks who signed each entry. What a script or a rule is called there i
 >
 > - **It works on a PC only once that PC has it.** A server that was taken over can keep it back until the signature ends, and can tell the console that it arrived. On the PC, `ownrmm-agent trust show` says what was taken back there.
 > - It undoes nothing that the script has done.
-> - A PC that is not in signed-script mode checks nothing. There only the server keeps the script from running.
+> - A PC outside signed-script mode does not enforce script signatures. There only the server keeps the script from running.
 > - A PC that was put back to an earlier state has forgotten it, and nobody can see that.
 
 **If you do not trust the server at all,** go to the PCs that matter:
@@ -259,7 +255,7 @@ Copy the root key's folder again after each new list, because the last list is i
 ### Add a second operator
 
 1. They run `ownrmm-cli signing new-key` on their own PC and hand their line to the root holder. On a PC with the OwnRMM agent they do step 4 first.
-2. The root holder downloads the current list in the console and runs `ownrmm-cli signing keys E:\clinic`. The tool asks for the downloaded file. Enter alone goes on from the copy beside the root key, and then nobody notices if that copy is an old one. Then it asks whether each key on the list stays, and then for new lines.
+2. The root holder downloads the current list in the console and runs `ownrmm-cli signing keys E:\clinic`. The tool asks for the downloaded file. Compare the list with your independent record. Stop if the server supplied an older or unexpected list. Pressing Enter without a file uses the local copy, which can also be stale. Then it asks whether each key on the list stays, and then for new lines.
 3. The root holder uploads the new `key-list.json`.
 4. The new operator runs `ownrmm-cli signing add-tenant` with the trust line, which `ownrmm-cli signing trust E:\clinic` prints again.
 
@@ -269,7 +265,7 @@ The trust line's last two parts change with each list. Operators who have entere
 
 ### Remove an operator, or replace a lost key
 
-Sign a new list with `ownrmm-cli signing keys`, and answer `remove` for the key. Upload it at once. For a lost key, the operator moves the old file away, makes a new key, and hands over the new line.
+Sign a new list with `ownrmm-cli signing keys E:\clinic`, and answer `remove` for the key. Upload it at once. For a lost key, the operator moves the old file away, makes a new key, and hands over the new line.
 
 - **A PC goes by the newest list it was given.** A server that was taken over can hold a new list back, and the old key then works until the old list ends. That is why a list has an end. A shorter one is safer and means more visits to the USB stick.
 - **What the removed key signed is worth nothing** on a PC that has the new list. To stop one script or rule and keep the key, [take the signature back](#take-back-a-signature).
@@ -278,7 +274,7 @@ Sign a new list with `ownrmm-cli signing keys`, and answer `remove` for the key.
 
 ### Before the list ends
 
-The console and the tool say so 30 days ahead. Run `ownrmm-cli signing keys`, keep every key, and upload the new list. After the end nobody can sign, and PCs in signed-script mode will run no script until a new list arrives.
+The console and the tool say so 30 days ahead. Run `ownrmm-cli signing keys E:\clinic`, keep every key, and upload the new list. After the end nobody can sign, and PCs in signed-script mode will run no script until a new list arrives.
 
 ### Give the PCs another root key
 
@@ -356,7 +352,7 @@ If the root key was **stolen**, do the same at once. Whoever has it can put thei
 
 ## Bring PCs that are enrolled already into signed-script mode
 
-> **Not for real PCs yet,** like everything else before the first release. Two things to know before you join one: a PC whose agent is older than this guide refuses **every** script until the agent is updated, and the console cannot remove the agent from a PC in the mode. That takes an administrator at the PC, or a signed [leave](#take-a-pc-out-of-signed-script-mode) first.
+> **Lab machines only.** Verify the installed version and its signing support before joining. Treat any machine previously managed without signatures as potentially compromised. Joining does not undo earlier changes. A PC in the mode requires [signed remote removal](#sign-protection-exceptions-and-remote-removal) or removal by a local administrator. It can remain in the mode until removal finishes.
 
 **On the PC itself,** in a prompt that was started as an administrator:
 
@@ -398,5 +394,6 @@ An installation, a repair and an upgrade never take a PC out of the mode. Only o
 - It does not keep a secret from the server. The server has to deliver the secret, so it can read it.
 - It does not cover what a script downloads while it runs.
 - It does not help on a PC where somebody else is an administrator, or against a changed signing tool.
+- It does not prevent an operator restart request. In Windows Update enforcement mode, the agent applies the restart limits and notice rules. Observation mode refuses restarts ([WU-4, WU-93 and WU-176](spec/patching.md)).
 
-The full list is in [the specification, section 13](spec/signed-intent.md#13-what-remains).
+See also [the specification, section 13](spec/signed-intent.md#13-what-remains).

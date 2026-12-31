@@ -11,7 +11,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 6 · Proof and 1.0.** Phase 2 (`2026-12-22`) and Phase 3 (`2026-12-29`, `39c4944`) are closed; in Phase 4, **`P4.5`, `P4.6`, and `P4.7` closed on 2026-12-30** (`§45`), leaving only owner-gated `P4.4d` (Datto RMM deploy). In Phase 6, **`P6.1`, `P6.2`, and `P6.3` closed on 2026-12-30** and **`P6.4o` and `P6.4a` closed on 2026-12-31** (`564b584`/`fee73b6`), leaving owner-gated `P4.4d` and `P6.4b`–`P6.4` (production shadow run, with Phase 5 already under way per `Q-311`) and `P6.5` (`v1.0.0`), plus the hardware/walkthrough owner gates (`P1.2i` Windows Hello, `P1.6h` ACPI sleep, `P1.10` walkthrough) and recorded Phase 3 follow-ups. |
-| **Next step** | **`P5.5a` · Reconcile shipped documentation** (Tracks W and O). The [self-hosting kit](docs/self-hosting.md) and [shared recovery checks](docs/restore-drill.md#synthetic-permission-regression-p53d) passed independent local verification at `2563086`. Retain the Phase 5 re-audit and repeat the hostile-server proof on the release candidate in `P6.5b` (`Q-311`). |
+| **Next step** | **`P5.5a` · Reconcile shipped documentation** (Tracks W and O). Generate the site from the five guide sources and verify it locally. A separate site deployment and live checks are required before closure. Keep the Phase 5 re-audit and repeat the hostile-server proof on the release candidate in `P6.5b` (`Q-311`). |
 | **In progress** | None active. |
 | **Background run** | None active. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
@@ -19,7 +19,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | **Live site** | `ownrmm-server` `092f3d9` (migrations `0001`–`0052`), console, `ownrmm-cli`, staged `deploy/check-ownrmm-health.sh`, and `THIRD-PARTY-NOTICES.txt` (`275,776` B, SHA-256 `41e9d24c...`) run live on `ubuntu-vm` behind Caddy (`epoch: 24`, `NRestarts=0`, `systemd-analyze security` `3.2 OK`, split origins `4341`/`4342` plus loopback-only `/metrics` on `127.0.0.1:4343`, `SR-039` Caddy fragment applied via `caddy-apply`, `audit verify` `3 chains, 0 broken`, `sealing status` / `sealing verify --min-rows 1` `2 rows, 0 failures`, `check-ownrmm-health.sh` `OK: healthz=ok;metrics=ok;disk=45%`, `host-alert` `checks=45 down=0 failed_units=0`, `ubuntu-vm-backup` `088ac63`/`81bc562` with `Q-17` off-host anchor, `Q-48` separation, and `bin/coverage` `0` gaps). [ownrmm.com](https://ownrmm.com) is live at `092f3d9` (`HTTP/2 200`, strict CSP, `0` `<script>` tags, `Q-139` review-scope disclosure live). The live server and CLI pass `agent-trusts-no-dev-key.sh` and `check-binary-hygiene.sh`, embed only production release public keys (`f70ebc75df3fd617`, `e234d5bfdb6bf3f7`), and index both owner-signed releases (`0.1.0` `fad3bf4a...` and `0.2.0` `adcdd064...`, `count: 2`, `0` running / `0` stopped rollouts). [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | `Q-313` authorizes one isolated change to the shared backup job for OwnRMM. Capture the permission inventory from the same snapshot, retain it with the dump and anchor digests, and verify retrieval. Implementation is pending. Keep recovery closed without matching evidence. `ubuntu-vm-backup` (`088ac63`) covers `ownrmm-server`, archives `ownrmm.dump` and its synchronized `Q-17` off-host audit anchor (`ownrmm-anchor.json`) to off-site storage, and excludes `/var/lib/ownrmm-keys/sealing.env` (`Q-48`, `deploy/check-backup-separation.sh`, `bin/coverage` `0` gaps). `host-alert` checks every unit, site, disk, and `ownrmm-health` (`/srv/www/ownrmm-server/current/deploy/check-ownrmm-health.sh` over loopback `4342`/`4343`, disk, OwnRMM Caddy TLS certs, and backup freshness) each minute, alerting via ntfy and pinging Healthchecks.io (`checks=45 down=0 failed_units=0`). Any host address, DNS, Caddy, PostgreSQL, or other shared-service change remains an owner gate (`Q-7`). |
 | **`main`** | The live server, console and site remain at `092f3d9`. [CI run 52961550690](https://github.com/dunamismax/ownrmm/actions/runs/52961550690) passed on the exact agent `0.3.0` revision `58dac86`, with the Windows x64 CLI, MSI and agent binary available. [Offline comparison and signing](docs/release-signing.md) remain with the owner (`Q-311`). The live instance still indexes the two owner-signed releases `0.1.0` and `0.2.0`. |
-| **Last updated** | 2026-12-31. Closed `P5.3d` and `P5.3` after the independent recheck of both recovery corrections. The earlier Compose upgrade took 13.502 s and recovery took 23.724 s. Both cold installs missed 60 seconds (`Q-312`), at 244.187 s for Compose and 247.546 s for native systemd. |
+| **Last updated** | 2026-12-31. Reconciled the [README](README.md), [architecture](docs/architecture.md) and guides with the dated lab and audit records. Windows 11 Pro accepted the known-good synthetic list signature and refused a one-byte change. Both [cold installs](docs/self-hosting.md#clean-install-times) missed 60 seconds (`Q-312`). |
 
 ## The 1.0 product
 
@@ -333,6 +333,8 @@ What makes v1.0.0 something anyone can install and read about. Under Q-311, work
   - [ ] `ownrmm.com` carries the Windows install guide, the signing guide, the self-hosting guide, the architecture and the security document, generated from `docs/` so that there is one copy.
   - [ ] No tracker and no third-party request. If a demo is shown, its data is synthetic and says so.
   - [ ] Check the README's phase order and status against **Now**, each claim against the evidence it names, the signing instructions against a known-good file and a changed file, and the platform labels against D-26. The documents keep unsigned lab builds, release artifacts and unverified options apart.
+  - Evidence: Session 1 on the `fec6844` baseline checked the sources against the tracker, Windows matrix and internal audit, including the [release distinctions](docs/deploying.md#windows-platforms-and-builds) and [verification steps](docs/deploying.md#verify-a-signed-release). Windows 11 Pro x64 build 26300 accepted the synthetic OpenSSH fixture and refused a one-byte change, then matched three inert files against a separate list and detected all three individual changes and a missing file.
+  - Remaining: Generate and test the site from the final sources, deploy it separately and verify the live revision, guide contents, privacy and security headers. Keep `P5.5` open for the fresh public evaluation.
 
 - [ ] **P5.5 · The documentation site** · Track W, O · Depends on: P5.5a
   - Spec: TM-26, TM-42, TM-46. Touches: site/e2e, deploy/site and guides.
@@ -404,6 +406,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-31 · Tracks O and S · Reconciled the `P5.5a` sources.**
+
+- The [README](README.md) and [architecture](docs/architecture.md) separate lab evidence, unsupported targets and pending release checks. The audit was internal. Review of subsequent changes and a repeat of the hostile-server proof remain in `P6.5b`.
+- The [release checks](docs/deploying.md#verify-a-signed-release) passed on synthetic material on Windows 11 Pro. The guest was restored, checked clean and powered off. The targeted `PR-98` guide test and offline `TM-46` comparison suite passed.
+- Next, build and test the five guides on the site. Keep `P5.5a` open through separate deployment and live verification, then complete the fresh evaluator check in `P5.5`.
+- `Q-313` now authorizes the separate backup integration change. Implementation and retrieval verification remain pending. A live off-site restore still needs separate approval.
+
 **2026-12-31 · Tracks O and S · Closed `P5.3d` and `P5.3` after independent verification at `2563086`.**
 
 - Independent checks at `351ac2a` passed 54 Compose checks and 42 shared cases. Each archive format matched all 4,017 effective privilege rows.
@@ -417,10 +426,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Both [client procedures](docs/self-hosting.md#restore-under-quarantine) passed the healthy restore and refused a missing sequence grant despite matching inventories. The probe rolled back and quarantine stayed armed.
 - The [security summary](docs/security.md#15-secrets-at-rest) distinguishes those prerequisites from the eleven release blockers. The checklist only reports reconciliation categories.
 - Independently recheck the landed corrections before closing `P5.3d` and `P5.3` or starting `P5.5a`. Keep the `P6.5b` re-audit and the separate approvals for shared backup changes and a live drill (`Q-313`).
-
-**2026-12-31 · Track O · Verified shared recovery permissions locally for `P5.3d` on the `69d26ac` baseline.**
-
-- Reproduced excess grants on both archive forms. Three [synthetic restores](docs/restore-drill.md#synthetic-permission-regression-p53d) matched all 1,338 entries. Verified lz4 and omitted compression settings on a build with lz4.
-- Required independent source evidence before sanitation. The earlier rewind, offline revocation and fresh sign-in rehearsal now uses the same private socket drill.
-- Passed 42 restore cases, 51 workflow cases, 210 filter cases and 803 server tests with 6 ignored. The manual recovery commands passed for both archive forms.
-- Keep backups without protected evidence closed. Shared backup automation and a live drill need separate approval (`Q-313`). Independent validation of both corrections and the `P6.5b` re-audit remain open.

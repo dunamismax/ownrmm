@@ -1,6 +1,6 @@
 # Self-host OwnRMM
 
-Start on a **dedicated, isolated Linux machine** with synthetic data. Choose one path below. Both build the server, operator CLI, static console and rate-limited Caddy from reviewed source. Neither needs an OwnRMM account. This is a pre-1.0 local installation. The [security review](security-review.md) was internal. See the [isolated Compose rehearsal](#upgrade-and-recovery-times) for the scope of the recovery checks.
+Start on a **dedicated, isolated Linux machine** with synthetic data. Choose one path below. Both build the server, operator CLI, static console and rate-limited Caddy from reviewed source. Neither needs an OwnRMM account. This is a pre-1.0 local installation. The [security review](security-review.md) was internal. No third party has reviewed the project. The kit and subsequent changes still need review before 1.0. See the [architecture](architecture.md) for the trust boundaries. See the [isolated Compose rehearsal](#upgrade-and-recovery-times) for the scope of the recovery checks.
 
 Use two distinct names. The supplied example uses `agent.localhost` and `operator.localhost` on the same machine as the browser. Both must resolve to IPv4 loopback. Keep inbound access blocked, use synchronized time and reserve TCP 443. Caddy serves TLS 1.3. Its local CA is for this example only. Never change a machine's trust settings or disable certificate validation to make a test pass.
 
@@ -80,7 +80,7 @@ Plan a separate installation with appropriate certificates and authorized DNS. T
 
 ## Sign the first script
 
-Use a lab tenant and a supported lab PC with its own verified TLS connection. The local example below was tested with simulated peers. It does not establish Windows support.
+This step needs a separate lab installation reachable by a [Windows lab PC](deploying.md#windows-platforms-and-builds) over verified TLS. Stop here if you only have the loopback example. The [local rehearsal](#upgrade-and-recovery-times) used simulated peers. It did not enroll a Windows agent.
 
 1. Create the tenant with **Signed scripts** enabled. From **Scripts → Signing keys** record the tenant ID. On a separate trusted operator PC run `ownrmm-cli signing new-key`. Take its public line to the root holder independently.
 2. On an offline computer without the agent, use `ownrmm-cli signing new-root` with a new directory on removable media. Enter the tenant ID, protect the root with a separate passphrase, add the operator line and verify the list before signing. Transfer only `key-list.json` for upload under **Signing keys**. Keep the root offline.
@@ -159,7 +159,7 @@ Never restore an untrusted archive. Use [PostgreSQL 18 restore options](https://
 
 ## Restore under quarantine
 
-Read the [isolated drill](restore-drill.md) and [incident procedure](incident-runbook.md) first. A database cannot reliably detect its own rollback. Keep the original instance fenced. On the target block all external ingress and egress, automatic restarts, dispatch, delivery and scheduling. Keep both normal launchers stopped until release. An active server starts background work even on a loopback-only installation.
+Read the [isolated drill](restore-drill.md) and review your incident procedure first. A database cannot reliably detect its own rollback. Keep the original instance fenced. On the target block all external ingress and egress, automatic restarts, dispatch, delivery and scheduling. Keep both normal launchers stopped until release. An active server starts background work even on a loopback-only installation.
 
 1. Obtain a trusted dump, the matching independently stored anchor, the protected nonempty `source.grants` for that backup, all sealing versions and the complete independent withdrawal history. Verify provenance, revision and freshness. Match the dump and anchor digests to the independent record held with the inventory. **Stop before loading** if this evidence is missing or mismatched. Never reconstruct it from the restore or a later database. Missing history, missing or wrong keys, a stale anchor or uncertainty about what ran means **stay closed**. Preserve the evidence and reconcile under administrator control. Never waive a check, delete a latch or invent a watermark.
 2. Prepare a clean, isolated target with the matching binaries and a fresh empty `app` schema and grants. On native Linux use the initial provisioning steps through installing the release symlink only. Create `/var/lib/ownrmm-server` owned by `ownrmm-web` at 0700. For Compose, prepare a clean dedicated engine and build the matching sources in a separate staging step before disconnecting external access. Copy the same local example, check the project has no existing volumes or containers and, with the images available locally, start **only** `sudo docker compose up --no-build -d --wait --wait-timeout 90 db`. Confirm only PostgreSQL is running. The initializer creates storage for a new cluster. The newly generated sealing material belongs only to the empty cluster. Leave the `fresh` marker intact for initial certificate issuance.
@@ -283,10 +283,10 @@ The [browser test procedure](docker-kit.md#repeat-the-browser-measurement) count
 
 Measurements on 2026-12-31 used separate Linux guests on the same arm64 Mac. Each had six vCPUs, 10 GiB RAM, a private 32 GiB virtual disk, Ubuntu 26.04.1 and no shared home or forwarded services. The browser ran inside the guest. The tests used Node 26.13.1, Playwright 1.66.1, Chromium 161.0.8219.4 and a temporary NSS database. No system trust change was made.
 
-| Host and path | Cold | Warm | Cold target |
+| Installation | Cold | Warm | Cold target |
 | --- | ---: | ---: | --- |
-| `kit-compose` · Docker 29.1.3, Compose 2.40.3 | 244.187 s | 10.150 s | Miss by 184.187 s |
-| `kit-native` · systemd 259, PostgreSQL 18.7, no Docker | 247.546 s | 12.003 s | Miss by 187.546 s |
+| Compose · Docker 29.1.3, Compose 2.40.3 | 244.187 s | 10.150 s | Miss by 184.187 s |
+| Native · systemd 259, PostgreSQL 18.7, no Docker | 247.546 s | 12.003 s | Miss by 187.546 s |
 
 Compose began with no images, containers, volumes or builder cache. The warm run retained five images and 64 build cache entries. Both used a fresh project. Host load averages at start were 2.65 / 3.29 / 3.43 cold and 3.36 / 3.70 / 3.62 warm. An earlier unprivileged attempt stopped at the port check. The pair above used a clean replacement guest with a local administrator. A further warm check after explicitly pinning the same local builder and tightening browser diagnostics took 9.692 s.
 

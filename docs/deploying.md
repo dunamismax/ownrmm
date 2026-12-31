@@ -2,74 +2,92 @@
 
 How an administrator brings the agent onto Windows PCs: one PC, many PCs through a management tool that is already there, or a domain through Group Policy. The package itself, its properties and its events are in [its own guide](../installer/windows/msi/README.md).
 
-> **Lab machines only.** There is no release yet. A PC in signed-script mode runs only what an operator has signed, but it is [not yet safe from a server that was taken over](signing.md).
+> **Disposable labs only.** There is no supported public release yet. Use synthetic data. The service runs as `SYSTEM`. Start with [how signing limits the server](architecture.md#what-the-server-cannot-authorize-on-its-own) and [what the tests covered](windows-lab-matrix.md#26-mass-deployment-p44).
+
+## Windows platforms and builds
+
+The x64 targets are Windows 10 version 1809 or later, Windows 11 and Windows Server 2019 or later. The [Windows lab matrix](windows-lab-matrix.md) records the builds tested. The Windows 10 **1809 client** and clean Server 2022 and 2025 lab VMs remain unverified. Server 2019 cannot establish client coverage. **ARM64 is unsupported** pending real hardware and enrollment against two different servers with the same ARM64 agent and MSI. There is no 32-bit build or Windows 7 support.
+
+| As of 2026-12-31 | What the evidence establishes |
+| --- | --- |
+| Development and CI builds | Unsigned lab material. A passing build alone gives no release authority. |
+| Owner-signed x64 agent versions `0.1.0` and `0.2.0` | [Lab evidence](windows-lab-matrix.md) (§45) covers the upgrade on Windows 10, 11 and Server 2019 and automatic rollback on Windows 11. The [audit record](security-review.md) documents a signed checksum list for the `0.1.0` MSI and signed agent manifests for both versions. Both versions predate audit fixes. |
+| Agent `0.3.0` | [CI passed](https://github.com/dunamismax/ownrmm/actions/runs/52961550690) at `58dac86`. Owner comparison and signing are pending. |
+| Public 1.0 | Unreleased. Check the [security policy and advisories](../SECURITY.md) before selecting any build. |
+
+The Windows tests below used disposable machines and lab trust settings. The [local self-hosting example](self-hosting.md#before-allowing-access) cannot enroll a release agent.
 
 | You have | Use | The token comes from | Tried in the lab |
 | --- | --- | --- | --- |
 | One PC in front of you | [One line of PowerShell](#one-pc) | The keyboard | Windows 10 and 11 |
-| Another management tool on the PCs | [Its own job](#another-management-tool) | A variable of that tool | Windows 10 and 11, with a stand-in for the tool |
+| Another management tool on the PCs | [Its own job](#another-management-tool) | A variable of that tool | Windows 11 with a stand-in. Datto RMM itself remains unverified |
 | A domain | [Group Policy](../installer/windows/msi/README.md#group-policy) | A file on a share that only those PCs can read | A domain of two machines |
 
 ## What you need
 
-- **The package for the PC's processor,** `ownrmm-agent-x64.msi`, with `install-agent.ps1` and `write-input.ps1` beside it. The same package works with every OwnRMM server. Do not rename it: Windows Installer looks for the old name when it repairs.
+- **The package for the PC's processor,** `ownrmm-agent-x64.msi`, with `install-agent.ps1` and `write-input.ps1` beside it. The package takes your server name at install time. Do not rename it: Windows Installer looks for the old name when it repairs.
 - **An enrollment token** of the site the PCs belong to, from **Sites & tokens** in the console. It is the only secret here. Give it a short life and as many uses as there are PCs. Revoke it when you are done.
 - **The tenant's trust line,** from whoever holds the root key ([signing.md](signing.md)), **never from the server**. It decides who can run code on the PC. `-AllowUnsignedScripts` goes without: then whoever controls the server can run anything there.
 
 ## Check the package first
 
-**The package is not code-signed,** and neither is the program in it (D-22). Windows cannot tell you who made it. Its SHA-256 is all you have, so check it once, before the first PC, on a PC you trust:
+Windows builds have **no Authenticode signature**, even when the owner signs a checksum list. Windows cannot identify the publisher. Check every file before running it, including the scripts. Use a trusted PC and a clean staging directory writable only by administrators. Keep the checked bytes unchanged through installation.
 
-```powershell
-Get-FileHash .\ownrmm-agent-x64.msi, .\install-agent.ps1, .\write-input.ps1
-```
+- For a signed distribution, follow [Verify a signed release](#verify-a-signed-release). Stop if the signed list or its signature is missing or fails. Never fall back to a CI log for that distribution.
+- For an intentionally unsigned lab build, [check the build log](#check-an-unsigned-lab-build) or build from reviewed source.
 
-**Compare it with a sum from another place than the file.** A list that lies beside the package proves nothing by itself, because whoever changed one could change the other. What counts is who has signed the list.
+## Verify a signed release
 
-### From the first release on: a signed list
+The owner compares the x64 files built from the same reviewed commit by CI and on a separate machine. They must match byte for byte. The owner checks the displayed sums against CI on another device before signing offline. A signature authenticates the list. It cannot prove the source or compiler safe. See [UP-42 and UP-43](spec/self-update.md#before-a-release-is-signed).
 
-Beside the files lie `SHA256SUMS`, the list of their sums, and `SHA256SUMS.sig`. The owner of the project signs the list with an Ed25519 release key kept off every server, CI runner and repository ([how](release-signing.md)). `ssh-keygen` checks it. That program comes with Windows 10, 11 and Server 2019 and is signed by Microsoft, so you need nothing of ours for this. It has to be of version 8.1 or later (`ssh -V`); the PCs that we tried with current updates had 9.5. If it is missing, it is Windows' optional feature **OpenSSH Client**. One check on one PC is enough for all.
+Get `SHA256SUMS` and `SHA256SUMS.sig` for the intended version. Keep the list byte-for-byte intact. An installed agent uses a separate signed update manifest. A tenant's script signature cannot authorize an agent update.
 
-1. Write the project's keys into the file `ownrmm-keys.txt` in your own user folder (`%USERPROFILE%`), once, and keep it. **Not into the folder with the download:** what lies there comes from whoever made the download. One line is one key:
+1. Use a trusted installation of the OpenSSH client with [`ssh-keygen -Y verify`](https://man.openbsd.org/ssh-keygen.1). Save these public signer lines as plain ASCII in `%USERPROFILE%\ownrmm-keys.txt`, outside the download. Confirm them against both [GitHub](https://github.com/dunamismax/ownrmm/blob/main/docs/deploying.md) and [Codeberg](https://codeberg.org/dunamismax/ownrmm/src/branch/main/docs/deploying.md). Before every check, stop on disagreement and remove any retired line.
 
    ```text
    ownrmm-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID9PA39CO/kJDG8Bz1d1f7xo8aalk36gQ/+7X+ohenZ0
    ownrmm-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGjSAiVKBFMnKz+/V04s/iZg7ZdeFKjjaUxlzBoex7Ok
    ```
 
-   Take these lines from this page at GitHub, not from a file beside the package, and compare them with another place where the project shows them (such as the Codeberg mirror). **Look at this page again before each check,** and take out any key that it no longer shows: whoever has stolen a key can sign a false list, and your file would still call it good.
-2. In the folder with the files, in PowerShell. Type the first line as it stands, with the whole path: a download can bring a false `ssh-keygen` of its own, and `cmd` would take that one. It is a line for `cmd` because PowerShell changes the bytes of what it hands on:
+2. In **Command Prompt** in the staging directory, use the full path to the system executable and redirect the original bytes. Do not pipe text through PowerShell.
 
-   ```powershell
-   cmd /c "%SystemRoot%\System32\OpenSSH\ssh-keygen.exe -Y verify -f ""%USERPROFILE%\ownrmm-keys.txt"" -I ownrmm-release -n ownrmm.v1.release-files -s SHA256SUMS.sig < SHA256SUMS"
-   Get-Content SHA256SUMS -TotalCount 1
-   Get-Content SHA256SUMS | Select-Object -Skip 1 | ForEach-Object { $sum, $name = $_ -split '  '; if (-not (Test-Path $name)) { "not here   $name" } elseif ((Get-FileHash $name).Hash -eq $sum) { "same       $name" } else { "DIFFERENT  $name" } }
+   ```bat
+   "%SystemRoot%\System32\OpenSSH\ssh-keygen.exe" -Y verify -f "%USERPROFILE%\ownrmm-keys.txt" -I ownrmm-release -n ownrmm.v1.release-files -s SHA256SUMS.sig < SHA256SUMS
+   echo %ERRORLEVEL%
    ```
 
-3. **All three have to be right:**
-   - The first line of the answer is `Good "ownrmm.v1.release-files" signature for ownrmm-release`. If it says anything else, such as `Could not verify signature`, or nothing, stop. Install nothing.
-   - The second line has the version that you want, like `# OwnRMM 1.4.0`. An old list with old packages is genuine too.
-   - The package and both scripts are `same`. A file that you did not download is `not here`. **What the list does not name was signed by nobody.**
+   Require a message starting with `Good "ownrmm.v1.release-files" signature for ownrmm-release` and an exit status of `0`. Otherwise stop.
+3. In PowerShell in that same directory, read the verified list. Require the exact intended version on its first line (`# OwnRMM` followed by the version). An older list can have a valid signature.
 
-### Until then: the log of the build
+   ```powershell
+   Get-Content -LiteralPath .\SHA256SUMS
+   ```
 
-Take the sums from the log of the CI run that built the package, step **Build the installer package and check it**, on the project's page at GitHub. Take a run that passed as a whole, and look at its commit.
+4. [Compare the files](#compare-the-files) with that list. A changed MSI can leave the signature on the list perfectly valid.
 
-**That shows a change after the build, and no more.** Whoever controls the project's CI or its account at GitHub controls the package and the log. If you do not want to trust them, [build the package yourself](../installer/windows/msi/README.md#build) from the source that you have read.
+## Check an unsigned lab build
 
-`install-agent.ps1` then compares the package again on every PC with the sum you give it, and installs nothing else. It cannot check itself or `write-input.ps1`. So only administrators may be able to change the place where the three files are. That holds for every way on this page, and for the folder that you download into.
+In the [CI runs](https://github.com/dunamismax/ownrmm/actions/workflows/ci.yml), select a passing run for the intended commit. Use the x64 agent job's **Build the installer package and check it** step. Compare each file with its logged SHA-256. This detects a change after the build. Whoever controls CI can change both the package and the log. To avoid relying on CI, [build from reviewed source](../installer/windows/msi/README.md#build).
+
+## Compare the files
+
+In PowerShell, use [Get-FileHash](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/get-filehash) on the three files for the one-PC or job installation.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\ownrmm-agent-x64.msi, .\install-agent.ps1, .\write-input.ps1 | Format-List Path, Hash
+```
+
+Require one exact filename and a matching full 64-digit hash for each file. Ignore letter case in the hash. Check every additional file you use the same way, including the Group Policy tools. **Stop on a missing, duplicate, unreadable, unlisted or different file.** Supply the verified MSI hash to `install-agent.ps1`. It checks that package again on each PC. It cannot authenticate itself or `write-input.ps1`.
 
 ## One PC
 
-In Windows PowerShell **as an administrator,** in the folder with the files:
+Open Windows PowerShell as an administrator in the verified directory. Replace the entire hash and trust-line placeholders and the example server name with your lab values. The commands below assume that your existing policy allows both verified scripts. If [execution policy](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies) or application control blocks them, stop and consult the administrator. Keep protections in force.
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <the package's SHA-256> -ServerHost agent.example.com -TrustLine ownrmm-trust-v1.<the rest of the line>
+powershell.exe -NoProfile -File .\install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <the package's SHA-256> -ServerHost agent.example.com -TrustLine ownrmm-trust-v1.<the rest of the line>
 ```
 
 It asks for the token and shows stars. **Never put the token into the line:** PowerShell keeps a history of what you type, and Windows can log every command line. The script refuses one that it finds there.
-
-`-ExecutionPolicy Bypass` counts for this one process. Without it Windows does not start a script that was downloaded. Microsoft calls the execution policy [no security boundary](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies). One that your domain sets is stronger than this switch and stays in force. If yours allows only signed scripts, sign the two scripts with your own organisation's certificate after you have read them.
 
 ### What the script answers
 
@@ -80,18 +98,18 @@ It asks for the token and shows stars. **Never put the token into the line:** Po
 | 2 | `INSTALLED, BUT NOT ENROLLED: …` | The token has run out, was used up or was revoked. Make a new one and run the same line |
 | 3 | `INSTALLED, BUT NOT CONNECTED YET: …` | The agent goes on trying. Look at the name of the server, DNS, and whether the PC may reach it on port 443. If the name was wrong, remove the agent first (`msiexec /x ownrmm-agent-x64.msi /qn`): the line does not move a PC to another server |
 
-**The same line works on every PC.** One that is enrolled keeps its identity, and the token is erased unused. A newer package is installed over the old one. A proxy or pins are taken by a first installation and by a newer package, not by the one that is there already.
+**Repeating the command.** An enrolled PC keeps its identity, and the token is erased unused. A newer package is installed over the old one. A proxy or pins are taken by a first installation and by a newer package, not by the one that is there already.
 
 ## Another management tool
 
-This is how a fleet moves from the tool it has today. The tool runs a job on each PC, and the job runs `install-agent.ps1` as `SYSTEM`. It does not matter whether the tool is 32-bit, whether anybody is signed in, or whether the tool keeps the output: the token is never in it.
+This is how a fleet moves from the tool it has today. The tool runs a job on each PC, and the job runs `install-agent.ps1` as `SYSTEM`. The lab stand-in tested both 32-bit and 64-bit jobs with nobody signed in. Check how your tool handles secrets before using it.
 
 1. Give the job three files: the package, `install-agent.ps1` and `write-input.ps1`.
 2. Give the token to the tool as **a variable that its jobs get as an environment variable,** marked as secret or masked if the tool can do that. If your OwnRMM sites differ, use a variable for each site.
 3. The job is one line. It names the variable, and does not contain the token:
 
    ```bat
-   powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <the package's SHA-256> -ServerHost agent.example.com -TrustLine ownrmm-trust-v1.<the rest of the line> -TokenVariable OwnRMMToken
+   powershell.exe -NoProfile -NonInteractive -File install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <the package's SHA-256> -ServerHost agent.example.com -TrustLine ownrmm-trust-v1.<the rest of the line> -TokenVariable OwnRMMToken
    ```
 
    **Never write `%OwnRMMToken%` or `$env:OwnRMMToken` into the job.** The first would put the token on a command line.
@@ -110,7 +128,7 @@ This is how a fleet moves from the tool it has today. The tool runs a job on eac
 3. The script is two lines, because Datto runs it [in the folder with the attached files](https://rmm.datto.com/help/en/Content/3NEWUI/Automation/Components/Scripting.htm):
 
    ```bat
-   powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <the package's SHA-256> -ServerHost agent.example.com -TrustLine ownrmm-trust-v1.<the rest of the line> -TokenVariable OwnRMMToken
+   powershell.exe -NoProfile -NonInteractive -File install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <the package's SHA-256> -ServerHost agent.example.com -TrustLine ownrmm-trust-v1.<the rest of the line> -TokenVariable OwnRMMToken
    exit %ERRORLEVEL%
    ```
 
@@ -122,7 +140,7 @@ Leave Datto's agent on the PCs until OwnRMM shows them all as online.
 
 ## A domain
 
-[Group Policy](../installer/windows/msi/README.md#group-policy) has the steps. A PC has the agent after two restarts. A newer version goes out through the policy's own list of upgrades, and takes one.
+[Group Policy](../installer/windows/msi/README.md#group-policy) has the steps. In the lab the client enrolled after two restarts. An upgrade through the policy took one.
 
 ## A token that has run out
 
@@ -130,25 +148,25 @@ A PC that was installed with a token that no longer counts has the agent, which 
 
 ## When Windows or an antivirus blocks it
 
-**What to expect,** because nobody has signed these files:
+These are [observations from 2026-12-25](windows-lab-matrix.md#26-mass-deployment-p44) with an unsigned Windows package. Reputation and policy can change.
 
 | Who | What it says | When |
 | --- | --- | --- |
-| Microsoft Edge | "ownrmm-agent-x64.msi isn't commonly downloaded", then "Microsoft Defender SmartScreen couldn't verify if this file is safe", with "Publisher: Unknown" | At every download |
+| Microsoft Edge | "ownrmm-agent-x64.msi isn't commonly downloaded", then "Microsoft Defender SmartScreen couldn't verify if this file is safe", with "Publisher: Unknown" | During the lab download |
 | SmartScreen | "Windows protected your PC", with "Publisher: Unknown publisher" | When somebody double-clicks a file that was downloaded. A job, Group Policy and the line above do not ask it |
 | Microsoft Defender Antivirus | Nothing, on Windows 10 and 11 on 2026-12-25 | |
 | Smart App Control (Windows 11) | Nothing about this build when it was turned on. It asks Microsoft about each program, and where Microsoft does not know, it wants a signature. **It can block the next build** | When a program starts |
 
 Do not install by double-click. It names no server, so setup refuses it.
 
-A warning that the file is unknown is true: it says nothing about good or bad. **Compare the SHA-256 again, and go on only if it is the right one.** In Edge that is **Keep**, then the arrow beside **Delete**, then **Keep anyway**.
+An unknown publisher warning cannot establish safety. Check the signed list or lab build evidence again and follow your organization’s policy. Stop if a protection blocks the file.
 
 **If something says that the file is harmful, or removes it, stop:**
 
 1. Install it nowhere else, and stop the job or the policy.
 2. Write down the SHA-256, the exact name of the detection, the product with its version, and the time. For Defender: `Get-MpThreatDetection` and `Get-MpThreat`.
 3. Compare the SHA-256. **If it is not the right one, treat it as an attack,** on every PC that has the file: somebody has changed it on its way.
-4. If it is the right one, report it to the project ([SECURITY.md](../SECURITY.md)), and to the maker of the antivirus as a wrong detection. Microsoft takes files [here](https://learn.microsoft.com/en-us/defender-xdr/submission-guide), from somebody who signs in. The file holds no secret of yours: neither the server's name nor the token is in it.
+4. If it is the right one, report it to the project ([SECURITY.md](../SECURITY.md)), and to the antivirus vendor for investigation. A matching hash alone cannot establish a false positive. Microsoft takes files [here](https://learn.microsoft.com/en-us/defender-xdr/submission-guide), from somebody who signs in. Submit only an unmodified public file you are authorized to share. Never send enrollment input, private builds or logs.
 5. Wait for their answer, or for another build. Try that one on a PC that does not matter first.
 
 **Turn no protection off, and make no exclusion for OwnRMM,** neither for the file, nor for its folder, nor for its process. The agent never does so itself (DF-4). An exclusion would cover whatever somebody else puts there later, and the agent runs as `SYSTEM`.
