@@ -352,8 +352,11 @@ Stated plainly, so that nobody assumes more than is there.
 - **A password is not checked against any list of known passwords.** The rule is its length, 12 to 128 bytes, and it is never the only factor.
 - **A stored password hash keeps the parameters it was made with.** If the parameters of [section 15](#15-secrets-at-rest) are raised, a hash is not made again until its operator next changes their password.
 - **The Compose kit keeps loopback.** The server joins Caddy's network namespace. Only Caddy publishes TCP 443. The server binds both sockets on loopback and rejects absent or exchanged marks. The sibling-container and in-namespace checks in [the kit test](../scripts/test-docker-kit.sh) prove both boundaries ([TM-62](spec/docker-kit.md)).
+- **Compose diagnostics ([TM-65–67](spec/docker-kit.md)).** The [kit doctor](docker-kit.md) compares the PostgreSQL clock with the host before and after HTTPS startup. More than five seconds outside the observation interval fails. Keep the host clock synchronized independently. The doctor gives name resolution six seconds per name, each subprocess sixty seconds and the live HTTPS checks twenty-five seconds in total. It reads at most 4,097 response bytes to enforce a 4,096-byte limit. The two example names alone use Caddy’s local root. All live checks require TLS 1.3 and certificate verification.
 
 ## 11. Sign-in
+
+The Compose operator origin is public unless the administrator restricts it. Caddy limits each peer address to 60 sign-in and setup POST requests combined in five minutes, including passkey options. The server applies the tighter [section 5](#5-rate-limits) limits. The [bootstrap proof](docker-kit.md#create-the-first-operator) exercises both.
 
 An operator signs in with a **passkey** (`POST /api/v1/session/passkey/options` and `POST /api/v1/session/passkey`, OA-41) or with their **e-mail address, password and six-digit TOTP code** all in one request (`POST /api/v1/session`, D-14, TM-22). There is no request that carries a password without the code, so a password alone never signs anyone in, and nothing tells a caller that a password was right before the code is checked. A passkey signs in by itself because user verification is always required (OA-2, OA-52).
 

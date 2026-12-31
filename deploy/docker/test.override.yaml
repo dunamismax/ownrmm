@@ -1,6 +1,6 @@
 # Local synthetic proof only. Publish an ephemeral loopback port, never the host's 443.
 services:
   caddy:
-    ports: !override ["127.0.0.1::443"]
+    ports: !override ["127.0.0.1:${KIT_TEST_PORT:-}:443"]
   db:
     command: ["-c", "listen_addresses=*", "-c", "log_min_error_statement=panic", "-c", "max_connections=500"]
