@@ -56,7 +56,7 @@ use ownrmm_proto::manifest::trusted_release_keys;
 use ownrmm_proto::uninstall::{DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UninstallActorReport, UninstallMechanism};
 
 /// Agent version compiled into this binary (`PR-17`).
-const AGENT_VERSION: Version = Version::new(0, 2, 0);
+const AGENT_VERSION: Version = Version::new(0, 3, 0);
 
 /// A single fresh directory per inventory check. Leave the protected artifacts there for inspection.
 const INVENTORY_CHECK_DIR: &str = r"C:\ProgramData\OwnRMM-Inventory-Check";
