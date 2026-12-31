@@ -156,8 +156,8 @@ started ahead of the production shadow run (`Q-137`, `Q-311`). See the
 | 6 | Proof and release | [500 simulated agents](docs/load-test.md), internal audit, recovery and observability work complete at their recorded revisions. Observation and handover rehearsals passed in the lab. The 30–60 day production shadow run including a full Patch Tuesday cycle, cutover, re-audit, candidate proof, cancellations, tag and publication remain open. |
 
 The [release checklist](BUILD.md#10-release-checklist) governs 1.0. The
-separate backup integration and retrieval check remain pending. A live
-off-site drill requires separate approval.
+nightly backup integration is installed. Automatic off-site retrieval
+verification is pending. A live off-site drill requires separate approval.
 
 ### After 1.0: the road to 2.0
 

@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Tracks O and S · Reconciled the `P5.5a` sources.**
+
+- The [README](README.md) and [architecture](docs/architecture.md) separate lab evidence, unsupported targets and pending release checks. The audit was internal. Review of subsequent changes and a repeat of the hostile-server proof remain in `P6.5b`.
+- The [release checks](docs/deploying.md#verify-a-signed-release) passed on synthetic material on Windows 11 Pro. The guest was restored, checked clean and powered off. The targeted `PR-98` guide test and offline `TM-46` comparison suite passed.
+- Next, build and test the five guides on the site. Keep `P5.5a` open through separate deployment and live verification, then complete the fresh evaluator check in `P5.5`.
+- `Q-313` now authorizes the separate backup integration change. Implementation and retrieval verification remain pending. A live off-site restore still needs separate approval.
+
 **2026-12-31 · Tracks O and S · Closed `P5.3d` and `P5.3` after independent verification at `2563086`.**
 
 - Independent checks at `351ac2a` passed 54 Compose checks and 42 shared cases. Each archive format matched all 4,017 effective privilege rows.
