@@ -11,7 +11,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 6 · Proof and 1.0.** Phase 2 (`2026-12-22`) and Phase 3 (`2026-12-29`, `39c4944`) are closed; in Phase 4, **`P4.5`, `P4.6`, and `P4.7` closed on 2026-12-30** (`§45`), leaving `P4.4d` (Datto RMM deploy). In Phase 6, **`P6.1`, `P6.2`, and `P6.3` closed on 2026-12-30** and **`P6.4o` and `P6.4a` closed on 2026-12-31** (`564b584`/`fee73b6`), leaving `P4.4d` and owner-gated `P6.4b`–`P6.4` (production shadow run) and `P6.5` (`v1.0.0`), plus the required `P1.2i` Windows Hello and `P1.6h` ACPI checks, the fresh `P1.10` walkthrough and recorded Phase 3 follow-ups. Phase 5 closed on 2026-12-31 under `Q-311`. |
-| **Next step** | Implement `P4.4d` session 2 under [PK-39 to PK-46](docs/spec/installer.md#4d-a-native-windows-job-for-the-same-msi) (Tracks A and O, Q-315). In a separate track run the fresh `P1.10` walkthrough or verify scheduled backup retrieval when evidence is available (Q-313, Q-314). Follow the [coordinator instructions](docs/coordinator.md) through 1.0 (Q-316). Review host privileges before any server deployment. |
+| **Next step** | Implement `P4.4d` session 2 under [PK-39 to PK-46](docs/spec/installer.md#4d-a-native-windows-job-for-the-same-msi) (Tracks A and O, Q-315). Repeat [`P1.10`](docs/community-priorities.md#windows-lab-walkthrough-findings) once a lab-only console sign-in, Windows desktop access and an install path under existing policy are ready. Verify scheduled backup retrieval when evidence is available (Q-313, Q-314). Follow the [coordinator instructions](docs/coordinator.md) through 1.0 (Q-316) and review host privileges before any server deployment. |
 | **In progress** | None active. |
 | **Background run** | None active. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
@@ -178,7 +178,7 @@ The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each 
 - [x] **Phase 5 · The public kit.** The license texts with every program (`P5.6`, done), the [Compose package and diagnostics](docs/docker-kit.md) and [timed clean installs](docs/self-hosting.md#clean-install-times) (`P5.3a`–`P5.3c`, done), the [isolated upgrade and recovery](docs/self-hosting.md#upgrade-and-recovery-times) and [shared permission checks](docs/restore-drill.md#synthetic-permission-regression-p53d) (`P5.3d`, `P5.3`, done) and the documentation site (`P5.5a1`, `P5.5a` and `P5.5` done). Work began before the shadow run under Q-311. Both source builds missed the 60-second cold target (`Q-312`). Closed on 2026-12-31.
 - [ ] **Phase 6 · Proof and 1.0.** The load and resilience proof (`P6.1`, done), the security audit (`P6.2`, done), backups, a restore drill and observability (`P6.3`, done), the shadow run (`P6.4`), and decommissioning the old tools and `v1.0.0` (`P6.5`).
 
-**Other work after the pause.** Phase 3 (`P3.1`, `P3.2`, `Q-262`, and `P3.3a`–`P3.3`) and `P4.2` (`P4.2a` and `P4.2`) closed and deployed to `ubuntu-vm` on 2026-12-29 (`39c4944`). The walkthrough (`P1.10`, Track O, Q-115) is ready. The PowerShell path stopped before MSI under `Restricted`. Q-315 authorizes the native packaging work in `P4.4d`.
+**Other work after the pause.** Phase 3 (`P3.1`, `P3.2`, `Q-262`, and `P3.3a`–`P3.3`) and `P4.2` (`P4.2a` and `P4.2`) closed and deployed to `ubuntu-vm` on 2026-12-29 (`39c4944`). The first walkthrough attempt (`P1.10`, Track O, Q-115) stopped at the prerequisites. The separate Datto diagnostic stopped before MSI under `Restricted`. Q-315 authorizes the native packaging work in `P4.4d`.
 
 In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`, closed); the handle count check (`Q-205`) closed on 2026-12-29. `P4.1` (`P4.1a`/`Q-265`, `P4.1b`, and `P4.1` accepted by the owner on 2026-12-29) and `P4.2` (`P4.2a`/`Q-247` and `P4.2`) are closed and deployed.
 
@@ -303,6 +303,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: TM-8, TM-15, TM-24; PR-27 to PR-39; MT-80, MT-88. Touches: docs/community-priorities.md.
   - [ ] A fresh session that did not write the guide follows it the way a person would, through the console and the Windows desktop with computer use (Q-115). It uses a lab-only account and never the owner's own. An outside evaluator may follow it too, once the owner has approved inviting one (Q-43). Record elapsed time to first inventory on completion, where they needed help or stopped, whether they found the result after reopening the console, and the one missing capability they name. Keep incomplete attempts in the [walkthrough findings](docs/community-priorities.md#what-could-change-the-ranking). This criterion blocks nothing in Phases 2 to 4.
   - **Optional for 1.0, untested** (owner, 2026-12-31, Q-115). A person who did not build it creates a tenant key, signs a script and sees its result by following [the guide](docs/signing.md). Record the time (R-17).
+  - Remaining: [One attempt, zero completions](docs/community-priorities.md#windows-lab-walkthrough-findings) on 2026-12-31. Arrange lab-only sign-in, desktop access and an install path under existing policy before a fresh attempt. Inventory timing and retrieval after reopening remain untested.
   - Step 8 of the [walkthrough](docs/lab-walkthrough.md) records this separate evaluation from `P4.6s2`. A fresh session cannot provide human timing.
   - Note (owner, 2026-12-10): this was one criterion of `P1.9`, split out so that the first deploy and the first usable milestone do not wait on a person's time. Since 2026-12-22 a fresh session that did not write the guide can meet the first criterion by following it through the console and Windows desktop with computer use (Q-115). The timed signing task still needs a person who did not build the tool (R-17). Only lab machines enroll against the owner's instance (`AGENTS.md`, section 10), so an outside evaluator needs an instance of their own, and the first supported way to install one is `P5.3`'s kit.
 
@@ -396,6 +397,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-31 · Track O · Windows walkthrough prerequisites (`P1.10`).**
+
+- [One attempt stopped before Step 1.1](docs/community-priorities.md#windows-lab-walkthrough-findings). No console or desktop sign-in, installation, enrollment or policy change.
+- Seven x64 digests matched CI run `52970914442`. The agent imported no C runtime DLLs. The lab helper suite and 38 PE import checks passed.
+- Windows 10 Pro 22H2 x64 (`19045.6466`) reported `Restricted` and Remote Desktop disabled. Step 4B specifies a policy override. Keep existing policy in place.
+- Restored the checkpoint with `reset --no-wait` for an untimed check. `check-clean` passed with Defender on and a separate check found zero detections. The restored checkpoint had one active console session. Verify identity before use. Verified the VM was off after shutdown.
+
 **2026-12-31 · Track P · Native installer contract (`P4.4d`, Q-315).**
 
 - [PK-39 to PK-46](docs/spec/installer.md#4d-a-native-windows-job-for-the-same-msi) specify a LocalSystem-only command in the staged x64 agent. Both parent architectures must use the same MSI and protected input.
@@ -409,10 +417,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - [Coordinator instructions](docs/coordinator.md) cover fresh workers, independent verification, safe resumption and exact owner handoffs. Continue unrelated work when one action needs the owner.
 - A fresh reader flagged overlapping track reservations, reader capacity and uncertain job retries. Reserve tracks by numbered session, count checkout readers and reconcile pending submissions before acting.
 - The Datto diagnostic is complete. Protect its evidence and confirm each test at private token entry. No new job, deployment, production action or release occurred. `P6.4b` stays blocked.
-
-**2026-12-31 · Track O · Datto policy refusal before MSI (`P4.4d`).**
-
-- [§48](docs/windows-lab-matrix.md#48-datto-rmm-policy-check) records one credential-free diagnostic. Both installation runs and the disclosure checks remain open. No production work is authorized.
-- [Check policy before creating a token](docs/deploying.md#datto-rmm). Keep the signed files unchanged. The native MSI launcher is a proposal only (Q-315).
-- Recorded the owner’s name decision (Q-20), separate recovery copy with recovery untested (Q-48), and optional human signing evaluation (Q-115). Keep the fresh walkthrough and physical checks open.
-- Local checks passed on `ef8e7b9` with these edits. Protocol tests passed 393 with five ignored, site tests passed 51 and Chromium passed 15. The public site remains at `5d66f7e`.

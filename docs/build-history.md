@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track O · Datto policy refusal before MSI (`P4.4d`).**
+
+- [§48](windows-lab-matrix.md#48-datto-rmm-policy-check) records one credential-free diagnostic. Both installation runs and the disclosure checks remain open. No production work is authorized.
+- [Check policy before creating a token](deploying.md#datto-rmm). Keep the signed files unchanged. The native MSI launcher is a proposal only (Q-315).
+- Recorded the owner’s name decision (Q-20), separate recovery copy with recovery untested (Q-48), and optional human signing evaluation (Q-115). Keep the fresh walkthrough and physical checks open.
+- Local checks passed on `ef8e7b9` with these edits. Protocol tests passed 393 with five ignored, site tests passed 51 and Chromium passed 15. The public site remains at `5d66f7e`.
+
 **2026-12-31 · Tracks W and O · Verified public navigation (`P5.5`) and closed Phase 5.**
 
 - A fresh evaluator found all five paths from home. The advisory list was empty. Private reporting and ordinary issue creation led to sign-in. Nothing was submitted.

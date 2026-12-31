@@ -48,6 +48,15 @@ Keep the Windows milestones first. A lab walkthrough can show whether people can
 
 Every invitation outside the owner's team before 1.0 requires the owner's approval (Q-43). An evaluator uses their own instance, disposable lab machines and synthetic data, with the build's actual signing and audit status disclosed. Before the Compose kit (`P5.3`), an outside trial also requires building the server from source. Voluntary feedback fits the project's no-telemetry commitment. [Build tracker](../BUILD.md#open-questions)
 
+### Windows lab walkthrough findings
+
+**2026-12-31 · One fresh-session attempt, zero completions (`P1.10`, `Q-115`).** The task was to replace a manual Windows inventory check and retrieve a diagnostic result after closing the console. The [walkthrough](lab-walkthrough.md) stopped at the prerequisites before Step 1.1. The evaluator needed a lab-only console sign-in and a verified way to reach the Windows desktop. Neither was available.
+
+- **Independent checks.** All seven x64 files from [CI run 52970914442](https://github.com/dunamismax/ownrmm/actions/runs/52970914442) matched the job's SHA-256 values. The agent (`34eb1664c6c0…`) imported no C runtime DLLs.
+- **Separate Windows check.** Windows 10 Pro 22H2 x64 (`19045.6466`) had Remote Desktop disabled and reported `Restricted` for `Get-ExecutionPolicy`. No installer ran or policy changed. After checkpoint restore, `check-clean` passed with Defender real-time protection on and a separate check found zero detections. The restored checkpoint had one active console session despite none at cold start. The evaluator left that session untouched and returned the VM to its original off state.
+- **Missing from the guide.** A way to check before enrollment that the interactive installer can run under the PC's existing PowerShell policy. Step 4B specifies a process policy override. The evaluator did not try it.
+- **Unmeasured.** Installation never started, so there is no time to first inventory. TLS diagnosis, enrollment, live output, retrieval after reopening, audit, uninstall and the separate human signing exercise (`R-17`) remain untested.
+
 ## Breeze, and what OwnRMM is for
 
 Reviewed 2026-12-22, from Breeze's public documentation, release notes and advisories. Its source was not read (D-1), and it was not installed. "None found" means that its documentation did not mention it.
