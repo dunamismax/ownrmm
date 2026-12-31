@@ -128,7 +128,7 @@
 		},
 		{
 			name: 'Has anyone outside reviewed its security?',
-			text: 'No. The project will audit itself in writing before 1.0, which is not the same thing, and this site will keep saying so until that changes.'
+			text: 'No. No independent third-party security review has been performed. The project has completed its own written internal security audit (docs/security-review.md) with every finding fixed and retested, which is not the same thing, and this site will keep saying so until an independent outside review takes place.'
 		},
 		{
 			name: 'Does it include remote desktop?',
@@ -408,8 +408,8 @@
 					<li>Signed agent self-update rollout proofs and remaining Windows lab verifications.</li>
 					<li>RustDesk launch and backup job monitoring UI.</li>
 					<li>
-						A Docker Compose kit, self-hosting documentation, load test, security audit, and shadow
-						run.
+						A Docker Compose kit, self-hosting documentation, and a 30-to-60-day shadow run (the
+						500-agent load test and written internal security audit are complete).
 					</li>
 				</ul>
 			</section>
