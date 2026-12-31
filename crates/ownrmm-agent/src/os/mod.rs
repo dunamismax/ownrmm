@@ -184,6 +184,12 @@ pub fn self_check_portable() -> Result<(), String> {
     if parsed.state_dir.as_deref() != Some(DEFAULT_WINDOWS_STATE_DIR) {
         return Err("quoted service command verification mismatch".to_owned());
     }
+    if !service_path::is_shared_windows_root_str("C:/ProgramData")
+        || !service_path::has_shared_windows_root_parent_str(r"C:\\ProgramData\OwnRMM")
+        || service_path::has_shared_windows_root_parent_str(r"C:\ProgramData\OwnRMM\logs")
+    {
+        return Err("shared Windows root normalization check failed".to_owned());
+    }
 
     let storage = SimulatedStorage::new();
     let rng = SimulatedRandom::new(1);

@@ -18,7 +18,7 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::{self, size_of};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -27,10 +27,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
-    ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
-    OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED, STATUS_DELETE_PENDING, STATUS_FILE_IS_A_DIRECTORY, STATUS_NO_SUCH_FILE,
-    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_NOT_ALL_ASSIGNED, ERROR_PATH_NOT_FOUND,
+    ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    LUID, NTSTATUS, OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED, STATUS_DELETE_PENDING, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
     STATUS_OPLOCK_BREAK_IN_PROGRESS, STATUS_SHARING_VIOLATION, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -38,11 +38,13 @@ use windows_sys::Win32::Security::Authorization::{
     SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
-    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetTokenInformation,
-    IsValidSecurityDescriptor, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SECURITY_QUALITY_OF_SERVICE,
-    SECURITY_STATIC_TRACKING, SecurityAnonymous, TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, AdjustTokenPrivileges,
+    CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+    GetTokenInformation, ImpersonateSelf, IsValidSecurityDescriptor, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf,
+    SE_BACKUP_NAME, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+    SECURITY_QUALITY_OF_SERVICE, SECURITY_STATIC_TRACKING, SecurityAnonymous, SecurityImpersonation,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE,
     WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -55,7 +57,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 /// `INHERIT_ONLY_ACE` flag (`0x08` in WinNT `ACE_HEADER.AceFlags`): an ACE with this bit set does NOT apply
@@ -637,9 +639,93 @@ fn open_dir_walk_no_follow(base_dir: &Path, extra_segments: &[&str]) -> Result<O
     Ok(dir)
 }
 
+/// Thread-scoped RAII guard that impersonates the process token on the current thread ONLY, enables
+/// `SeBackupPrivilege` on that thread token, and calls `RevertToSelf()` deterministically on drop (`TM-39`, `WU-166`).
+///
+/// Never modifies the process token, preventing privilege races or inheritance by child script processes.
+/// When the calling token does not hold `SeBackupPrivilege` (for example in an unprivileged developer test),
+/// reverts immediately and falls back cleanly without panicking.
+#[derive(Debug)]
+pub(super) struct ThreadBackupPrivilege {
+    impersonating: bool,
+    enabled: bool,
+}
+
+impl ThreadBackupPrivilege {
+    pub(super) fn try_enable() -> Self {
+        // SAFETY: `ImpersonateSelf` assigns an impersonation copy of the process token to the current thread.
+        if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+            return Self { impersonating: false, enabled: false };
+        }
+        let mut guard = Self { impersonating: true, enabled: false };
+
+        let mut raw_token: HANDLE = ptr::null_mut();
+        // SAFETY: `GetCurrentThread()` returns the pseudo-handle for this thread; `OpenAsSelf = 1`.
+        let opened =
+            unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, 1, &mut raw_token) };
+        if opened == 0 {
+            drop(guard);
+            return Self { impersonating: false, enabled: false };
+        }
+        let Some(token) = OwnedHandle::new(raw_token) else {
+            drop(guard);
+            return Self { impersonating: false, enabled: false };
+        };
+
+        let mut luid = LUID { LowPart: 0, HighPart: 0 };
+        // SAFETY: `SE_BACKUP_NAME` is a static NUL-terminated UTF-16 constant; `luid` is a valid out-pointer.
+        if unsafe { LookupPrivilegeValueW(ptr::null(), SE_BACKUP_NAME, &mut luid) } == 0 {
+            drop(token);
+            drop(guard);
+            return Self { impersonating: false, enabled: false };
+        }
+
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+        };
+        // SAFETY: `token` is a valid thread token opened with `TOKEN_ADJUST_PRIVILEGES`; `tp` holds 1 entry.
+        let adjusted = unsafe { AdjustTokenPrivileges(token.raw(), 0, &tp, 0, ptr::null_mut(), ptr::null_mut()) };
+        if adjusted != 0 {
+            // SAFETY: `AdjustTokenPrivileges` returns non-zero even on `ERROR_NOT_ALL_ASSIGNED`; check `GetLastError`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_SUCCESS && err != ERROR_NOT_ALL_ASSIGNED {
+                guard.enabled = true;
+            }
+        }
+        drop(token);
+        if !guard.enabled {
+            drop(guard);
+            return Self { impersonating: false, enabled: false };
+        }
+        guard
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+impl Drop for ThreadBackupPrivilege {
+    fn drop(&mut self) {
+        if self.impersonating {
+            // SAFETY: paired with `ImpersonateSelf` on this thread; discards the thread impersonation token.
+            unsafe {
+                let _ = RevertToSelf();
+            }
+            self.impersonating = false;
+            self.enabled = false;
+        }
+    }
+}
+
 /// Safely opens a regular, non-reparse, single-link (`nNumberOfLinks == 1`) disk file beneath a user-owned or
 /// shared directory by walking every component strictly via `NtCreateFile` + `OBJECT_ATTRIBUTES.RootDirectory`
 /// with `FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED` and `SecurityAnonymous` SQOS (`TM-39`, `TM-40`).
+///
+/// When `extra_file_options` includes `FILE_OPEN_FOR_BACKUP_INTENT`, enables `SeBackupPrivilege` strictly on a
+/// thread-scoped impersonation token for the leaf open so backup-intent reads bypass user-stripped DACLs.
 ///
 /// Eliminates both full-path junction -> `\RPC Control` TOCTOU redirection and unprivileged oplock freezes.
 pub fn open_user_file_no_follow(
@@ -650,12 +736,15 @@ pub fn open_user_file_no_follow(
     extra_file_options: u32,
 ) -> Result<OwnedHandle, RelativeOpenError> {
     let dir = open_dir_walk_no_follow(base_dir, extra_dir_segments)?;
+    let _backup_priv =
+        ((extra_file_options & FILE_OPEN_FOR_BACKUP_INTENT) != 0).then(ThreadBackupPrivilege::try_enable);
     let file = open_relative_component(
         &dir,
         file_name,
         desired_access | FILE_READ_ATTRIBUTES,
         FILE_NON_DIRECTORY_FILE | extra_file_options,
     )?;
+    drop(_backup_priv);
     // SAFETY: `file` is a valid opened handle.
     if unsafe { GetFileType(file.raw()) } != FILE_TYPE_DISK {
         return Err(RelativeOpenError::NotRegularFile);
@@ -678,8 +767,9 @@ pub fn open_user_file_no_follow(
 }
 
 /// Opens metadata (`READ_CONTROL | FILE_READ_ATTRIBUTES`) on an existing file, directory, or reparse point
-/// relative to `base_dir` via `NtCreateFile` + `FILE_OPEN_FOR_BACKUP_INTENT`, never triggering oplock breaks
-/// and never following symlinks or junctions (`TM-39`, `WU-166`).
+/// relative to `base_dir` via `NtCreateFile` + `FILE_OPEN_FOR_BACKUP_INTENT` (with thread-scoped
+/// `SeBackupPrivilege`), never triggering oplock breaks and never following symlinks or junctions
+/// (`TM-39`, `WU-166`).
 pub fn open_user_path_metadata_no_follow(base_dir: &Path, name: &str) -> Result<OwnedHandle, RelativeOpenError> {
     let dir = open_dir_walk_no_follow(base_dir, &[])?;
     let valid_name = !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':', '\0']);
@@ -704,6 +794,9 @@ pub fn open_user_path_metadata_no_follow(base_dir: &Path, name: &str) -> Result<
     };
     let mut raw: HANDLE = ptr::null_mut();
     let mut status_block = IO_STATUS_BLOCK::default();
+    // Enable `SeBackupPrivilege` strictly on a thread impersonation token for this metadata-only open so
+    // `FILE_OPEN_FOR_BACKUP_INTENT` bypasses user-stripped / deny-`SYSTEM` DACLs (`TM-39`, `WU-166`).
+    let _backup_priv = ThreadBackupPrivilege::try_enable();
     // SAFETY: metadata-only open (`READ_CONTROL | FILE_READ_ATTRIBUTES`) with `FILE_OPEN_FOR_BACKUP_INTENT`
     // and `FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED` never blocks on oplocks and opens directories,
     // reparse points, and DACL-stripped files so caller can inspect ownership safely.
@@ -722,6 +815,7 @@ pub fn open_user_path_metadata_no_follow(base_dir: &Path, name: &str) -> Result<
             0,
         )
     };
+    drop(_backup_priv);
     match status {
         STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND | STATUS_NO_SUCH_FILE | STATUS_DELETE_PENDING => {
             Err(RelativeOpenError::NotFound)
@@ -993,24 +1087,25 @@ pub fn verify_ancestors(path: &Path, require_admin_only_ancestors: bool) -> Resu
 /// Returns `true` for a Windows drive root (`X:\`) or its standard shared `%ProgramData%` directory
 /// (`X:\ProgramData`), where Windows grants standard users append-only creation of unrelated sibling folders
 /// without granting delete/rename/ACL rights over protected OwnRMM subdirectories.
+///
+/// Inspects normalized `path.components()` directly so separator variants (`/`, duplicate `\\`, trailing
+/// separators, `\\?\` verbatim prefixes) always agree with [`verify_ancestors`].
 pub(super) fn is_shared_windows_root(path: &Path) -> bool {
-    let Some(raw) = path.to_str() else {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
         return false;
     };
-    let text = raw.strip_prefix(r"\\?\").unwrap_or(raw);
-    let bytes = text.as_bytes();
-    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-        return true;
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+        return false;
     }
-    let trimmed = text.trim_end_matches('\\');
-    let tbytes = trimmed.as_bytes();
-    if tbytes.len() == 2 && tbytes[0].is_ascii_alphabetic() && tbytes[1] == b':' {
-        return true;
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return false;
     }
-    tbytes.len() == 14
-        && tbytes[0].is_ascii_alphabetic()
-        && tbytes[1] == b':'
-        && trimmed[2..].eq_ignore_ascii_case(r"\ProgramData")
+    match (components.next(), components.next()) {
+        (None, None) => true,
+        (Some(Component::Normal(seg)), None) => seg.to_str().is_some_and(|s| s.eq_ignore_ascii_case("ProgramData")),
+        _ => false,
+    }
 }
 
 /// Ensures `path` is owned by `SYSTEM` and carries `SDDL_SYSTEM_ONLY_KEY` (`D:P(A;OICI;FA;;;SY)`).

@@ -3763,25 +3763,85 @@ fn tm_39_tm_40_relative_user_file_open_rejects_hardlink_and_reads_regular() {
 
 #[test]
 fn pk_9_tm_39_ensure_own_protected_dir_rejects_shared_os_root_parents() {
-    use super::acl::{AclPolicy, CustodyError, SDDL_STATE_DIR, ensure_own_protected_dir};
+    use super::acl::{AclPolicy, CustodyError, SDDL_STATE_DIR, ensure_own_protected_dir, is_shared_windows_root};
+    use super::update::WindowsUpdates;
+    use crate::os::service_path::{has_shared_windows_root_parent_str, is_shared_windows_root_str};
+    use ownrmm_proto::encoding::Version;
 
     let _shared = handle_activity_shared();
     for forbidden in [
-        Path::new(r"C:\OwnRMM Update"),
-        Path::new(r"C:\ProgramData\OwnRMM-non-msi-update"),
-        Path::new(r"C:\ProgramData\OwnRMM"),
+        r"C:\OwnRMM Update",
+        "C:/OwnRMM Update",
+        r"C:\\OwnRMM Update",
+        r"C:\ProgramData\OwnRMM-non-msi-update",
+        r"C:\ProgramData\OwnRMM",
+        "C:/ProgramData/OwnRMM",
+        r"C:/ProgramData\OwnRMM",
+        r"C:\\ProgramData\OwnRMM",
+        r"\\?\C:\OwnRMM Update",
+        r"\\?\C:\ProgramData\OwnRMM",
     ] {
-        assert_eq!(
-            ensure_own_protected_dir(forbidden, SDDL_STATE_DIR, AclPolicy::ProtectedState),
-            Err(CustodyError::WritableNonAdminAncestor),
-            "PK-9: ensure_own_protected_dir must refuse shared OS root parent for {}",
-            forbidden.display()
+        let path = Path::new(forbidden);
+        assert!(
+            path.parent().is_none_or(is_shared_windows_root),
+            "PK-9: is_shared_windows_root must catch normalized parent for {forbidden:?}"
+        );
+        assert!(
+            has_shared_windows_root_parent_str(forbidden),
+            "PK-9: portable shared-root helper must agree with Windows for {forbidden:?}"
         );
         assert_eq!(
-            WindowsStorage::for_admin_dir(forbidden.to_path_buf()).unwrap_err(),
+            ensure_own_protected_dir(path, SDDL_STATE_DIR, AclPolicy::ProtectedState),
+            Err(CustodyError::WritableNonAdminAncestor),
+            "PK-9: ensure_own_protected_dir must refuse shared OS root parent for {}",
+            path.display()
+        );
+        assert_eq!(
+            WindowsStorage::for_admin_dir(path.to_path_buf()).unwrap_err(),
             CustodyError::WritableNonAdminAncestor,
             "PK-9: WindowsStorage::for_admin_dir must refuse shared OS root parent for {}",
-            forbidden.display()
+            path.display()
+        );
+    }
+
+    for sample_root in [
+        r"C:\",
+        "C:/",
+        r"C:\\",
+        r"\\?\C:\",
+        r"C:\ProgramData",
+        "C:/ProgramData",
+        r"C:\\ProgramData",
+        r"\\?\C:\ProgramData",
+        r"C:\Program Files",
+        r"C:\Users",
+        r"C:\Windows",
+        r"C:\ProgramData\OwnRMM",
+    ] {
+        assert_eq!(
+            is_shared_windows_root(Path::new(sample_root)),
+            is_shared_windows_root_str(sample_root),
+            "PK-9: Windows and portable shared-root classifiers must agree on {sample_root:?}"
+        );
+    }
+
+    let state_dir = PathBuf::from(r"C:\ProgramData\OwnRMM");
+    for forbidden_exe in [
+        r"C:\\ProgramData\OwnRMM\ownrmm-agent.exe",
+        r"C:\ProgramData/OwnRMM\ownrmm-agent.exe",
+        r"C:/ProgramData/OwnRMM\ownrmm-agent.exe",
+        r"C:\\OwnRMM\ownrmm-agent.exe",
+        r"\\?\C:\ProgramData\OwnRMM\ownrmm-agent.exe",
+    ] {
+        assert!(
+            WindowsUpdates::new(
+                PathBuf::from(forbidden_exe),
+                state_dir.clone(),
+                "OwnRMMAgent".to_owned(),
+                Version::new(1, 0, 0),
+            )
+            .is_none(),
+            "PK-9: WindowsUpdates::new must refuse shared OS root sibling update folder for {forbidden_exe:?}"
         );
     }
 }

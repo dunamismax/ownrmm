@@ -545,6 +545,7 @@ mod tests {
 
     #[test]
     fn wu_16_wu_166_tm_39_file_says_ignores_directory_obstruction_instead_of_hold_fault() {
+        let _shared = super::super::tests::handle_activity_shared();
         let base = std::env::temp_dir().join(format!("ownrmm-hold-test-{}", std::process::id()));
         let dir_pol = base.join("ntuser.pol");
         let _ = std::fs::remove_dir_all(&base);
@@ -556,5 +557,137 @@ mod tests {
             Ok(None),
             "WU-16/WU-166: directory planted at ntuser.pol must return Ok(None), never HoldFault"
         );
+    }
+
+    #[test]
+    fn wu_16_wu_166_tm_39_file_says_bypasses_user_deny_dacl_with_backup_privilege() {
+        use super::super::acl::{
+            CustodyError, OwnedSecurityDescriptor, SidBuf, ThreadBackupPrivilege, is_current_process_local_system,
+            open_no_follow,
+        };
+        use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
+
+        let _shared = super::super::tests::handle_activity_shared();
+
+        struct RestoreOnDrop {
+            root: PathBuf,
+            locked: Vec<PathBuf>,
+        }
+
+        impl Drop for RestoreOnDrop {
+            fn drop(&mut self) {
+                if let Ok(open_sd) = OwnedSecurityDescriptor::from_sddl("D:P(A;;FA;;;WD)")
+                    && let Ok(dacl) = open_sd.dacl_ptr()
+                {
+                    for path in &self.locked {
+                        if let Ok(handle) = open_no_follow(path, WRITE_DAC) {
+                            // SAFETY: `handle` has `WRITE_DAC` via the `OW` ACE; `dacl` lives inside `open_sd`.
+                            unsafe {
+                                let _ = SetSecurityInfo(
+                                    handle.raw(),
+                                    SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                    ptr::null_mut(),
+                                    ptr::null_mut(),
+                                    dacl,
+                                    ptr::null_mut(),
+                                );
+                            }
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        // Deny `SYSTEM`, `Administrators`, and `Everyone` all access while leaving the owner only
+        // `DELETE | WRITE_DAC` (`0x00050000`) via `OWNER RIGHTS` (`OW`) so implicit owner `READ_CONTROL` is
+        // suppressed yet cleanup can still restore the DACL cleanly.
+        const DENY_READ_SDDL: &str = "D:P(A;;0x00050000;;;OW)(D;;FA;;;SY)(D;;FA;;;BA)(D;;FA;;;WD)";
+
+        let root = std::env::temp_dir().join(format!("ownrmm-hold-deny-dacl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file_dir = root.join("file-case");
+        let dir_dir = root.join("dir-case");
+        std::fs::create_dir_all(&file_dir).expect("create file test dir");
+        std::fs::create_dir_all(dir_dir.join("ntuser.pol")).expect("create dir test obstruction");
+
+        let file_pol = file_dir.join("ntuser.pol");
+        let dir_pol = dir_dir.join("ntuser.pol");
+        let is_system = is_current_process_local_system().unwrap_or(false);
+        let file_bytes: &[u8] = if is_system { b"PReg\x01\x00\x00\x00" } else { b"user-planted-not-a-preg-file" };
+        std::fs::write(&file_pol, file_bytes).expect("write planted ntuser.pol");
+
+        let mut cleanup = RestoreOnDrop { root: root.clone(), locked: Vec::new() };
+        let deny_sd = OwnedSecurityDescriptor::from_sddl(DENY_READ_SDDL).expect("parse deny SDDL");
+        let deny_dacl = deny_sd.dacl_ptr().expect("extract deny DACL");
+        let user_sid = (!is_system).then(|| SidBuf::current_process_user().expect("current process user SID"));
+
+        for target in [&file_pol, &dir_pol] {
+            let (access, info_flags, owner_ptr) = if let Some(ref sid) = user_sid {
+                (
+                    WRITE_OWNER | WRITE_DAC,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    sid.as_psid(),
+                )
+            } else {
+                (WRITE_DAC, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, ptr::null_mut())
+            };
+            let handle = open_no_follow(target, access).expect("open target to apply deny DACL");
+            // SAFETY: `handle` has the requested security write rights; `owner_ptr` and `deny_dacl` are valid.
+            let code = unsafe {
+                SetSecurityInfo(
+                    handle.raw(),
+                    SE_FILE_OBJECT,
+                    info_flags,
+                    owner_ptr,
+                    ptr::null_mut(),
+                    deny_dacl,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(code, ERROR_SUCCESS, "apply deny DACL to {}", target.display());
+            drop(handle);
+            cleanup.locked.push(target.clone());
+
+            // Without `SeBackupPrivilege`, `READ_CONTROL` must be denied even for the file owner.
+            assert_eq!(
+                open_no_follow(target, READ_CONTROL).unwrap_err(),
+                CustodyError::PermissionDenied,
+                "normal READ_CONTROL must be blocked by deny DACL on {}",
+                target.display()
+            );
+        }
+
+        let has_backup_priv = {
+            let probe = ThreadBackupPrivilege::try_enable();
+            probe.is_enabled()
+        };
+
+        for (parent, target) in [(&file_dir, &file_pol), (&dir_dir, &dir_pol)] {
+            if has_backup_priv {
+                assert!(
+                    open_user_path_metadata_no_follow(parent, "ntuser.pol").is_ok(),
+                    "WU-166: SeBackupPrivilege metadata open must succeed on DACL-stripped {}",
+                    target.display()
+                );
+                assert_eq!(
+                    file_says(target, HeldValue::AuOptions),
+                    Ok(None),
+                    "WU-16/WU-166: file_says must return Ok(None), never HoldFault, on DACL-stripped {}",
+                    target.display()
+                );
+            } else {
+                assert_eq!(
+                    open_user_path_metadata_no_follow(parent, "ntuser.pol").unwrap_err(),
+                    RelativeOpenError::AccessDenied,
+                    "without SeBackupPrivilege, metadata open must fall back cleanly to AccessDenied"
+                );
+            }
+        }
     }
 }

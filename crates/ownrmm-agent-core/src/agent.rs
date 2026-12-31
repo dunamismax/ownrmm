@@ -2233,6 +2233,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         self.config.inventory_full_refresh_interval_ms,
                     );
                     self.policy_engine.reset(mono_now);
+                    self.policy_engine.set_floor_active(self.trust.floor().is_some());
                     self.event_log_engine.reset();
                     self.remote_access_engine.reset();
                     self.backup_engine.reset();

@@ -135,6 +135,59 @@ pub fn verify_quoted_service_command(cmd: &str) -> Result<ParsedServiceCommand, 
     Err(ServicePathError::InvalidArguments)
 }
 
+/// Returns `true` if `path` denotes a shared Windows OS root (`X:\` or `X:\ProgramData`, including
+/// `\\?\X:\...` verbatim forms and mixed/duplicate `/` or `\` separators) matching `acl::is_shared_windows_root`
+/// (`PK-9`, `TM-39`, `TM-40`).
+#[must_use]
+pub fn is_shared_windows_root_str(path: &str) -> bool {
+    let (verbatim, rest) = match path.strip_prefix(r"\\?\") {
+        Some(after) => (true, after),
+        None => (false, path),
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return false;
+    }
+    let is_sep = |c: char| if verbatim { c == '\\' } else { c == '\\' || c == '/' };
+    if !rest[2..].starts_with(is_sep) {
+        return false;
+    }
+    let mut normal_segments =
+        rest[3..].split(is_sep).filter(|seg| if verbatim { !seg.is_empty() } else { !seg.is_empty() && *seg != "." });
+    match (normal_segments.next(), normal_segments.next()) {
+        (None, None) => true,
+        (Some(seg), None) => seg.eq_ignore_ascii_case("ProgramData"),
+        _ => false,
+    }
+}
+
+/// Returns `true` if the normalized Windows parent of `path` is missing or is a shared OS root
+/// (`X:\` or `X:\ProgramData`), matching `path.parent().is_none_or(is_shared_windows_root)` (`PK-9`, `TM-39`, `TM-40`).
+#[must_use]
+pub fn has_shared_windows_root_parent_str(path: &str) -> bool {
+    let (verbatim, rest) = match path.strip_prefix(r"\\?\") {
+        Some(after) => (true, after),
+        None => (false, path),
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return true;
+    }
+    let is_sep = |c: char| if verbatim { c == '\\' } else { c == '\\' || c == '/' };
+    if !rest[2..].starts_with(is_sep) {
+        return true;
+    }
+    let segments: Vec<&str> = rest[3..]
+        .split(is_sep)
+        .filter(|seg| if verbatim { !seg.is_empty() } else { !seg.is_empty() && *seg != "." })
+        .collect();
+    match segments.as_slice() {
+        [] | [_] => true,
+        [first, _] => first.eq_ignore_ascii_case("ProgramData"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +259,73 @@ mod tests {
             verify_quoted_service_command("\"C:\\Program Files\\OwnRMM\\ownrmm-agent.exe\" service --token leaked"),
             Err(ServicePathError::InvalidArguments)
         );
+    }
+
+    #[test]
+    fn pk_9_tm_39_shared_windows_root_rejects_separator_and_verbatim_variants() {
+        for forbidden_root in [
+            r"C:\",
+            "C:/",
+            r"C:\\",
+            r"\\?\C:\",
+            r"C:\ProgramData",
+            "C:/ProgramData",
+            r"C:\\ProgramData",
+            r"C:\programdata\",
+            "C:/ProgramData/",
+            r"\\?\C:\ProgramData",
+        ] {
+            assert!(
+                is_shared_windows_root_str(forbidden_root),
+                "PK-9/TM-39: must classify {forbidden_root:?} as shared Windows root"
+            );
+        }
+
+        for non_root in [
+            r"C:\Program Files",
+            r"C:\Program Files\OwnRMM",
+            r"C:\ProgramData\OwnRMM",
+            r"C:\Users",
+            r"C:\Windows",
+            r"\\.\C:\ProgramData",
+            r"\\server\share",
+            "C:",
+        ] {
+            assert!(
+                !is_shared_windows_root_str(non_root),
+                "PK-9/TM-39: must not classify {non_root:?} as shared Windows root"
+            );
+        }
+
+        for forbidden_child in [
+            r"C:\OwnRMM Update",
+            "C:/OwnRMM Update",
+            r"C:\\OwnRMM Update",
+            r"C:\ProgramData\OwnRMM",
+            "C:/ProgramData/OwnRMM",
+            r"C:/ProgramData\OwnRMM",
+            r"C:\\ProgramData\OwnRMM",
+            r"\\?\C:\OwnRMM Update",
+            r"\\?\C:\ProgramData\OwnRMM",
+        ] {
+            assert!(
+                has_shared_windows_root_parent_str(forbidden_child),
+                "PK-9/TM-39: must reject shared OS root parent for {forbidden_child:?}"
+            );
+        }
+
+        for allowed_child in [
+            r"C:\Program Files\OwnRMM Update",
+            r"C:\ProgramData\OwnRMM\logs",
+            "C:/ProgramData/OwnRMM/logs",
+            r"\\?\C:\ProgramData\OwnRMM\logs",
+            r"C:\Users\OwnRMM",
+            r"C:\Windows\OwnRMM",
+        ] {
+            assert!(
+                !has_shared_windows_root_parent_str(allowed_child),
+                "PK-9/TM-39: must allow non-shared parent for {allowed_child:?}"
+            );
+        }
     }
 }
