@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track P · Local MSI execution inventory (`P4.4d`).**
+
+- Added the local `install-msi` command to SI-33. Only the local deployment job selects it. Calling scripts remain subject to signed-script mode.
+- The Q-87 reading clarified the call path and the deployer's responsibility to verify both staged files against the authenticated release. The launcher checks the MSI against the supplied digest.
+- Corrected the update self-check arguments to `update-check --state-dir <dir>` using the local state directory. Both inventory entries match the source at `453b064`.
+- No runtime tests in this review. Keep the §8a refusal replay, native proof, release checks and both Datto runs open.
+
 **2026-12-31 · Track A · Local x64 MSI command (`P4.4d`).**
 
 - Added `install-msi` for an independently authorized LocalSystem job and documented recovery. Keep `0.4.0` unsigned. Preserve signed `0.3.0`, the Datto hold and the block on `P6.4b`.
