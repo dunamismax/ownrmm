@@ -2386,7 +2386,7 @@ fn p3_3_criteria_1_to_3_dashboard_csv_pdf_reconciliation_win10_esu_and_latency_e
 #[test]
 fn tm_57_mt_299_q_300_slow_export_client_holds_export_permit_and_is_cut_off_at_idle_deadline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
+    use tokio::net::TcpSocket;
 
     ownrmm_db::testing::run(async {
         let bounds = Bounds {
@@ -2458,7 +2458,10 @@ fn tm_57_mt_299_q_300_slow_export_client_holds_export_permit_and_is_cut_off_at_i
         );
 
         // Connection 1: open export, read only 256 bytes (status + headers), then stop reading.
-        let mut slow = TcpStream::connect(addr).await.expect("connect slow export");
+        // Cap the peer receive buffer before connecting so loopback auto-tuning cannot absorb the export.
+        let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }.expect("socket");
+        socket.set_recv_buffer_size(4_096).expect("recv buffer size");
+        let mut slow = socket.connect(addr).await.expect("connect slow export");
         slow.write_all(raw_req.as_bytes()).await.expect("write slow export req");
         let mut head_buf = [0u8; 256];
         let n = tokio::time::timeout(Duration::from_secs(5), slow.read(&mut head_buf))

@@ -793,10 +793,55 @@ fn a_health_request_succeeds_while_every_stage_is_held_to_its_bound_and_every_pa
 
 #[test]
 fn tm_57_q_300_ordinary_http_response_closes_when_client_stalls_reading_and_keeps_idle_keep_alive() {
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use axum::body::{Bytes, HttpBody};
+    use hyper::body::{Frame, SizeHint};
+    use tokio::net::TcpSocket;
+
     ownrmm_db::testing::run(async {
-        const BIG_LEN: usize = 4 * 1024 * 1024;
+        const CHUNK_LEN: usize = 64 * 1024;
+        const BIG_CHUNKS: usize = 256;
+        const BIG_LEN: usize = CHUNK_LEN * BIG_CHUNKS;
+        static CHUNK: [u8; CHUNK_LEN] = [b'x'; CHUNK_LEN];
+
+        // Stream in 64 KiB chunks rather than a single contiguous `Full<Bytes>` frame: on Windows, Winsock
+        // AFD can accept a single multi-MiB `WSASend` synchronously while the send queue is empty without
+        // returning `WSAEWOULDBLOCK`. Yielding 64 KiB frames totaling 16 MiB (with no `answer_within` override,
+        // so the default ordinary-response deadline governs) deterministically hits kernel backpressure on
+        // Windows, Linux, and macOS.
+        struct ChunkedBody {
+            remaining: usize,
+        }
+
+        impl HttpBody for ChunkedBody {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                if self.remaining == 0 {
+                    return Poll::Ready(None);
+                }
+                self.remaining -= 1;
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(&CHUNK)))))
+            }
+
+            fn is_end_stream(&self) -> bool {
+                self.remaining == 0
+            }
+
+            fn size_hint(&self) -> SizeHint {
+                SizeHint::with_exact(u64::try_from(self.remaining.saturating_mul(CHUNK_LEN)).unwrap_or(u64::MAX))
+            }
+        }
+
         async fn big_body() -> Response {
-            Response::new(Body::from(vec![b'x'; BIG_LEN]))
+            Response::new(Body::new(ChunkedBody { remaining: BIG_CHUNKS }))
         }
         let bounds = Bounds {
             header_timeout: Duration::from_secs(10),
@@ -809,7 +854,10 @@ fn tm_57_q_300_ordinary_http_response_closes_when_client_stalls_reading_and_keep
         let addr = server.address(Listener::Operator);
 
         // Part A: slow-reading client stops reading after response headers; server cuts off at response_idle.
-        let mut slow = TcpStream::connect(addr).await.expect("connect slow");
+        // Cap the peer receive buffer before connecting so loopback auto-tuning cannot absorb the stream.
+        let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }.expect("socket");
+        socket.set_recv_buffer_size(4_096).expect("recv buffer size");
+        let mut slow = socket.connect(addr).await.expect("connect slow");
         let req = head(Listener::Operator, "GET", "/api/v1/test/big", &[]);
         slow.write_all(&req).await.expect("write req");
         let mut first = [0u8; 256];
