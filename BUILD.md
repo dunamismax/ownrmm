@@ -11,7 +11,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 6 · Proof and 1.0.** Phase 2 (`2026-12-22`) and Phase 3 (`2026-12-29`, `39c4944`) are closed; in Phase 4, **`P4.5`, `P4.6`, and `P4.7` closed on 2026-12-30** (`§45`), leaving only owner-gated `P4.4d` (Datto RMM deploy). In Phase 6, **`P6.1`, `P6.2`, and `P6.3` closed on 2026-12-30** and **`P6.4o` and `P6.4a` closed on 2026-12-31** (`564b584`/`fee73b6`), leaving owner-gated `P4.4d` and `P6.4b`–`P6.4` (production shadow run, with Phase 5 kit built in parallel once `P6.4b` begins per `Q-137`) and `P6.5` (`v1.0.0`), plus the hardware/walkthrough owner gates (`P1.2i` Windows Hello, `P1.6h` ACPI sleep, `P1.10` walkthrough) and recorded Phase 3 follow-ups. |
-| **Next step** | **Owner gate: `P4.4d · Deploy through Datto RMM itself`** and **`P6.4b · Begin shadow observation`** (plus owner-gated physical Windows checks `P1.2i` / `P1.6h` and walkthrough `P1.10`; Phase 5 self-hosting kit `P5.3a`–`P5.5` runs in parallel once `P6.4b` begins per `Q-137`, or earlier if the owner waives `P5.3a`'s `P6.4b` dependency). |
+| **Next step** | **Bump agent to `0.3.0`** for offline owner signing (`Q-311`, `D-12`), then **`P5.3a · Package the stack`** through `P5.5` (`P5.3a`'s `P1.9`/`P6.4b` dependencies waived by owner per `Q-311`; Phase 5 re-audited in `P6.5b`), while owner-gated `P4.4d` / `P6.4b` / `P1.2i` / `P1.6h` / `P1.10` proceed in parallel. |
 | **In progress** | None active. |
 | **Background run** | None active. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-`Q-176` and `Q-177` have defaults in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-311`). `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-207`, `Q-218` to `Q-220`, `Q-223`, and `Q-238` are open (`Q-206` settled on 2026-12-28; `Q-268` and `Q-269` settled on 2026-12-29; `Q-280`, `Q-285`, `Q-300`, `Q-301`, and `Q-310` settled on 2026-12-30). `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168`, `Q-171` to `Q-174`, `Q-270` to `Q-279`, `Q-281` to `Q-284`, `Q-286` to `Q-299`, and `Q-302` to `Q-309` were never used.
+`Q-176` and `Q-177` have defaults in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-312`). `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-207`, `Q-218` to `Q-220`, `Q-223`, and `Q-238` are open (`Q-206` settled on 2026-12-28; `Q-268` and `Q-269` settled on 2026-12-29; `Q-280`, `Q-285`, `Q-300`, `Q-301`, and `Q-310` settled on 2026-12-30; `Q-311` settled on 2026-12-31). `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168`, `Q-171` to `Q-174`, `Q-270` to `Q-279`, `Q-281` to `Q-284`, `Q-286` to `Q-299`, and `Q-302` to `Q-309` were never used.
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -328,7 +328,7 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
 
 What makes v1.0.0 something anyone can install and read about. It is built while the shadow run of `P6.4` is under way, so that the owner's own PCs do not wait for it (Q-137). `P5.1` and `P5.2` were the macOS and Linux agents, which are not planned. Single sign-on (`P5.4`) comes after 1.0 (Q-136).
 
-- [ ] **P5.3a · Package the stack** · Track O · Depends on: P1.9, P6.4b
+- [ ] **P5.3a · Package the stack** · Track O · Depends on: P1.9 (waived, Q-311), P6.4b (waived, Q-311)
   - Spec: TM-12, TM-13, TM-22, TM-33, TM-34, TM-47, TM-48, TM-53; PR-1 to PR-4; MT-13, MT-23; [security](docs/security.md). Touches: deploy/docker, provision scripts.
   - [ ] The kit pins every image by its digest. Caddy and the server share one network namespace, so the server keeps loopback and the proxy's marks. Only Caddy is exposed. A test from a sibling container shows the server cannot be reached directly. The kit provisions all three database roles with the correct default privileges. The migration credentials stay outside the running service.
   - Note (2026-12-26): the kit gives out PostgreSQL and Caddy, with its rate-limit plugin, so their license texts belong into it, as `P5.6` does it for our own programs.
