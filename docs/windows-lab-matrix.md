@@ -1091,7 +1091,7 @@ Afterwards the stand-in's job ran again on Windows 10 and 11 with this agent and
 
 ### Not tried
 
-- A real management tool, Datto RMM among them (`P4.4d`).
+- Installation through a real management tool. The later [Datto diagnostic](#48-datto-rmm-policy-check) stopped before MSI (`P4.4d`).
 - Group Policy with the agent that has PK-38. The package's part of it is in the cases (`install-announced`, `repair-sources-after-other-events`).
 - A product entry that a user makes for themselves under the code of the package.
 - The words of Windows' question for administrator rights: it is on a desktop that no program can read.
@@ -1801,3 +1801,48 @@ Live `ubuntu-vm` PostgreSQL confirmed all three devices online (`connected = tru
   - **Stages 2 & 3 (`standard` cutover & `critical` Server `DF-60` safety/handover):** `standard` (`3e1c5ff4...`) repaired `timeout` (`15 -> 50`), applied `18` ASR rules, and took `WU-16` hold (`10.0.10011.1` untouched outside window) while `critical` stayed untouched (`db817e18...`, `HTTP 409`). Moving `critical` to `enforce` while `third_party` (`15c1c4ee...`) made **`0` Defender writes** (`managed_elsewhere = 33 (other_antivirus)`, `timeout = 15`, `WU-166` preserved Server 2019 `AUOptions = 3`). Switching `critical` `server_primary_antivirus: third_party -> defender` (`needs_signature = false` per `PF-10`, fresh step-up, `57b675ac...`) took Defender ownership within 1 cycle (`timeout 15 -> 50`, `cbl 0 -> 2`, `16` server ASR rules, `not_enforced = 1 (server_opt_in)`).
   - **Stage 4 (Individual per-ring rollbacks, fleet-wide emergency brake, clean reset, & audit verify):** Individually rolled back `canary` (`d64e44ee...`, `standard` & `critical` untouched), `critical` (`b2323952...`, `standard` untouched), and `standard` (`8b1705fd...`) with signed exceptions (`f071acef...`), proving hold release, `HTTP 409`, and `0` writes on deliberate `timeout = 15` post-rollback drift. Re-enforced all 3 rings, signed 6-item emergency-brake exceptions (`c44004c9...`), and pulled `PUT /api/v1/policies/global/{windows_update,defender}` (`enforcement_mode = observe`, `locked = true`): all 3 rings simultaneously (`4f9d5332...`, `35b53613...`, `8bfa7a47...`) released holds, restored `HTTP 409`, and made `0` writes on post-brake drift. Local `ownrmm-agent.exe uninstall` on Windows 10 Pro exited `0`, confirmed removal (`685688b2...`), removed service & `OwnRMMUpdateHold`, left `0` `\OwnRMM\` tasks and Defender RTP `True` (`0` threats); `POST .../revoke` returned `HTTP 200`. `ownrmm-cli audit verify`: **`2 chains, 0 broken`** (`platform`: `25`, `tenant`: `52`).
 - **State of the machines:** All three disposable VMs restored to `Settled 2026-12-27`, verified via `scripts/lab-windows.sh wait-quiet` and `check-clean` (`defender_rtp=True`, `svc=False`, `prog=False`, `state=False`), and powered off (`State = Off`); temporary build subdir on the Windows 11 Enterprise build VM (`Q-21`), disposable PG `18.7`, and scratch files deleted.
+
+## 48. Datto RMM policy check
+
+**2026-12-31 · P4.4d open.** The lab operator reported one Datto Quick Job on a disposable x64 Windows 11 Pro VM. Windows PowerShell 5.1 refused the file before parameter validation. No installation or enrollment was attempted. [Section 26](#26-mass-deployment-p44) tested a stand-in. Neither result proves deployment through Datto. Production observation (`P6.4b`) is blocked.
+
+### What ran
+
+The site listed one online workstation. The device, SSH check and job result agreed. The two displayed policies were disabled. This does not establish exclusion from all other automation. The only job used a separate Scripts component in Batch as LocalSystem with a 900-second timeout, no credentials, no selected variables and only the verified `install-agent.ps1` attached.
+
+The diagnostic checked the account, reported the effective policy and compared the script's SHA-256 before invoking the file without arguments in the [Datto attachment directory](https://rmm.datto.com/help/en/Content/3NEWUI/Automation/Components/Scripting.htm).
+
+```bat
+powershell.exe -NoProfile -NonInteractive -File install-agent.ps1
+exit %ERRORLEVEL%
+```
+
+| Observation | Result |
+| --- | --- |
+| Job | Datto reported failure. StdOut confirmed LocalSystem, `Restricted` and a matching hash. StdErr showed a file load refusal with `SecurityError` and `UnauthorizedAccess`. No numeric exit was established. |
+| Endpoint | The Datto agent log referenced the job and script. The cache contained two files and zero MSIs. The Batch text matched after normalizing line endings and the script matched the release. |
+| Afterward | Zero matching OwnRMM or related MsiInstaller Application events in the 15-minute check. No service, upgrade registration, program or state directory, or enrollment input. Defender real-time protection stayed on. |
+| Limits | Two logging configurations showed normal levels. No temporary logging, real token, secret-bearing job, disclosure search or reset. The dummy variable, diagnostic component and managed evidence were left in place. |
+
+[Restricted](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1) permits individual commands and refuses script files. On an independently approved configuration that permits the scripts, the [parameterless probe](deploying.md#datto-rmm) should reach the missing `-ServerHost` check before writing input. That case is unverified. A new token cannot change the loader result. [PK-35](spec/installer.md) exit 2 requires installation and an explicit enrollment refusal.
+
+### Release and trust evidence
+
+The operator checked x64 agent `0.3.0` at [58dac86](https://github.com/dunamismax/ownrmm/actions/runs/52961550690). The public signer lines agreed on both mirrors. The OpenSSH checksum signature and Ed25519 agent manifest verified. All nine files passed their checksums and matched the local CI copies byte for byte. The first three digests below also matched the owner's independent values. No rebuild or signing took place in this test. Windows Authenticode trust is separate.
+
+| File | SHA-256 |
+| --- | --- |
+| `ownrmm-agent.exe` | `34eb1664c6c07f62813d1f8a7fd5cee0ab09b9dabc46ab902ffd9a866c9f7e1d` |
+| `ownrmm-agent-x64.msi` | `e63971b84ef2d272a44eacf89ab94e5bf832c2018d5362be09efc2705cc5d22e` |
+| `SHA256SUMS` | `8fd91ff66aefabb2f14e0d1ae31ab2ce32a1e52608511515161f7800b55e2ae8` |
+| `install-agent.ps1` | `03eba7a2b429698ac6c1b52b601fa636b3e73adcf163f269123d4620094b7a03` |
+
+Both installer scripts were unchanged between `58dac86` and `ef8e7b9`. The operator verified the independent trust line against the signed list, including signature, tenant, serial, checksum and validity. The console tenant matched. The dedicated site listed no tokens. Signed scripts were required with zero authorized signers. Local agent trust and connectivity remain untested.
+
+### Evidence still required
+
+1. Retain the refusal evidence and test the allowed-policy case separately. For any approved packaging change, verify all changed distribution files by release comparison and signature. Test native Windows with Restricted, Defender and application control unchanged, including 32-bit and 64-bit jobs. Require safe refusal for blocked executables, changed files, wrong hashes, inaccessible input, unsafe directories and stale repair sources.
+2. Check package locking, token removal from the child environment before MSI, bounded busy retries, interruption, protected input cleanup, same-version repair and identity preservation. Verify exits 0 through 3 using only the latest agent start for enrollment status. Preserve [PK-7–9, PK-13–14 and PK-33–38](spec/installer.md) and [TM-2, TM-39, TM-40 and TM-42](security-review.md).
+3. Before an approved installation, reconfirm one target, recovery checkpoint, automation exclusions, destination, trust, staging permissions and normal [Datto logging](https://rmm.datto.com/help/en/Content/Troubleshooting/Agent/KB360021830471.htm). Check site masking and absence of a global collision. Establish logging baselines and positive controls first. Only the owner handles short-lived, one-use site tokens. The observed console minimum was one hour.
+4. Use an expired or revoked token first. Require MSI success, explicit refusal, no identity and exit 2. Repeat the same job with a fresh token. Require exit 0, the expected tenant and site, exactly one identity, authenticated contact and confirmed local trust.
+5. For both runs apply [P4.4a's searches, controls and limits](../installer/windows/provisioning-proof/README.md#what-it-searches). Include the Datto package, agent logs, job output and both streams, changed files, installer artifacts and logs, transcripts, readable event channels including process creation, process arguments, registry and OwnRMM state. Report only counts and coverage gaps. Stop and preserve evidence on disclosure. Confirm exhaustion or revocation, remove the temporary secret, restore logging, check Defender and obtain approval before any reset.

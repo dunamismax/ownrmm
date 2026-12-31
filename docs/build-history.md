@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Tracks O, P and W · Isolated the `P5.5a1` public site deployment.**
+
+- A plain Git export reproduced the old helper's checkout dependency. Split the helper work from live verification to isolate preparation and activate one protected candidate with independently reviewed controls.
+- Corrected both independent findings on review storage and checker diagnostics. All 57 helper tests, 51 workflow cases, 222 filter cases and ten independent recheck scenarios passed. The site passed 51 unit and 15 Chromium tests and local fragment smoke.
+- The [static scope](../deploy/site/README.md#prepare-inspect-and-activate) excludes the separate Docker kit, which accounts for three unrelated findings in the repository-wide check. Review the separate server runbook against the host privilege manual before any future server deployment.
+- No live change. Independently verify the landed controls, both tips and exact CI before the separate solo `P5.5a` deployment. Keep `P5.5` open for a fresh evaluator.
+- Keep the `Q-313`/`Q-314` scheduled retrieval check pending and retain the Phase 5 re-audit and release-candidate proof in `P6.5b`.
+
 ## Phase 5 · The public kit
 
 What makes v1.0.0 something anyone can install and read about. Under Q-311, work began before the shadow run. The [Compose package and diagnostics](docker-kit.md) and [two clean installations](self-hosting.md) were checked locally under [TM-61–70](spec/docker-kit.md) (`P5.3a`–`P5.3c`). Independent verification of the [recovery procedures](self-hosting.md#restore-under-quarantine) closed `P5.3d` and `P5.3` on 2026-12-31 (`2563086`). Both source builds missed the 60-second cold target (`Q-312`). `P5.1` and `P5.2` were the macOS and Linux agents, which are not planned. Single sign-on (`P5.4`) comes after 1.0 (Q-136).

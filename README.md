@@ -72,7 +72,8 @@ matrix](docs/windows-lab-matrix.md) records the exact systems and conditions.
   (§§26, 45) records the stand-in deployment job, the owner-signed
   `0.1.0` to `0.2.0` upgrade on three Windows systems and automatic rollback
   on Windows 11. Both versions predate security fixes. [CI passed](https://github.com/dunamismax/ownrmm/actions/runs/52961550690)
-  for `0.3.0` at `58dac86`. Owner comparison and signing are pending.
+  for `0.3.0` at `58dac86`. The [lab report](docs/windows-lab-matrix.md#48-datto-rmm-policy-check)
+  records successful signature checks and nine files matching the x64 CI copies.
 - **Self-hosting.** Local Linux source builds reached first sign-in in
   [244.187 seconds for Compose and 247.546 seconds for native systemd](docs/self-hosting.md#clean-install-times).
   Both cold runs missed the 60-second target. The [isolated Compose rehearsal](docs/self-hosting.md#upgrade-and-recovery-times)
@@ -151,7 +152,7 @@ started ahead of the production shadow run (`Q-137`, `Q-311`). See the
 | 1 | Core | Lab system running. Windows Hello, physical sleep and hibernate, and the [timed walkthrough](docs/lab-walkthrough.md) remain open. |
 | 2 | Defender and alerts | Closed. The tracker retains service-monitor and delivery handover follow-ups. |
 | 3 | Windows Update | Closed. Cumulative update and restart checks on Windows 10 and Server 2019 and physical laptop battery, Fast Startup and sleep cases remain before 1.0. |
-| 4 | Containment and support | Signed updates and scripts, protection floor, terminal, RustDesk and backup monitoring complete. [Datto RMM itself](docs/deploying.md#datto-rmm) remains untested. |
+| 4 | Containment and support | Signed updates and scripts, protection floor, terminal, RustDesk and backup monitoring complete. A [Datto RMM diagnostic](docs/deploying.md#datto-rmm) stopped at PowerShell policy. Installation and enrollment remain untested. |
 | 5 | Public kit | Closed. License notices and the local self-hosting kit are complete. A fresh evaluator followed public links to find release and platform information, signature checks, advisories, private reporting and the lab reproduction guide. |
 | 6 | Proof and release | [500 simulated agents](docs/load-test.md), internal audit, recovery and observability work complete at their recorded revisions. Observation and handover rehearsals passed in the lab. The 30–60 day production shadow run including a full Patch Tuesday cycle, cutover, re-audit, candidate proof, cancellations, tag and publication remain open. |
 

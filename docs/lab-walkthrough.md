@@ -13,7 +13,7 @@ This guide walks a fresh evaluator (`P1.10`) or fresh cold session (`P1.10b`) fr
 5. Running a harmless, read-only PowerShell diagnostic script in Session 0 as `NT AUTHORITY\SYSTEM`, watching live output stream in the browser, and verifying the result after reopening the console.
 6. Verifying the hash-chained audit records in the console and (optionally) with `ownrmm-cli audit verify`.
 7. Cleanly removing the agent (`msiexec /x`), checking for zero leftovers and zero Microsoft Defender detections (`R-3`), and resetting every lab VM back to its clean checkpoint.
-8. For somebody who did not build the signing tool: making a tenant's keys, signing a script and seeing its result with the [signing guide](signing.md), with a clock (`R-17`).
+8. **Optional for 1.0.** For somebody who did not build the signing tool: making a tenant's keys, signing a script and seeing its result with the [signing guide](signing.md), with a clock (`R-17`).
 
 Every command, flag, console route, UI label, and error code below matches the current repository sources (`scripts/lab-windows.sh`, `scripts/pe-imports.sh`, `installer/windows/msi/`, `crates/ownrmm-agent/`, `crates/ownrmm-agent-core/src/tls.rs`, `crates/ownrmm-cli/src/main.rs`, and `web/src/routes/`).
 
@@ -510,6 +510,8 @@ rm -f "${TOKEN_FILE:-}"
 
 ## Step 8 — Sign a Script and Time It (`R-17`)
 
+**Optional for 1.0** (Q-115). The fresh-session walkthrough is still required. Record Step 8 as untested if skipped.
+
 **Who:** a person who did not build OwnRMM (`P1.10`). A cold session or a script says nothing about how long a person needs. **When:** before Step 7 removes the agent, or on any lab PC that has it.
 
 **What they get:** [the guide](signing.md), the signing tool `ownrmm-cli.exe` for their own PC (for the lab, the artifact `ownrmm-cli-x86_64-pc-windows-msvc` of the CI run of the server's revision; whoever has real keys builds it: `cargo build -p ownrmm-cli --release --locked`), a console account that is `tenant_admin` of a synthetic tenant, and a lab PC they may be an administrator on. Their own PC has Windows 10 or 11 and no OwnRMM agent. Nobody explains anything. Whoever watches writes down the times, every question, and every place where they stop or go back.
@@ -541,7 +543,7 @@ Record the following after completing (or stopping during) a walkthrough. For `P
 - **Post-reopen job visibility (`Step 5.3`):** Found completed diagnostic output & `output_sha256` after reopening console? Yes / No
 - **Audit verification (`Step 6`):** Console tenant chain matched? Yes / No · `ownrmm-cli audit verify`: `<N> chains, 0 broken` (or N/A)
 - **Clean uninstall & Defender (`Step 7`):** `0` leftovers, `0` Defender detections, checkpoint reset `check-clean` passed? Yes / No
-- **Signing (`Step 8`, `R-17`):** person who did not build it? Yes / No · A `<mm:ss>` · B `<mm:ss>` · C `<mm:ss>` · D `<mm:ss>` · E `<mm:ss>` · stopped or helped at: `<where>`
+- **Signing (`Step 8`, `R-17`):** person who did not build it? Yes / No / Untested · A `<mm:ss>` · B `<mm:ss>` · C `<mm:ss>` · D `<mm:ss>` · E `<mm:ss>` · stopped or helped at: `<where>`
 - **Every place the guide was ambiguous or required guessing (`P1.10b`):**
   1. *(list each gap and the doc fix made)*
 - **Evaluator feedback (`P1.10`):**

@@ -12,7 +12,7 @@ The x64 targets are Windows 10 version 1809 or later, Windows 11 and Windows Ser
 | --- | --- |
 | Development and CI builds | Unsigned lab material. A passing build alone gives no release authority. |
 | Owner-signed x64 agent versions `0.1.0` and `0.2.0` | [Lab evidence](windows-lab-matrix.md) (§45) covers the upgrade on Windows 10, 11 and Server 2019 and automatic rollback on Windows 11. The [audit record](security-review.md) documents a signed checksum list for the `0.1.0` MSI and signed agent manifests for both versions. Both versions predate audit fixes. |
-| Agent `0.3.0` | [CI passed](https://github.com/dunamismax/ownrmm/actions/runs/52961550690) at `58dac86`. Owner comparison and signing are pending. |
+| Agent `0.3.0` | [CI passed](https://github.com/dunamismax/ownrmm/actions/runs/52961550690) at `58dac86`. The [lab report](windows-lab-matrix.md#48-datto-rmm-policy-check) records a verified checksum signature and agent manifest. All nine files matched the x64 CI copies. These signatures do not establish Windows publisher trust. |
 | Public 1.0 | Unreleased. Check the [security policy and advisories](../SECURITY.md) before selecting any build. |
 
 The Windows tests below used disposable machines and lab trust settings. The [local self-hosting example](self-hosting.md#before-allowing-access) cannot enroll a release agent.
@@ -20,13 +20,13 @@ The Windows tests below used disposable machines and lab trust settings. The [lo
 | You have | Use | The token comes from | Tried in the lab |
 | --- | --- | --- | --- |
 | One PC in front of you | [One line of PowerShell](#one-pc) | The keyboard | Windows 10 and 11 |
-| Another management tool on the PCs | [Its own job](#another-management-tool) | A variable of that tool | Windows 11 with a stand-in. Datto RMM itself remains unverified |
+| Another management tool on the PCs | [Its own job](#another-management-tool) | A variable of that tool | Windows 11 with a stand-in. A [Datto RMM diagnostic](#datto-rmm) stopped before installation |
 | A domain | [Group Policy](../installer/windows/msi/README.md#group-policy) | A file on a share that only those PCs can read | A domain of two machines |
 
 ## What you need
 
 - **The package for the PC's processor,** `ownrmm-agent-x64.msi`, with `install-agent.ps1` and `write-input.ps1` beside it. The package takes your server name at install time. Do not rename it: Windows Installer looks for the old name when it repairs.
-- **An enrollment token** of the site the PCs belong to, from **Sites & tokens** in the console. It is the only secret here. Give it a short life and as many uses as there are PCs. Revoke it when you are done.
+- **An enrollment token** from **Sites & tokens** in the console. **For Datto RMM, [check the policy first](#datto-rmm), before creating a token.** Limit the token to the intended site, time and number of PCs. Revoke it when you are done.
 - **The tenant's trust line,** from whoever holds the root key ([signing.md](signing.md)), **never from the server**. It decides who can run code on the PC. `-AllowUnsignedScripts` goes without: then whoever controls the server can run anything there.
 
 ## Check the package first
@@ -102,6 +102,8 @@ It asks for the token and shows stars. **Never put the token into the line:** Po
 
 ## Another management tool
 
+**Using Datto RMM?** Start with the [check without a token](#datto-rmm). Skip the generic job below.
+
 This is how a fleet moves from the tool it has today. The tool runs a job on each PC, and the job runs `install-agent.ps1` as `SYSTEM`. The lab stand-in tested both 32-bit and 64-bit jobs with nobody signed in. Check how your tool handles secrets before using it.
 
 1. Give the job three files: the package, `install-agent.ps1` and `write-input.ps1`.
@@ -121,9 +123,31 @@ This is how a fleet moves from the tool it has today. The tool runs a job on eac
 
 ### Datto RMM
 
-**Not tried yet.** These steps are from Datto's public help, read on 2026-12-25. Only the stand-in was tried, which does what those pages describe.
+**Check without a token.** On 2026-12-31, a [Quick Job on one Windows 11 Pro lab VM](windows-lab-matrix.md#48-datto-rmm-policy-check) ran as LocalSystem. Windows PowerShell refused to load the verified script under [Restricted](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1). No MSI ran. Datto installation, enrollment and token handling remain unverified.
 
-1. Make the token a [site variable](https://rmm.datto.com/help/en/Content/3NEWUI/Sites/CreateASite.htm) named `OwnRMMToken` on each Datto site that you move, and tick **Masked**. The job on a PC gets the value of its own site. Make no global variable of that name. A PC of a site without it gets no token then, and the script stops with 1.
+1. Confirm one recoverable lab PC and a protected attachment directory. Keep [extended logging off](https://rmm.datto.com/help/en/Content/Troubleshooting/Agent/KB360021830471.htm) throughout. It can expose even masked variables.
+2. Create a separate **Scripts** component in **Batch** with a 900-second timeout. Attach only the verified `install-agent.ps1`. Supply no credentials, MSI or input. Select no global, site or component variables.
+3. Check the account, effective policy and attached file in the [job's working directory](https://rmm.datto.com/help/en/Content/3NEWUI/Automation/Components/Scripting.htm). Run this as a Quick Job on that PC. An interactive administrator's policy can differ.
+
+   ```bat
+   whoami /user
+   powershell.exe -NoProfile -NonInteractive -Command "Get-ExecutionPolicy"
+   powershell.exe -NoProfile -NonInteractive -Command "Get-FileHash -Algorithm SHA256 -LiteralPath .\install-agent.ps1 | Format-List Hash"
+   ```
+
+4. **Stop without creating a token** on any error, missing output, an account other than LocalSystem (`S-1-5-18`), a hash different from the verified list, or any policy or application control that blocks the files. **Restricted permits the policy query but blocks script files.** Leave protections in force. Do not use the policy override in the `0.3.0` script help.
+5. Only where policy permits the verified scripts, run the following probe in the same component after confirming the attachment is unchanged. Keep all variables unselected.
+
+   ```bat
+   powershell.exe -NoProfile -NonInteractive -File install-agent.ps1
+   exit %ERRORLEVEL%
+   ```
+
+Expect a failed job with `NOT INSTALLED: -ServerHost is a host name in lower case, without https:// and without a port.` This shows that the script reached argument validation before writing input. Stop on any other result. A failed job alone proves nothing about enrollment. Exit 2 requires an installation and a server refusal.
+
+**Installation job for an approved lab test only.** Keep the diagnostic separate. Before the owner creates a short-lived, one-use site token, complete the [lab checks](windows-lab-matrix.md#48-datto-rmm-policy-check) for recovery, automation exclusions and logging. Verify all files and confirm that both scripts, the MSI and the agent are allowed. Check the destination and independent trust line. Rule out a global variable named `OwnRMMToken`.
+
+1. Have the owner set the [site variable](https://rmm.datto.com/help/en/Content/3NEWUI/Sites/CreateASite.htm) `OwnRMMToken` on the isolated lab site and tick **Masked**.
 2. Make a [component](https://rmm.datto.com/help/en/Content/3NEWUI/Automation/Components/CreateAComponent.htm) of the category **Scripts**, language **Batch**, add the three files to it, and select `OwnRMMToken` under **Variables: Global & Site**. Only variables that are selected there reach the PC.
 3. The script is two lines, because Datto runs it [in the folder with the attached files](https://rmm.datto.com/help/en/Content/3NEWUI/Automation/Components/Scripting.htm):
 
@@ -133,10 +157,8 @@ This is how a fleet moves from the tool it has today. The tool runs a job on eac
    ```
 
 4. Set the component's timeout to 900 seconds. A post-condition for the text `INSTALLED, BUT` in **StdErr** marks the PCs that are not connected.
-5. Run it as a job in the **LocalSystem** account, which is Datto's default.
-6. **Leave Datto's extended logging off.** Datto writes that masked variables then stand in clear text [in the log file](https://rmm.datto.com/help/en/Content/Troubleshooting/Agent/KB360021830471.htm).
-
-Leave Datto's agent on the PCs until OwnRMM shows them all as online.
+5. Run as **LocalSystem** on that one PC only. First use a deliberately expired or revoked token. Require installation, explicit refusal, no identity and exit 2 before the owner supplies a fresh token for the same job. Require exit 0 and verify the identity, connection and trust. Check both runs for disclosure. Stop on any disclosure and preserve the evidence.
+6. Confirm exhaustion or revocation of each token and remove the temporary variable. Leave the Datto agent in place.
 
 ## A domain
 
