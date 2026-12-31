@@ -93,6 +93,10 @@ expect_jobs "a public site edit beside a console edit still starts server tests"
 expect_jobs "a repository script" "false false false false true" scripts/ci-filter.sh
 expect_jobs "the local Windows agent check and lab helper scripts" "false false false false true" scripts/check-windows-agent.sh scripts/lab-windows.sh
 expect_jobs "a deploy script" "false false false false true" deploy/update.sh
+for path in deploy/docker/{compose.yaml,Dockerfile,Dockerfile.dockerignore,Caddyfile,provision.sh,roles.sql,caddy/go.sum,test-edge.mjs} \
+            licenses/docker/{caddy,caddy-ratelimit,postgresql}.txt scripts/test-docker-kit.sh; do
+  expect_jobs "the Compose kit starts ops for $path" "false false false false true" "$path"
+done
 expect_jobs "an installer file" "false false false false true" installer/windows/README.md
 expect_jobs "the installer proof, which its own job and the agent builds run" "false false true false false true" installer/windows/provisioning-proof/prove.ps1
 expect_jobs "the installer package, which the agent builds make" "false false true false false" installer/windows/msi/build.ps1

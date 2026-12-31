@@ -1,0 +1,194 @@
+{
+	admin off
+	persist_config off
+	skip_install_trust
+	auto_https disable_redirects
+	servers {
+		strict_sni_host
+		protocols h1 h2
+	}
+	# Error events can carry client addresses, request headers and paths.
+	log default {
+		output discard
+	}
+}
+
+(ownrmm-server-headers) {
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Permissions-Policy "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		-Server
+		defer
+	}
+}
+
+{$KIT_AGENT} {
+	import ownrmm-server-headers
+	tls {
+		protocols tls1.3
+	}
+
+	# Outer proxy rate limits keyed by peer address ({remote_host}, IPv6 /128); the
+	# server enforces stricter inner Listener::Agent guard bounds keyed by salted IPv6 /64
+	# per docs/security.md section 5 (TM-13, Q-285).
+	rate_limit {
+		# Cover every HTTP method on /v1/agent/enroll (not just POST) so non-POST
+		# floods cannot bypass Caddy's rate limits (TM-13, SR-039).
+		zone ownrmm_agent_enroll {
+			match {
+				path /v1/agent/enroll
+			}
+			key {remote_host}
+			events 60
+			window 5m
+		}
+		zone ownrmm_agent_channel {
+			match {
+				path /v1/agent/channel
+			}
+			key {remote_host}
+			events 720
+			window 1m
+		}
+		# The 50 PCs that may update at once can all be behind one address (UP-29), and a PC that
+		# is refused loses one of its three tries. The server's own limit is 120 (PR-211).
+		zone ownrmm_agent_releases {
+			match {
+				path /v1/agent/releases/*
+			}
+			key {remote_host}
+			events 150
+			window 10m
+		}
+		zone ownrmm_agent_other {
+			match {
+				not path /v1/agent/enroll /v1/agent/channel /v1/agent/releases/*
+			}
+			key {remote_host}
+			events 30
+			window 1m
+		}
+	}
+
+	# Forward ONLY /v1/agent/* to the agent loopback listener (D-16, TM-12).
+	handle /v1/agent/* {
+		reverse_proxy 127.0.0.1:4341 {
+			stream_close_delay 5s
+			# Set replaces every client-supplied value (Go http.Header.Set); never pair with `-`
+			# in the same block because Caddy applies HeaderOps.Delete after HeaderOps.Set.
+			header_up x-ownrmm-proxy {file./marks/agent}
+			header_up x-ownrmm-client-address {remote_host}
+			transport http {
+				versions 1.1
+				keepalive 30s
+				keepalive_idle_conns_per_host 16
+				dial_timeout 5s
+				response_header_timeout 60s
+			}
+		}
+	}
+
+	# Refuse every non-agent path at the edge without touching ownrmm-server.
+	handle {
+		header Cache-Control "no-store"
+		respond 404
+	}
+
+	handle_errors {
+		import ownrmm-server-headers
+		header Content-Type "text/plain; charset=utf-8"
+		header Cache-Control "no-store"
+		respond "{err.status_text}"
+	}
+}
+
+{$KIT_OPERATOR} {
+	import ownrmm-server-headers
+	tls {
+		protocols tls1.3
+	}
+
+	# Outer proxy rate limits for the operator origin keyed by peer address ({remote_host},
+	# IPv6 /128); ownrmm-server enforces inner salted IPv6 /64 guard bounds (TM-13, Q-285).
+	rate_limit {
+		zone ownrmm_operator_signin {
+			match {
+				method POST
+				path /api/v1/session /api/v1/session/passkey /api/v1/session/passkey/options /api/v1/setup/*
+			}
+			key {remote_host}
+			events 60
+			window 5m
+		}
+		zone ownrmm_operator_api {
+			match {
+				path /api/*
+			}
+			key {remote_host}
+			events 720
+			window 1m
+		}
+	}
+
+	# Forward ONLY /healthz and /api/* to the operator loopback listener (D-16, docs/security.md section 9).
+	@operator_api path /healthz /api/*
+	handle @operator_api {
+		reverse_proxy 127.0.0.1:4342 {
+			stream_close_delay 5s
+			# Set replaces every client-supplied value (Go http.Header.Set); never pair with `-`
+			# in the same block because Caddy applies HeaderOps.Delete after HeaderOps.Set.
+			header_up x-ownrmm-proxy {file./marks/operator}
+			header_up x-ownrmm-client-address {remote_host}
+			transport http {
+				versions 1.1
+				keepalive 30s
+				keepalive_idle_conns_per_host 16
+				dial_timeout 5s
+				response_header_timeout 60s
+			}
+		}
+	}
+
+	# Serve the static SvelteKit console from the active release.
+	handle {
+		encode zstd gzip
+
+		@not_a_read not method GET HEAD
+		handle @not_a_read {
+			header {
+				Allow "GET, HEAD"
+				Cache-Control "no-store"
+			}
+			respond 405
+		}
+
+		@immutable path /_app/immutable/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+		@revalidate not path /_app/immutable/*
+		header @revalidate Cache-Control "no-cache"
+
+		root * /srv/console
+
+		# Missing files with an extension answer 404; extensionless page routes fall back to 200.html.
+		@has_ext path_regexp \.[a-zA-Z0-9]+$
+		handle @has_ext {
+			file_server
+		}
+		handle {
+			try_files {path} {path}.html {path}/index.html /200.html
+			file_server
+		}
+	}
+
+	handle_errors {
+		import ownrmm-server-headers
+		header Content-Type "text/plain; charset=utf-8"
+		header Cache-Control "no-store"
+		respond "{err.status_text}"
+	}
+}

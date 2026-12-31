@@ -93,7 +93,10 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh
+          shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh deploy/docker/*.sh
+
+      - name: Check the Docker kit inputs and service boundaries
+        run: ./scripts/test-docker-kit.sh --check
 
       - name: actionlint
         run: |

@@ -57,7 +57,7 @@ Use `D-n`, [docs/decisions.md](docs/decisions.md), and `Q-n` defaults rather tha
     - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked` (with a disposable `OWNRMM_TEST_DATABASE_URL`, `OWNRMM_TEST_DATABASE_REQUIRED=1` and `DATABASE_URL` unset); `./scripts/check-workspace.sh`; `./scripts/sqlx-prepare.sh --check` if SQL/migrations changed; `./scripts/check-windows-agent.sh` if `ownrmm-agent` or `ownrmm-agent-core` changed. Never mask exit codes with `| tail` without `pipefail`.
     - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy/test -p ownrmm-proto --all-targets --all-features --locked`, regenerate `web/src/lib/api/types.ts` ([§7](#7-commands)), run the web gate, fuzz changed decoders, and run the WebAuthn, signed-intent and update fixture `node` checks if fixtures/rules changed.
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`. If `web/scripts/` or Playwright config changed, run `pnpm e2e:server` in all five projects; if only `@server` test specs or console code changed, run the touched `@server` spec(s) in all five projects plus the full `@server` suite on `chromium` locally (CI's four parallel `console-server` runners run all `@server` tests across all five projects on every push).
-    - **Deploy & CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, plus the test script for any check changed (`test-check-workspace.sh`, `test-check-workflows.sh`, `test-pe-machine.sh`, `test-pe-imports.sh`, `test-ci-postgres-version.sh`, `test-ci-install-browsers.sh`, `test-compare-release.sh`, `test-third-party-notices.sh`, `test-lab-windows.sh`, `test-trim-target.sh`, `test-check-ownrmm-health.sh`, `test-restore-drill.sh`). A new `include_str!` (or its like) of a file outside `crates/` needs `./scripts/test-ci-filter.sh`, in a session that changes only Rust as well. New root files, directories, embedded Rust inputs, CI scripts, or `check-workflows.sh` inputs must have rules in `scripts/ci-filter.sh`. For Caddy fragment edits, build `site/` and run `deploy/site/try-fragment.sh`.
+    - **Deploy & CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh deploy/docker/*.sh`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, plus the test script for any check changed (`test-check-workspace.sh`, `test-check-workflows.sh`, `test-pe-machine.sh`, `test-pe-imports.sh`, `test-ci-postgres-version.sh`, `test-ci-install-browsers.sh`, `test-compare-release.sh`, `test-third-party-notices.sh`, `test-lab-windows.sh`, `test-trim-target.sh`, `test-check-ownrmm-health.sh`, `test-restore-drill.sh`). A new `include_str!` (or its like) of a file outside `crates/` needs `./scripts/test-ci-filter.sh`, in a session that changes only Rust as well. New root files, directories, embedded Rust inputs, CI scripts, or `check-workflows.sh` inputs must have rules in `scripts/ci-filter.sh`. For Compose package changes, run `./scripts/test-docker-kit.sh --check` and `./scripts/test-docker-kit.sh --stack` on a local Docker engine. The latter owns a disposable project and must be the only heavy run. For Caddy fragment edits, build `site/` and run `deploy/site/try-fragment.sh`.
     - **Docs/prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/`, `licenses/`):** no suite required, except `docs/spec/multi-tenancy.md` (`cargo test -p ownrmm-server --locked`), `docs/spec/terminal.md` (`cargo test -p ownrmm-db -p ownrmm-server --locked`, and `pnpm test` in `web/`), `docs/design.md` (`pnpm test` in `web/`), `licenses/web-packages.md` (`pnpm build` in `web/`), and `licenses/rust-crates.md` or `licenses/texts/*` (`./scripts/test-third-party-notices.sh`).
   - **Windows code is judged on Windows:** run `./scripts/check-windows-agent.sh` locally first. For fast native feedback use the [Windows development VM](crates/ownrmm-agent/AGENTS.md#native-windows-tests). Prove via CI Windows jobs and Windows 10/11/Server lab VMs before ticking done.
 - **Stage explicit paths (`git commit -- <paths>`)** — never `git add -A`. Verify `git status` shows no stray files, build outputs, secrets, or `artifacts/`. Messages: imperative summary + concise body naming the `BUILD.md` step; **zero AI attribution**.
@@ -131,7 +131,7 @@ cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=
 ### CI & ops
 
 ```sh
-shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh
+shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh deploy/docker/*.sh
 actionlint
 ./scripts/check-workflows.sh && ./scripts/test-check-workflows.sh
 ./scripts/test-ci-filter.sh && ./scripts/test-lab-windows.sh && ./scripts/test-trim-target.sh
@@ -140,6 +140,8 @@ actionlint
 ./scripts/test-compare-release.sh                  # whether CI built what the source says, offline (UP-43)
 ./scripts/test-third-party-notices.sh              # notice collection, ledger parity, SPDX checks, repeatability (P5.6)
 ./scripts/test-check-ownrmm-health.sh              # external service health probe and DOWN/RECOVERED alerts (MT-318, P6.3b)
+./scripts/test-docker-kit.sh --check              # Compose pins, notices and isolation rules (P5.3a)
+./scripts/test-docker-kit.sh --stack              # disposable local Compose project, sole heavy run (TM-61–64)
 ./scripts/test-restore-drill.sh                    # isolated off-host restore drill offline checks + PG 18 drill (MT-320..MT-323, P6.3c)
 ./scripts/agent-trusts-no-dev-key.sh --self-test   # an agent that ships must not trust the development release key
 ./scripts/check-binary-hygiene.sh --self-test      # scans release binaries for tokens, keys, dev keys, dev-ca (TM-1, SR-001)
@@ -152,7 +154,7 @@ gh run list --limit 3 && gh run view <run-id> --log-failed
 | Job | Filter condition | Runs |
 | --- | --- | --- |
 | Path filter | Always | `test-ci-filter.sh`, then `ci-filter.sh --last-pass` |
-| Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `check-workflows.sh`, `check-binary-hygiene.sh --self-test`, script tests (including `test-check-ownrmm-health.sh` and `test-restore-drill.sh`), the offline test of `compare-release.sh` |
+| Scripts and workflows | `ops` | `shellcheck`, `test-docker-kit.sh --check`, `actionlint`, `check-workflows.sh`, `check-binary-hygiene.sh --self-test`, script tests (including `test-check-ownrmm-health.sh` and `test-restore-drill.sh`), the offline test of `compare-release.sh` |
 | Rust gate (Linux) | `rust` | `fmt`, workspace clippy, builds fresh `ownrmm-server` and `ownrmm-cli` binaries for `ownrmm-agent-core`'s real-server tests, workspace tests excluding `ownrmm-server` on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), `ownrmm-proto --all-features`, `sqlx-prepare.sh --check` |
 | Rust gate (Linux, server) | `rust` | `ownrmm-server` tests on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), in parallel with `Rust gate (Linux)` |
 | Workspace rules | `rust` | `check-workspace.sh` and its test, plus `test-third-party-notices.sh`, beside the Linux gate |
@@ -302,6 +304,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for scoped manuals.
 | [docs/release-signing.md](docs/release-signing.md) | The owner's guide to the release keys: the offline computer, two keys, comparing a build, signing, a lost and a stolen key (`P4.5a1`) |
 | [docs/community-priorities.md](docs/community-priorities.md) | Practitioner research and roadmap rationale |
 | [deploy/README.md](deploy/README.md), [deploy/site/README.md](deploy/site/README.md) | Server host runbook (`P1.9a`+) and `ownrmm.com` deploy runbook (`P0.7`) |
+| [docs/docker-kit.md](docs/docker-kit.md), [docs/spec/docker-kit.md](docs/spec/docker-kit.md), [licenses/docker/manifest.md](licenses/docker/manifest.md) | Compose package and local proof, TM-61–64 controls and license ledger (`P5.3a`). Public installation and recovery remain `P5.3`. |
 | Planned docs | `docs/self-hosting.md` (`P5.3`), `docs/load-test.md` (`P6.1`), `docs/shadow-run.md` (`P6.4`) |
 
 Write plainly in short sentences; state facts with sources and mark anything unverified.

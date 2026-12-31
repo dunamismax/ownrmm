@@ -1,0 +1,129 @@
+# P5.3a. All locally built targets share one digest-pinned Dockerfile.
+x-build: &build
+  context: ../..
+  dockerfile: deploy/docker/Dockerfile
+x-confined: &confined
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 256
+  mem_limit: 2g
+  cpus: 2
+  ulimits:
+    core: 0
+    nofile: 16384
+
+services:
+  provision:
+    <<: *confined
+    build:
+      <<: *build
+      target: provision
+    network_mode: none
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    tmpfs:
+      - /var/run/postgresql:uid=999,gid=999,mode=0700,size=1m
+    volumes:
+      - cluster:/var/lib/postgresql
+      - state:/state
+      - web:/web
+      - migration:/migration
+      - sealing:/sealing
+      - marks:/marks
+
+  db:
+    <<: *confined
+    image: postgres:18.7@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+    depends_on:
+      provision:
+        condition: service_completed_successfully
+    networks: [database]
+    user: postgres
+    # Bypass automatic initialization. Only provision may create a cluster.
+    entrypoint: [postgres]
+    command: ["-c", "listen_addresses=*", "-c", "log_min_error_statement=panic", "-c", "log_hostname=off"]
+    logging:
+      driver: none
+    volumes:
+      - cluster:/var/lib/postgresql
+    tmpfs:
+      - /var/run/postgresql:uid=999,gid=999,mode=0700,size=1m
+    healthcheck:
+      test: [CMD, pg_isready, -q, -U, postgres, -d, ownrmm]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *confined
+    build:
+      <<: *build
+      target: app
+    command: [migrate]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [database]
+    volumes:
+      - migration:/migration:ro
+      - sealing:/sealing:ro
+      - state:/state
+
+  caddy:
+    <<: *confined
+    build:
+      <<: *build
+      target: edge
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      KIT_AGENT: ${KIT_AGENT:?set KIT_AGENT}
+      KIT_OPERATOR: ${KIT_OPERATOR:?set KIT_OPERATOR}
+    networks: [edge, database]
+    ports:
+      - "443:443/tcp"
+    volumes:
+      - marks:/marks:ro
+      - certificates:/data
+    logging:
+      driver: none
+
+  server:
+    <<: *confined
+    build:
+      <<: *build
+      target: app
+    command: [serve]
+    network_mode: service:caddy
+    depends_on:
+      caddy:
+        condition: service_started
+        restart: true
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      OWNRMM_AGENT_LISTEN: 127.0.0.1:4341
+      OWNRMM_OPERATOR_LISTEN: 127.0.0.1:4342
+      OWNRMM_STATE_DIR: /state
+      OWNRMM_AGENT_ORIGIN: ${KIT_AGENT:?set KIT_AGENT}
+      OWNRMM_OPERATOR_ORIGIN: https://${KIT_OPERATOR:?set KIT_OPERATOR}
+    volumes:
+      - state:/state
+      - web:/web:ro
+      - sealing:/sealing:ro
+      - marks:/marks:ro
+    stop_grace_period: 60s
+
+networks:
+  edge: {}
+  database:
+    internal: true
+volumes:
+  cluster:
+  state:
+  web:
+  migration:
+  sealing:
+  marks:
+  certificates:

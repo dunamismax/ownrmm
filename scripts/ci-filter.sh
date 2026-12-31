@@ -71,6 +71,8 @@ classify() {
     # while it reads any other.
     rust-toolchain.toml) echo "rust server agent ops" ;;
     web/.node-version | web/package.json) echo "server web ops" ;;
+    # TM-61..64. The kit gate reads the image pins, mounts and bundled notices.
+    deploy/docker/* | licenses/docker/* | scripts/test-docker-kit.sh) echo ops ;;
     # The working manuals, wherever they sit, and the documents no job reads.
     AGENTS.md | */AGENTS.md | LICENSE | docs/* | licenses/*) echo prose ;;
     # What decides how every job runs or what every checkout holds.

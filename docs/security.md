@@ -351,7 +351,7 @@ Stated plainly, so that nobody assumes more than is there.
 - **An ended session's row stays** in `sessions`. Nothing deletes old rows yet; `P6.3` adds the sweep. A row is one sign-in, which the limits bound.
 - **A password is not checked against any list of known passwords.** The rule is its length, 12 to 128 bytes, and it is never the only factor.
 - **A stored password hash keeps the parameters it was made with.** If the parameters of [section 15](#15-secrets-at-rest) are raised, a hash is not made again until its operator next changes their password.
-- **The loopback rule does not fit a container.** The Docker Compose kit (`P5.3`) puts the proxy and the server in two containers, where the server cannot listen on loopback. `P5.3a` first tries one network namespace for both, which keeps loopback. Only if that cannot work does the step add an explicit setting, with the owner's approval. Until then the server only runs behind a proxy on the same host.
+- **The Compose kit keeps loopback.** The server joins Caddy's network namespace. Only Caddy publishes TCP 443. The server binds both sockets on loopback and rejects absent or exchanged marks. The sibling-container and in-namespace checks in [the kit test](../scripts/test-docker-kit.sh) prove both boundaries ([TM-62](spec/docker-kit.md)).
 
 ## 11. Sign-in
 
