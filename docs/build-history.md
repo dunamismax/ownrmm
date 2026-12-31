@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track O · Completed `P5.3c · Time clean installs` on the `a5e824a` source baseline.**
+
+- Added one-command startup from the copied Compose example. Only IPv4 loopback is published. Both doctor checks must pass. A repeat start leaves a running instance alone.
+- Added the [native systemd and Caddy path](self-hosting.md#native-linux-with-systemd) and documented synchronized backups, upgrades and quarantined recovery. Both paths used fresh storage and separate sealing copies.
+- Chromium reached Overview and confirmed the operator session in 244.187 s cold including pulls and 10.150 s warm for Compose, 247.546 s cold and 12.003 s warm for native. Both missed 60 seconds cold. `Q-312` keeps source builds and skips the prebuilt experiment.
+- The ops gate passed with 51 workflow cases, 204 filter cases and 51 stack checks. Next is the isolated upgrade and recovery proof (`P5.3`). Keep the owner gates and `P6.5b` re-audit.
+
 **2026-12-31 · Tracks O and S · Completed `P5.3b · Bootstrap and diagnose` on the `f306147` source baseline.**
 
 - Added [two doctor modes](docker-kit.md). Before HTTPS, check the port, both names, Caddy configuration and stored certificates. First issuance is pending on fresh storage. After startup, verify both TLS 1.3 origins and their distinct backend responses.

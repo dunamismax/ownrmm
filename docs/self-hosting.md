@@ -89,28 +89,31 @@ Use a lab tenant and a supported lab PC with its own verified TLS connection. Th
 
 ## Back up before changes and at least daily
 
-Keep four things independently recoverable.
+Keep these five items independently recoverable.
 
 1. A protected database dump, the exact source revision, service configuration, immutable release files and a record of storage ownership and permissions.
 2. The matching off-host audit anchor for the platform and **every** tenant. Make it immutable to the server and its credentials. Preserve earlier anchors.
 3. All sealing versions under separate access, outside both the database and configuration archives. Verify exclusions against actual archives. Follow [key rotation](security.md#15-secrets-at-rest) before retiring any live version.
 4. A continuously updated, independently held record of withdrawals and changes since the snapshot. Include devices, operator factors, access, approvals, signing lists, policy, rules and update decisions. See the [reconciliation matrix](restore-drill.md#2-threat-modelmd-6-item-12-reconciliation-matrix-mt-322).
+5. The protected [source permission inventory](restore-drill.md#capture-source-permissions) for this backup. The snapshot command does not produce it. The audit anchor cannot prove permissions.
 
-**Save the source permissions too.** Use the matching kit's [grant inventory](../deploy/docker/restore-grants.sql) while schema changes, including partition maintenance, are stopped. Keep a private copy with the independent backup evidence. In Compose, use the same project as the backup, a private root shell and a new protected directory. On native Linux run the same SQL using local peer administration as `postgres`.
+**Before the snapshot**, stop the service and exclude other writers. Keep schema changes, partition maintenance and grant changes stopped from the first [inventory](../deploy/docker/restore-grants.sql) through the snapshot and the second inventory.
+
+Use the administrator's CLI and PostgreSQL 18 tools. The web role cannot take this backup. The CLI verifies the chains and exports one database snapshot for both the anchor and the custom-format dump. An anchor taken separately after a live dump can describe a different database.
+
+**Native Linux** — follow the [source capture commands](restore-drill.md#capture-source-permissions) from the checkout root. Use the installed CLI with PostgreSQL 18 `pg_dump` on PATH and the generated `migration.env` in a private administrative subshell. Name the outputs `instance.dump` and `anchor.json` for this guide.
+
+**Compose** — from `deploy/docker` in a private root Bash shell on the initialized source project, capture the first inventory.
 
 ```bash
 set -euo pipefail
 umask 077
 evidence=$(mktemp -d /run/kit-evidence.XXXXXXXX)
-docker compose exec -T db psql -XqAtw -d ownrmm < restore-grants.sql > "$evidence/source.grants"
+docker compose exec -T db psql -XqAtw -v ON_ERROR_STOP=1 -d ownrmm < restore-grants.sql > "$evidence/source.grants"
 test -s "$evidence/source.grants"
 ```
 
-Repeat to a different file immediately after the snapshot and compare with `cmp`. If anything changed, investigate and repeat the backup with schema changes stopped. Move the verified inventory out of temporary storage with the matching anchor. It contains catalog names and grants only. Keep it unavailable to the server.
-
-Use the administrator's one-shot CLI and PostgreSQL 18 tools. The web role cannot do this. Set a private umask of 077. Use new paths on protected storage. Run `ownrmm-cli backup snapshot /backup/instance.dump /backup/anchor.json`. Require success, secure both files and move the anchor to independent custody immediately. The CLI verifies the chains and exports one database snapshot for both the anchor and the custom-format dump. An anchor taken separately after a live dump can describe a different database. Record time, revision, required key versions and verified transfer. Test recovery in isolation.
-
-For native Linux use the installed CLI with PostgreSQL 18 `pg_dump` on PATH and only the generated `migration.env` exported in a private administrative subshell. For Compose the serving image contains no `pg_dump`. Do not install tools or mount the migration password in the server. For example, from `deploy/docker` in a private root Bash shell on the same engine, with the project already initialized, run this one-shot backup. Keep the staging directory on encrypted storage excluded from configuration backups. The example assumes the dedicated local project names and an unused, reserved UID 10001.
+In the same shell take one snapshot. The serving image contains no `pg_dump`. Do not install tools or mount the migration password in the server. Keep the staging directory on encrypted storage excluded from configuration backups. The example assumes the dedicated local project names and an unused, reserved UID 10001.
 
 ```bash
 set -euo pipefail
@@ -136,7 +139,16 @@ docker run --rm --pull never --network ownrmm_database --user 10001:10001 \
     exec /ownrmm-cli backup snapshot /backup/instance.dump /backup/anchor.json'
 ```
 
-The two output files are under `$stage/out`. Complete the separate transfers before removing the temporary staging directory. Never restore an untrusted archive. Use [PostgreSQL 18 restore options](https://www.postgresql.org/docs/18/app-pgrestore.html) for custom archives. The synchronized CLI backup preserves lz4 where the source uses it. Restore it on PostgreSQL 18 with lz4. For a destination without lz4, compression settings must be omitted **when dumping** with `pg_dump --no-toast-compression`. PostgreSQL 18.7's `pg_restore` rejects that switch. If you have only the original archive, use a compatible isolated lz4 target. Never ignore restore errors or pair a separate SQL export with an earlier anchor. The kit tests restore both plain variants on lz4-capable PostgreSQL.
+Immediately after the Compose snapshot, in the same shell, run
+
+```bash
+docker compose exec -T db psql -XqAtw -v ON_ERROR_STOP=1 -d ownrmm < restore-grants.sql > "$evidence/after.grants"
+cmp -s "$evidence/source.grants" "$evidence/after.grants"
+```
+
+For either installation, reject the entire backup on any error or difference. Investigate and repeat in a new directory. Secure the dump and move the anchor to independent custody immediately. Preserve the verified `source.grants` with the digests of the exact dump and anchor outside the server's control. In Compose the dump and anchor are under `$stage/out`. Record the time, revision and required key versions. Verify all transfers before removing the temporary directories. Test recovery in isolation.
+
+Never restore an untrusted archive. Use [PostgreSQL 18 restore options](https://www.postgresql.org/docs/18/app-pgrestore.html) for custom archives. The synchronized CLI backup preserves lz4 where the source uses it. Restore it on PostgreSQL 18 with lz4. For a destination without lz4, compression settings must be omitted **when dumping** with `pg_dump --no-toast-compression`. PostgreSQL 18.7's `pg_restore` rejects that switch. If you have only the original archive, use a compatible isolated lz4 target. Never ignore restore errors or pair a separate SQL export with an earlier anchor. The kit tests restore both plain variants on lz4-capable PostgreSQL.
 
 ## Upgrade with access blocked
 
@@ -149,12 +161,12 @@ The two output files are under `$stage/out`. Complete the separate transfers bef
 
 Read the [isolated drill](restore-drill.md) and [incident procedure](incident-runbook.md) first. A database cannot reliably detect its own rollback. Keep the original instance fenced. On the target block all external ingress and egress, automatic restarts, dispatch, delivery and scheduling. Keep both normal launchers stopped until release. An active server starts background work even on a loopback-only installation.
 
-1. Obtain a trusted dump, the matching independently stored anchor, all sealing versions and the complete independent withdrawal history. Verify provenance, revision and freshness. Missing history, missing or wrong keys, a stale anchor or uncertainty about what ran means **stay closed**. Preserve the evidence and reconcile under administrator control. Never waive a check, delete a latch or invent a watermark.
+1. Obtain a trusted dump, the matching independently stored anchor, the protected nonempty `source.grants` for that backup, all sealing versions and the complete independent withdrawal history. Verify provenance, revision and freshness. Match the dump and anchor digests to the independent record held with the inventory. **Stop before loading** if this evidence is missing or mismatched. Never reconstruct it from the restore or a later database. Missing history, missing or wrong keys, a stale anchor or uncertainty about what ran means **stay closed**. Preserve the evidence and reconcile under administrator control. Never waive a check, delete a latch or invent a watermark.
 2. Prepare a clean, isolated target with the matching binaries and a fresh empty `app` schema and grants. On native Linux use the initial provisioning steps through installing the release symlink only. Create `/var/lib/ownrmm-server` owned by `ownrmm-web` at 0700. For Compose, prepare a clean dedicated engine and build the matching sources in a separate staging step before disconnecting external access. Copy the same local example, check the project has no existing volumes or containers and, with the images available locally, start **only** `sudo docker compose up --no-build -d --wait --wait-timeout 90 db`. Confirm only PostgreSQL is running. The initializer creates storage for a new cluster. The newly generated sealing material belongs only to the empty cluster. Leave the `fresh` marker intact for initial certificate issuance.
 3. **Before loading the dump**, run `ownrmm-cli restore arm-quarantine --state-dir "$state"`. On native Linux set `state=/var/lib/ownrmm-server` and use the matching CLI from the staged release. For Compose use `state=/state` inside the maintenance container with the same state volume the server uses. From the kit directory run `sudo docker compose run --rm --no-deps -T --entrypoint ownrmm-cli migrate restore arm-quarantine --state-dir /state`. The normal app wrapper refuses a latched instance. Keep the latch present throughout all offline work.
 4. Recover the original sealing material through the independent channel with the original format, owner and permissions. For Compose, replace only `keys` in the new sealing volume as UID and GID 10001, file mode 0600 under a 0700 directory. Compare bytes privately. Do not copy the old state or database credentials. Restore as the **migration login**, setting the role to the non-login owner, with no superuser and no existing application tables. Use PostgreSQL 18 client authentication from a protected credential file or private process environment. Never put passwords in command arguments.
 
-   **Before loading any objects**, apply [restore-prepare.sql](../deploy/docker/restore-prepare.sql) as the migration login to the empty target. It removes the owner's schema-specific default grants to the web role. Otherwise newly created tables start with extra privileges that the archive's narrower grants do not remove. Leave schema usage and global PUBLIC revocations in place. The trusted archive must include the per-object grants and schema defaults. Never use `--no-acl`. With the same protected PG environment and the kit directory as your working directory, run
+   On native Linux use a fresh Bash shell with `set -euo pipefail`. Export `PGHOST` and `PGPORT` for the new local target and `PGUSER=ownrmm_migration`. **Before loading any objects**, apply [restore-prepare.sql](../deploy/docker/restore-prepare.sql) as the migration login to the empty target. It removes the owner's schema-specific default grants to the web role. Otherwise newly created tables start with extra privileges that the archive's narrower grants do not remove. Leave schema usage and global PUBLIC revocations in place. The trusted archive must include the per-object grants and schema defaults. Never use `--no-acl`. With the same protected PG environment and the kit directory as your working directory, run
 
    ```sh
    psql -Xqtw -v ON_ERROR_STOP=1 -d ownrmm < restore-prepare.sql
@@ -163,15 +175,44 @@ Read the [isolated drill](restore-drill.md) and [incident procedure](incident-ru
    ```
 
    For Compose use the same one-shot PG image and private network as for backup. Mount the dump read-only, select host `db`, user `ownrmm_migration` and read `PGPASSWORD` from the read-only migration mount inside that process. Use `docker run -i` with the shell's `-e` option and redirect `restore-prepare.sql` into its standard input from the host. Run the inner `psql` command without another redirection. For CLI checks use the matching one-shot CLI with `OWNRMM_MIGRATION_DATABASE_URL`, the independent anchor read-only at `/backup/anchor.json`, the recovered sealing mount read-only and the real state volume at `/state`. Read `OWNRMM_SEALING_KEYS` from the recovered file inside the process. Only the state volume needs write access for arm and release. Never give migration access to the serving process. Use [the offline commands](#compose-offline-commands) for steps 5–8.
-5. Immediately after restore, **before any migration or sanitation**, run the grant inventory again on the target and require byte equality with the independent source copy. Use a new private directory, with the verified source inventory at `$evidence/source.grants`. In Compose use
+5. Immediately after restore, **before any migration, partition maintenance or sanitation**, [compare permissions and test fresh objects](restore-drill.md#load-and-compare-under-quarantine). Work from `deploy/docker`. Set `evidence` to the absolute path of a new private directory containing the verified copy of `source.grants`. Run the block for your installation. Require byte equality, then run [restore-probe.sql](../deploy/restore-probe.sql) on the **target** as `ownrmm_migration`. The script sets `ownrmm_owner` locally, checks the web and PUBLIC privileges on a new table, sequence, type and function, then rolls back. Both inventories can match even when the web role lacks `SELECT` on future sequences.
+
+   **Native** — keep step 4's protected target connection.
 
    ```bash
-   docker compose exec -T db psql -XqAtw -d ownrmm < restore-grants.sql > "$evidence/restored.grants"
+   set -euo pipefail
+   umask 077
+   test "${PGUSER:?}" = ownrmm_migration
+   test -s "${evidence:?}/source.grants"
+   psql -XqAtw -v ON_ERROR_STOP=1 -d ownrmm < restore-grants.sql > "$evidence/restored.grants"
    test -s "$evidence/restored.grants"
    cmp -s "$evidence/source.grants" "$evidence/restored.grants"
+   psql -Xqw -v ON_ERROR_STOP=1 -d ownrmm < ../restore-probe.sql
    ```
 
-   Stop on any error, difference or missing evidence. A target loaded with the old defaults stays quarantined. Start again on new storage. Changing defaults afterward cannot remove existing grants.
+   **Compose** — the `db` administrator can read the inventory but the probe rejects that login. Use step 4's private one-shot migration client for the probe. Redirect the SQL from the host.
+
+   ```bash
+   set -euo pipefail
+   umask 077
+   test -s "${evidence:?}/source.grants"
+   docker compose exec -T db psql -XqAtw -v ON_ERROR_STOP=1 -d ownrmm < restore-grants.sql > "$evidence/restored.grants"
+   test -s "$evidence/restored.grants"
+   cmp -s "$evidence/source.grants" "$evidence/restored.grants"
+   pg=$(docker compose config --format json | jq -er '.services.db.image')
+   [[ $pg =~ ^postgres:18[.0-9]*@sha256:[0-9a-f]{64}$ ]]
+   docker volume inspect ownrmm_migration >/dev/null
+   docker run --rm -i --pull never --network ownrmm_database --user 10001:10001 \
+     --read-only --cap-drop ALL --security-opt no-new-privileges --ulimit core=0 \
+     --mount type=volume,src=ownrmm_migration,dst=/migration,readonly \
+     --entrypoint bash "$pg" -ec '
+       password=$(< /migration/password)
+       [[ $password =~ ^[a-f0-9]{64}$ ]]
+       export PGPASSWORD="$password"
+       exec psql -Xqw -v ON_ERROR_STOP=1 -h db -U ownrmm_migration -d ownrmm' < ../restore-probe.sql
+   ```
+
+   **Stop on any error, missing evidence, difference or failed probe.** Keep quarantine armed, preserve the evidence and discard the failed target without opening it. Start over on fresh storage. Changing defaults afterward cannot remove existing grants. Neither `restore quarantine-db` nor `restore release` performs these permission checks.
 
    Before changing any rows compare **exact** platform and tenant heads and verify sealed values. This example requires a nonempty installation and an anchor less than 36 hours old. Check expected counts and compare tenant visibility after private sign-in.
 
@@ -194,7 +235,7 @@ Read the [isolated drill](restore-drill.md) and [incident procedure](incident-ru
 
 ### Compose offline commands
 
-Use a private root Bash shell in the matching kit directory. Keep the original anchor off-host. Put **only a verified copy** at `/run/kit-heads/anchor.json` in a private directory readable by the container user (10001, directory 0700 and file 0600). Check the project and its mounts before each session. The following helper assumes an armed target with only PostgreSQL running. Use `kit_admin` in place of `ownrmm-cli` for the migration-role commands in steps 5–8. The one exception is `kit_admin migrate`, which runs the server's offline migrator. Use a separate web-role process for operator recovery.
+Complete both permission checks in step 5 first. Use a private root Bash shell in the matching kit directory. Keep the original anchor off-host. Put **only a verified copy** at `/run/kit-heads/anchor.json` in a private directory readable by the container user (10001, directory 0700 and file 0600). Check the project and its mounts before each session. The following helper assumes an armed target with only PostgreSQL running. Use `kit_admin` in place of `ownrmm-cli` for the migration-role commands in steps 5–8. The one exception is `kit_admin migrate`, which runs the server's offline migrator. Use a separate web-role process for operator recovery.
 
 ```bash
 set -euo pipefail
