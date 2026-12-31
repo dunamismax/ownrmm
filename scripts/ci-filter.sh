@@ -57,7 +57,8 @@ classify() {
     docs/spec/remote-access-catalog.md) echo "rust server" ;;        # test-only include_str! in crates/ownrmm-policy/src/remote_access.rs
     licenses/web-packages.md) echo web ;;                            # web/scripts/third-party-notices.js
     licenses/rust-crates.md | licenses/texts/*) echo "rust agent" ;; # scripts/third-party-notices.rs
-    docs/deploying.md) echo rust ;;                                  # crates/ownrmm-proto/src/manifest.rs
+    docs/deploying.md) echo "rust site" ;;                           # crates/ownrmm-proto/src/manifest.rs and the site
+    docs/signing.md | docs/self-hosting.md | docs/architecture.md | docs/security.md) echo site ;;
     web/src/lib/api/types.ts) echo "rust server web" ;;              # crates/ownrmm-proto/src/api.rs
     web/scripts/lib/security-headers.js) echo "rust server web" ;;   # crates/ownrmm-server/src/headers.rs
     # A document a web test reads: it compares the design document's tables with

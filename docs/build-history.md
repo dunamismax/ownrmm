@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Tracks O and S · Corrected the `P5.3d` recovery instructions on the `351ac2a` baseline.**
+
+- Require the protected source inventory with the exact dump and anchor digests. Compare permissions and probe new objects as the target migration login before maintenance or sanitation.
+- Both [client procedures](self-hosting.md#restore-under-quarantine) passed the healthy restore and refused a missing sequence grant despite matching inventories. The probe rolled back and quarantine stayed armed.
+- The [security summary](security.md#15-secrets-at-rest) distinguishes those prerequisites from the eleven release blockers. The checklist only reports reconciliation categories.
+- Independently recheck the landed corrections before closing `P5.3d` and `P5.3` or starting `P5.5a`. Keep the `P6.5b` re-audit and the separate approvals for shared backup changes and a live drill (`Q-313`).
+
 **2026-12-31 · Track O · Verified shared recovery permissions locally for `P5.3d` on the `69d26ac` baseline.**
 
 - Reproduced excess grants on both archive forms. Three [synthetic restores](restore-drill.md#synthetic-permission-regression-p53d) matched all 1,338 entries. Verified lz4 and omitted compression settings on a build with lz4.

@@ -108,10 +108,11 @@ function elements(html, names) {
  * Checks the home page as built, and lists the files it refers to.
  *
  * @param {string} html the page
+ * @param {string} [path] expected canonical path
  * @returns {{ problems: string[], files: string[] }} what is wrong with it, and the path of every
  *   stylesheet, icon and image it loads, which must all be on the site's own origin
  */
-export function readPage(html) {
+export function readPage(html, path = '/') {
 	const problems = findScriptInHtml(html);
 	if (!/<h1[\s>]/i.test(html)) problems.push('no <h1>: the page was not prerendered');
 	if (!/<title>OwnRMM[:<]/.test(html)) problems.push('the title does not start with OwnRMM');
@@ -135,8 +136,8 @@ export function readPage(html) {
 		const rel = attributes.get('rel')?.toLowerCase().split(/\s+/) ?? [];
 		if (name === 'link' && rel.includes('canonical')) {
 			canonical += 1;
-			if (attributes.get('href') !== `${ORIGIN}/`) {
-				problems.push(`the canonical address is ${attributes.get('href')}, not ${ORIGIN}/`);
+			if (attributes.get('href') !== `${ORIGIN}${path}`) {
+				problems.push(`the canonical address is ${attributes.get('href')}, not ${ORIGIN}${path}`);
 			}
 		} else if (
 			name === 'link' &&

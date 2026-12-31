@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Checks a running copy of the public site as a reader meets it: the home page, every file it
- * loads, robots.txt, a path with no file and a request that is not a read, each answered with the
+ * Checks a running copy of the public site as a reader meets it: every page, its assets,
+ * robots.txt, a path with no file and a request that is not a read, each answered with the
  * headers of scripts/lib/security-headers.js and with the right type and caching.
  *
  *   node scripts/smoke.js BASE_URL [--connect ADDRESS] [--revision COMMIT] [--public] [--wait SECONDS]
@@ -23,6 +23,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { guides } from '../src/lib/guides.js';
 import { cacheProblems, headerProblems, readPage, typeProblems } from './lib/smoke.js';
 
 const usage =
@@ -157,23 +158,27 @@ async function checkFile(path) {
 	return answer;
 }
 
-const home = await checkFile('/');
-if (home !== null) {
-	const page = readPage(home.body.toString('utf8'));
-	note('/', page.problems);
-	for (const path of page.files) await checkFile(path);
+const assets = new Set();
+for (const path of ['/', '/docs', ...guides.map(({ slug }) => `/docs/${slug}`)]) {
+	const answer = await checkFile(path);
+	if (!answer) continue;
+	const page = readPage(answer.body.toString('utf8'), path);
+	note(path, page.problems);
+	for (const asset of page.files) assets.add(asset);
 
 	if (options.public) {
-		const etag = home.headers.etag;
+		const etag = answer.headers.etag;
 		if (typeof etag !== 'string') {
-			note('/', ['has no ETag, so a browser cannot revalidate it']);
+			note(path, ['has no ETag, so a browser cannot revalidate it']);
 		} else {
-			const again = await fetchPath('/', { headers: { 'if-none-match': etag } });
-			if (again.status !== 304) note('/ revalidated', [`answered ${again.status}, not 304`]);
-			note('/ revalidated', headerProblems(again.headers));
+			const again = await fetchPath(path, { headers: { 'if-none-match': etag } });
+			if (again.status !== 304) note(`${path} revalidated`, [`answered ${again.status}, not 304`]);
+			note(`${path} revalidated`, headerProblems(again.headers));
 		}
 	}
 }
+
+for (const path of assets) await checkFile(path);
 
 const robots = await checkFile('/robots.txt');
 if (robots !== null && robots.body.toString('utf8') !== 'User-agent: *\nAllow: /\n') {

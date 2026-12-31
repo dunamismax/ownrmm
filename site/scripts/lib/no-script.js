@@ -12,7 +12,8 @@ const SCRIPT_FILE = /\.(?:m?js|cjs|map|wasm)$/i;
  * @returns {boolean} whether the file is script, or exists only for script
  */
 export function isScriptFile(path) {
-	return SCRIPT_FILE.test(path);
+	// SvelteKit serializes server load data for client navigation. It duplicates the guides.
+	return SCRIPT_FILE.test(path) || /(?:^|[/\\])__data\.json$/.test(path);
 }
 
 /**

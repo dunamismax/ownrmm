@@ -30,7 +30,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
 				'From inventory to alerts.',
 				'Defender settings that stay set.',
 				'Status',
-				'Still to build for 1.0',
+				'Before 1.0',
 				'After version 1.0',
 				'Architecture',
 				'What if someone gets in?',
@@ -39,7 +39,12 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			]) {
 				await expect(page.getByRole('heading', { level: 2, name })).toBeVisible();
 			}
-			await expect(page.getByText('There is nothing to install yet.')).toBeVisible();
+			await expect(page.getByText('There is no supported public release yet.')).toBeVisible();
+			await expect(page.locator('figcaption')).toHaveText([
+				'The console’s device list, shown with synthetic data.',
+				'The console’s compliance table, shown with synthetic data.'
+			]);
+			await expect(page.getByText(/No independent third-party security review/)).toBeVisible();
 			// The containment promise (D-29) is stated with its explicit limits and links to the dated
 			// hostile-server proof on Windows 10, Windows 11, and Windows Server 2019.
 			await expect(

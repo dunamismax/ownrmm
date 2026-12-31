@@ -1,0 +1,236 @@
+.docs-bar {
+	padding-block: 1rem;
+	flex-wrap: wrap;
+	gap: 0.8rem;
+}
+.docs {
+	display: grid;
+	grid-template-columns: 14rem minmax(0, 1fr);
+	gap: clamp(2rem, 6vw, 6rem);
+	padding-block: clamp(2rem, 5vw, 4rem);
+	border-bottom: 1px solid var(--line);
+}
+.docs aside {
+	align-self: start;
+	position: sticky;
+	top: 1.25rem;
+	max-height: calc(100vh - 2.5rem);
+	overflow: auto;
+	padding: 0.6rem;
+}
+.docs nav {
+	display: grid;
+	gap: 0;
+	font-size: 0.94rem;
+	justify-content: stretch;
+}
+.docs nav + nav {
+	border-top: 1px solid var(--line);
+	margin-top: 1.25rem;
+	padding-top: 1.5rem;
+}
+.docs nav p {
+	margin-bottom: 0.65rem;
+}
+.docs nav a {
+	padding: 0.55rem 0.7rem;
+	margin-inline: -0.45rem;
+	border-radius: 0.4rem;
+}
+.docs nav a[aria-current] {
+	color: var(--accent);
+	background: var(--panel);
+	font-weight: 700;
+}
+.docs main {
+	font-size: 1.05rem;
+	line-height: 1.75;
+	max-width: 49rem;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.docs main a {
+	color: var(--accent);
+	text-decoration: underline;
+	text-underline-offset: 0.18em;
+	text-decoration-thickness: 1px;
+}
+.docs main a:hover {
+	text-decoration-thickness: 2px;
+}
+.guide-meta {
+	display: flex;
+	gap: 1rem;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	font-size: 0.9rem;
+}
+.docs h1 {
+	font-size: clamp(2rem, 4vw, 3.25rem);
+}
+.docs h2 {
+	font-size: clamp(1.5rem, 3vw, 2rem);
+	margin: 2.7rem 0 1rem;
+	padding-top: 1.75rem;
+	border-top: 1px solid var(--line);
+}
+.docs h3 {
+	font-size: 1.35rem;
+	margin: 2rem 0 1rem;
+}
+.docs
+	main
+	:is(p, ul, ol, pre, blockquote, details, .table-scroll)
+	+ :is(p, ul, ol, pre, blockquote, .table-scroll) {
+	margin-top: 1rem;
+}
+.docs main :is(ul, ol) {
+	padding-left: 1.5rem;
+}
+.docs main ul {
+	list-style: disc;
+}
+.docs main ol {
+	list-style: decimal;
+}
+.docs li + li {
+	margin-top: 0.6rem;
+}
+.docs li::marker {
+	color: var(--muted);
+}
+.docs article :is(h2, h3):target {
+	color: var(--accent);
+}
+.docs details {
+	padding: 0.7rem 1rem;
+	border: 1px solid var(--line);
+	border-radius: 0.5rem;
+	font-size: 0.95rem;
+}
+.docs details[open] {
+	padding-bottom: 1.2rem;
+}
+.docs summary {
+	margin: 0;
+	width: auto;
+}
+.docs blockquote,
+.docs pre {
+	background: var(--panel);
+	padding: 1rem 1.2rem;
+}
+.docs blockquote {
+	border-left: 3px solid var(--accent);
+}
+.docs pre {
+	border-radius: 0.5rem;
+	white-space: pre-wrap;
+	line-height: 1.55;
+}
+.docs code {
+	font-family: var(--font-mono);
+	font-size: 0.9em;
+}
+.docs :not(pre) > code {
+	background: var(--panel);
+	padding: 0.08em 0.2em;
+	border-radius: 0.25rem;
+}
+.docs .table-scroll {
+	overflow: auto;
+	border: 1px solid var(--line);
+	border-radius: 0.5rem;
+}
+.docs table {
+	width: 100%;
+	min-width: 34rem;
+	font-size: 0.94rem;
+	line-height: 1.55;
+	text-align: left;
+}
+.docs :is(th, td) {
+	padding: 0.7rem;
+	vertical-align: top;
+	min-width: 7.5rem;
+}
+.docs th {
+	background: var(--panel);
+}
+.docs td {
+	border-top: 1px solid var(--line);
+}
+.docs main .guide-list {
+	padding: 0;
+	list-style: none;
+	margin-top: 2rem;
+}
+.docs .guide-list li {
+	border-top: 1px solid var(--line);
+	padding: 1.2rem 0 0.7rem;
+}
+.docs .guide-list a {
+	font-size: 1.25rem;
+	font-weight: 650;
+}
+.docs .guide-list p {
+	color: var(--muted);
+	margin-top: 0.25rem;
+}
+.docs-menu,
+.table-hint {
+	display: none;
+}
+@media (max-width: 40rem) {
+	.docs .table-hint {
+		display: block;
+		font-size: 0.88rem;
+		color: var(--muted);
+		margin-top: 1.2rem;
+	}
+	.docs main .table-hint + .table-scroll {
+		margin-top: 0.25rem;
+	}
+}
+@media (max-width: 55rem) {
+	.docs-menu {
+		display: block;
+	}
+	.docs-home {
+		display: none;
+	}
+	.docs-header {
+		position: sticky;
+		top: 0;
+		background: var(--surface);
+	}
+	.docs-bar {
+		min-height: 0;
+		padding-block: 0.65rem;
+	}
+	html:has(.docs) {
+		scroll-padding-top: 4rem;
+	}
+
+	.docs {
+		display: flex;
+		flex-direction: column;
+		gap: 2.5rem;
+	}
+	.docs aside {
+		position: static;
+		max-height: none;
+		width: 100%;
+		order: 1;
+		overflow: visible;
+		border-top: 1px solid var(--line);
+		padding-top: 1.5rem;
+	}
+	.docs nav {
+		font-size: 1rem;
+	}
+	.docs main {
+		font-size: 1rem;
+	}
+}

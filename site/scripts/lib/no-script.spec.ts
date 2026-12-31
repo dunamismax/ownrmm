@@ -6,6 +6,7 @@ describe('isScriptFile', () => {
 		for (const path of [
 			'_app/immutable/entry/start.abc.js',
 			'a.mjs',
+			'docs/deploying/__data.json',
 			'b.CJS',
 			'c.js.map',
 			'd.wasm'

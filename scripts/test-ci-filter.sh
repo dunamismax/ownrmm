@@ -138,7 +138,10 @@ expect_jobs "the external health probe offline test starts ops" "false false fal
 expect_jobs "the tenancy spec, whose permission table authz.rs embeds" "true true false false false" docs/spec/multi-tenancy.md
 expect_jobs "the terminal spec, whose tables two crates and the console compare with their code" "true true false true false" docs/spec/terminal.md
 expect_jobs "the remote-access catalog spec, embedded only in ownrmm-policy tests, does not start agent-windows" "true true false false false" docs/spec/remote-access-catalog.md
-expect_jobs "the deploying guide, embedded only in ownrmm-proto tests, runs Rust gates without starting agent-windows" "true false false false false" docs/deploying.md
+expect_jobs "the deploying guide feeds both ownrmm-proto tests and the public site" "true false false false false false true" docs/deploying.md
+for guide in signing self-hosting architecture security; do
+  expect_jobs "the public site renders docs/$guide.md" "$site_only" "docs/$guide.md"
+done
 expect_jobs "the generated API types, which api.rs embeds in tests only, do not start agent-windows" "true true false true false" web/src/lib/api/types.ts
 expect_jobs "the console's header list, which headers.rs embeds" "true true false true false" web/scripts/lib/security-headers.js
 expect_jobs "a spec no Rust code embeds is still prose" "$nothing" docs/spec/protocol.md

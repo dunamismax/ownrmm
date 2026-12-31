@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	const github = 'https://github.com/dunamismax/ownrmm';
 	const codeberg = 'https://codeberg.org/dunamismax/ownrmm';
 	// A literal, so the linter can see that every link built from it leaves the site.
@@ -6,7 +7,7 @@
 	const origin = 'https://ownrmm.com';
 	const title = 'OwnRMM: self-hosted RMM for Windows';
 	const description =
-		'Open-source remote monitoring and management for Windows that you host yourself. Hacked server, safe fleet: each PC checks scripts, updates and weaker security policy against keys the server never holds.';
+		'Open-source remote monitoring and management for Windows that you host yourself. In signed-script mode, each PC checks scripts, agent updates and weaker security policy against keys the server never holds.';
 
 	const icons = {
 		external: 'M5 19 19 5M6 5h13v13',
@@ -116,11 +117,11 @@
 	const questions = [
 		{
 			name: 'Can I use it now?',
-			text: 'Not on machines you care about. There is no release, and the development builds are meant for disposable lab machines. Windows builds carry no code signature, now or in version 1.0, so Windows names no publisher and can warn or block.'
+			text: 'Use disposable lab machines only. There is no supported public release. CI builds are unsigned. Even with an owner-signed checksum list, Windows has no Authenticode publisher to show and can warn or block.'
 		},
 		{
 			name: 'Which Windows versions?',
-			text: 'The plan is x64 Windows 10 from version 1809, Windows 11, and Windows Server 2019 and later. So far the lab has covered Windows 10 21H2 and 22H2, Windows 11 and Server 2019. The server itself runs on Linux.'
+			text: 'The x64 agent targets Windows 10 from version 1809, Windows 11 and Windows Server 2019 and later. The Windows 10 1809 client remains unverified. ARM64 is unsupported. The server runs on Linux.'
 		},
 		{
 			name: 'What will it cost?',
@@ -128,11 +129,11 @@
 		},
 		{
 			name: 'Has anyone outside reviewed its security?',
-			text: 'No. No independent third-party security review has been performed. The project has completed its own written internal security audit (docs/security-review.md) with every finding fixed and retested, which is not the same thing, and this site will keep saying so until an independent outside review takes place.'
+			text: 'No. No independent third-party security review has been performed. The project completed an internal audit. The self-hosting kit and documentation still need review before 1.0.'
 		},
 		{
 			name: 'Does it include remote desktop?',
-			text: 'No. Version 1.0 will open RustDesk with one click and check that each machine points at your own relay.'
+			text: 'No. The console can open RustDesk and check whether a machine points at the expected relay.'
 		},
 		{
 			name: 'What else is it not?',
@@ -201,7 +202,7 @@
 			<a href="#questions">Questions</a>
 			<a href="#source">Source</a>
 		</nav>
-		<a class="button small" href={tracker}>Build tracker {@render icon('external')}</a>
+		<a class="button small" href={resolve('/docs')}>Documentation</a>
 	</div>
 </header>
 
@@ -214,10 +215,10 @@
 				<span class="accent">server is hacked.</span>
 			</h1>
 			<p>
-				Open-source remote monitoring and management that you host yourself. An RMM server can run
-				anything on every PC it manages. With OwnRMM, a hacked server does not mean a hacked fleet:
-				each PC checks scripts, agent updates, and weaker security policy against keys the server
-				never holds.
+				Open-source remote monitoring and management that you host yourself. In signed-script mode,
+				the default for new tenants, each PC checks scripts, agent updates and weaker security
+				policy against keys the server never holds. With this mode off, a compromised server can run
+				arbitrary code on the PC.
 			</p>
 			<p class="note">
 				Proven against a live hostile server on Windows 10, Windows 11, and Windows Server 2019
@@ -254,7 +255,8 @@
 		<h2 id="today-heading">From inventory to alerts.</h2>
 		<p class="lead">
 			The server, Windows agent and console run together on lab machines with Windows 10, Windows 11
-			and Windows Server 2019. Nothing is released yet.
+			and Windows Server 2019. The <a href={resolve('/docs')}>guides</a> cover lab setup, signing and
+			the limits of those tests.
 		</p>
 		<figure>
 			<picture>
@@ -266,7 +268,7 @@
 					alt="The Devices page lists eight Windows machines at two sites. Seven are online. Each row shows the Windows and agent versions, update ring and last contact. The menu includes Updates and Agent rollouts."
 				/>
 			</picture>
-			<figcaption>The console’s device list, shown with made-up machines.</figcaption>
+			<figcaption>The console’s device list, shown with synthetic data.</figcaption>
 		</figure>
 		<dl class="parts features">
 			{#each working as item (item.name)}
@@ -304,7 +306,7 @@
 					alt="The Defender compliance table shows three compliant machines, one drifting and one failing. The expanded row shows that Group Policy controls the failing machine’s cloud block level. The policy calls for high and the machine reports default."
 				/>
 			</picture>
-			<figcaption>The console’s compliance table, shown with made-up machines.</figcaption>
+			<figcaption>The console’s compliance table, shown with synthetic data.</figcaption>
 		</figure>
 	</section>
 
@@ -380,9 +382,10 @@
 			<p class="eyebrow">Roadmap</p>
 			<h2 id="roadmap-heading">Built for Windows.</h2>
 			<p class="lead">
-				Version 1.0 does not ship until a server made deliberately hostile fails to harm a PC. It
-				also needs a load test, a security audit and at least 30 days beside the tools it will
-				replace.
+				The <a href="{github}/blob/main/docs/load-test.md">500-agent load test</a> and
+				<a href="{github}/blob/main/docs/security-review.md">internal audit</a> are complete. Before 1.0,
+				the project still needs to check the public kit and repeat the hostile-server tests on the release
+				candidate.
 			</p>
 			<a class="text-link" href={tracker}>Follow the build {@render icon('external')}</a>
 		</div>
@@ -390,26 +393,22 @@
 			<section id="status">
 				<h2>Project status</h2>
 				<p>
-					<strong>There is nothing to install yet.</strong> Inventory, scripts, alerts, Defender
-					enforcement, signed-script mode, and the protection floor
+					<strong>There is no supported public release yet.</strong> Inventory, scripts, alerts,
+					Defender enforcement, signed-script mode, and the protection floor
 					<a href="#today">work in the lab</a>
-					and passed the
-					<a href="{github}/blob/main/docs/hostile-server-proof.md">hostile-server proof</a>
-					on Windows 10, Windows 11, and Windows Server 2019.
+					alongside Windows Update rings and signed agent updates. See the
+					<a href="{resolve('/docs/[guide]', { guide: 'deploying' })}#windows-platforms-and-builds">
+						platforms and lab builds
+					</a>.
 				</p>
 			</section>
 			<section id="does">
-				<h2>Still to build for 1.0</h2>
+				<h2>Before 1.0</h2>
 				<ul>
+					<li>Finish the remaining Windows hardware checks and deployment tests.</li>
+					<li>Verify the <a href={resolve('/docs')}>published guides</a> with a fresh reader.</li>
 					<li>
-						Windows updates in staged rings, with approvals, maintenance windows, reboot notices and
-						patch timing reports.
-					</li>
-					<li>Signed agent self-update rollout proofs and remaining Windows lab verifications.</li>
-					<li>RustDesk launch and backup job monitoring UI.</li>
-					<li>
-						A Docker Compose kit, self-hosting documentation, and a 30-to-60-day shadow run (the
-						500-agent load test and written internal security audit are complete).
+						Run beside the existing tools for 30 to 60 days, including a full Patch Tuesday cycle.
 					</li>
 				</ul>
 			</section>

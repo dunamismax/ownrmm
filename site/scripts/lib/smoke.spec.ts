@@ -80,6 +80,12 @@ const head = [
 ].join('');
 
 describe('readPage', () => {
+	it('requires each guide to name its own canonical path', () => {
+		const guide = page(head.replace(`${ORIGIN}/"`, `${ORIGIN}/docs/signing"`));
+		expect(readPage(guide, '/docs/signing').problems).toEqual([]);
+		expect(readPage(guide, '/docs/security').problems).toHaveLength(1);
+	});
+
 	it('lists every file the page loads, on the site itself', () => {
 		const html = page(
 			head,
