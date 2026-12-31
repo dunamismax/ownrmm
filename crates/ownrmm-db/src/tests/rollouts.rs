@@ -1425,6 +1425,30 @@ fn sr_012_mt_24_mt_26_mt_28_rollout_platform_helpers_clear_tenant_and_timeout_on
         );
         let _ = tx.rollback().await;
 
+        // 4. `start_rollout` returning non-aborting `Err(Invalid)` when `new_id` yields `None` must clear `app.tenant_id`.
+        end_rollout(&world, 1, T0 + 1).await;
+        let programs = programs();
+        let new_rollout_id = new_id(2);
+        let new = NewRollout {
+            id: &new_rollout_id,
+            version: Version::new(1, 4, 0),
+            programs: &programs,
+            waiting_ms: 24 * HOUR,
+            reason: "sr012 id exhaustion",
+            by: &id(ADMIN),
+            now_ms: T0 + 2,
+        };
+        let mut tx = world.begin().await;
+        let mut no_ids = || None;
+        let err = tx.start_rollout(&new, &world.times, &mut no_ids).await.expect_err("exhausted new_id");
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+        let leaked: String = sqlx::query_scalar("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+            .fetch_one(&mut *tx.tx)
+            .await
+            .expect("setting");
+        assert_eq!(leaked, "", "start_rollout must clear app.tenant_id when new_id returns None");
+        let _ = tx.rollback().await;
+
         world.end().await;
     });
 }
@@ -1567,6 +1591,122 @@ fn sr_017_hold_rollout_for_device_status_skips_platform_lock_without_offered_tar
         let _ = tx.rollback().await;
         let _ = holder.rollback().await;
 
+        world.end().await;
+    });
+}
+
+/// `SR-017` (multi-rollout reopen): when a device was offered version `V` in an ended rollout `R1` and again in
+/// rollout `R2`, `rollouts_heard_status` marks only `R2.connection_rollback = true` leaving `R1.connection_rollback = false`.
+/// `hold_rollout_for_device_status` must still return `Ok(false)` without locking `app.platform_state` on subsequent
+/// `timeout_connect` reports (even after alternating another `update.status` frame).
+#[test]
+fn sr_017_hold_rollout_for_device_status_skips_platform_lock_across_multiple_rollouts_of_same_version() {
+    run(async {
+        let pcs = [made(1, 1, "canary"), made(2, 2, "canary")];
+        let Some(mut world) = World::start(&pcs).await else { return };
+        let v14 = Version::new(1, 4, 0);
+        let back14 =
+            UpdateStatus { version: v14, state: UpdateState::RolledBack, reason: Some("timeout_connect".to_owned()) };
+
+        // Rollout R1 offers version 1.4.0 to `pc(2)`, then ends without a rollback report.
+        assert!(matches!(world.try_start(1, v14, T0 + 10).await, StartedRollout::Started(_)));
+        assert!(matches!(world.offer(2, 2, T0 + HOUR, true).await, Offering::Offer(_)));
+        end_rollout(&world, 1, T0 + 2 * HOUR).await;
+
+        // Rollout R2 re-runs version 1.4.0 and offers it to `pc(2)` again once `ask_again_ms` has passed.
+        assert!(matches!(world.try_start(2, v14, T0 + 3 * HOUR).await, StartedRollout::Started(_)));
+        assert!(matches!(world.offer(2, 2, T0 + 72 * HOUR, true).await, Offering::Offer(_)));
+
+        // First `timeout_connect` for 1.4.0 escalates and marks R2 (`connection_rollback = true`), leaving R1 unmarked.
+        let mut tx = scope(2).begin(&world.db).await.expect("begin tx");
+        assert!(tx.hold_rollout_for_device_status(&pc(2), &back14).await.expect("first report escalates"));
+        tx.lock_tenant(Hold::Shared).await.expect("tenant");
+        let out = tx
+            .commit_update_status(&new_id(92_001), &pc(2), &back14, None, &world.times, T0 + 72 * HOUR + 1)
+            .await
+            .expect("commit first report");
+        assert_eq!(out, CommitUpdateStatusOutcome::Stored);
+        tx.commit().await.expect("commit");
+
+        assert_eq!(
+            count(
+                &mut world.admin,
+                &format!(
+                    "SELECT count(*) FROM app.agent_rollout_targets
+                     WHERE rollout_id = '{}' AND device_id = '{}' AND offers > 0 AND NOT connection_rollback",
+                    new_id(1).as_str(),
+                    pc(2).as_str()
+                )
+            )
+            .await,
+            1,
+            "R1 must remain offered and unmarked"
+        );
+        assert_eq!(
+            count(
+                &mut world.admin,
+                &format!(
+                    "SELECT count(*) FROM app.agent_rollout_targets
+                     WHERE rollout_id = '{}' AND device_id = '{}' AND offers > 0 AND connection_rollback",
+                    new_id(2).as_str(),
+                    pc(2).as_str()
+                )
+            )
+            .await,
+            1,
+            "R2 must be marked connection_rollback = true"
+        );
+
+        // Hold `app.platform_state` exclusively: a repeat `timeout_connect` (and one after an alternating frame)
+        // must NOT block on `app.platform_state` and must return `Ok(false)`.
+        let mut holder = PlatformTx::begin(&world.db).await.expect("begin holder");
+        holder.lock_platform_state().await.expect("lock platform_state");
+
+        let mut tx = scope(2).begin(&world.db).await.expect("begin tx2");
+        let escalated =
+            tokio::time::timeout(std::time::Duration::from_secs(2), tx.hold_rollout_for_device_status(&pc(2), &back14))
+                .await
+                .expect("R2 already marked => must not block on platform_state despite unmarked R1")
+                .expect("no error");
+        assert!(!escalated, "R2 already marked => must not acquire exclusive platform_state lock");
+        tx.lock_tenant(Hold::Shared).await.expect("tenant");
+        let out = tx
+            .commit_update_status(&new_id(92_002), &pc(2), &back14, None, &world.times, T0 + 72 * HOUR + 2)
+            .await
+            .expect("commit repeat report without LockOrder");
+        assert_eq!(out, CommitUpdateStatusOutcome::Unchanged);
+        tx.commit().await.expect("commit repeat");
+
+        // Alternate with a different status frame (`Failed / download`) and send `timeout_connect` again:
+        // still must NOT acquire `app.platform_state` and must succeed cleanly.
+        let alt = UpdateStatus { version: v14, state: UpdateState::Failed, reason: Some("download".to_owned()) };
+        let mut tx_alt = scope(2).begin(&world.db).await.expect("begin tx_alt");
+        assert!(!tx_alt.hold_rollout_for_device_status(&pc(2), &alt).await.expect("alt no escalation"));
+        tx_alt.lock_tenant(Hold::Shared).await.expect("tenant");
+        tx_alt
+            .commit_update_status(&new_id(92_003), &pc(2), &alt, None, &world.times, T0 + 72 * HOUR + 3)
+            .await
+            .expect("commit alt");
+        tx_alt.commit().await.expect("commit alt");
+
+        let mut tx3 = scope(2).begin(&world.db).await.expect("begin tx3");
+        let escalated_after_alt = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tx3.hold_rollout_for_device_status(&pc(2), &back14),
+        )
+        .await
+        .expect("alternating frame must not re-trigger platform_state lock")
+        .expect("no error");
+        assert!(!escalated_after_alt, "alternating frame must not re-acquire platform_state lock");
+        tx3.lock_tenant(Hold::Shared).await.expect("tenant");
+        let out3 = tx3
+            .commit_update_status(&new_id(92_004), &pc(2), &back14, None, &world.times, T0 + 72 * HOUR + 4)
+            .await
+            .expect("commit post-alt report");
+        assert_eq!(out3, CommitUpdateStatusOutcome::Stored);
+        tx3.commit().await.expect("commit post-alt");
+
+        let _ = holder.rollback().await;
         world.end().await;
     });
 }

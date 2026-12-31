@@ -604,9 +604,28 @@ impl PlatformTx {
         programs: &BTreeMap<String, RolloutProgram>,
     ) -> Result<RolloutReach, Error> {
         let (tenants, _) = self.tenants_to_read(operator, usize::MAX).await?;
+        let result = self.rollout_reach_tenants(&tenants, version, programs).await;
+        match result {
+            Ok(reach) => {
+                set_tenant(&mut self.tx, None).await?;
+                Ok(reach)
+            }
+            Err(err) => {
+                let _ = set_tenant(&mut self.tx, None).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn rollout_reach_tenants(
+        &mut self,
+        tenants: &[Id],
+        version: Version,
+        programs: &BTreeMap<String, RolloutProgram>,
+    ) -> Result<RolloutReach, Error> {
         let mut reach = RolloutReach::default();
         for tenant in tenants {
-            let tenant = convert::uuid(&tenant)?;
+            let tenant = convert::uuid(tenant)?;
             set_tenant(&mut self.tx, Some(tenant)).await?;
             for (device, ring, pc) in pcs_of(&mut self.tx, tenant, version).await? {
                 let stands = pc.stands(version, programs);
@@ -616,7 +635,6 @@ impl PlatformTx {
                 reach.count(ring, stands);
             }
         }
-        set_tenant(&mut self.tx, None).await?;
         Ok(reach)
     }
 
@@ -667,8 +685,29 @@ impl PlatformTx {
         let mut tenants = tenants.iter().map(convert::uuid).collect::<Result<Vec<_>, _>>()?;
         tenants.sort_unstable();
         let locked = self.lock_tenants_to_start(tenants).await?;
+        let result = self.start_rollout_targets(rollout, &locked, new, times, new_id).await;
+        match result {
+            Ok(reach) => {
+                set_tenant(&mut self.tx, None).await?;
+                Ok(if reach.has_canary() { StartedRollout::Started(reach) } else { StartedRollout::NoCanary })
+            }
+            Err(err) => {
+                let _ = set_tenant(&mut self.tx, None).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn start_rollout_targets(
+        &mut self,
+        rollout: Uuid,
+        locked: &[Uuid],
+        new: &NewRollout<'_>,
+        times: &RolloutTimes,
+        new_id: &mut (dyn FnMut() -> Option<Id> + Send),
+    ) -> Result<RolloutReach, Error> {
         let mut reach = RolloutReach::default();
-        for tenant in locked {
+        for &tenant in locked {
             set_tenant(&mut self.tx, Some(tenant)).await?;
             let pcs = pcs_of(&mut self.tx, tenant, new.version).await?;
             let mut rows = NewTargets::default();
@@ -680,8 +719,7 @@ impl PlatformTx {
             }
             rows.insert(&mut self.tx, tenant, rollout).await?;
         }
-        set_tenant(&mut self.tx, None).await?;
-        Ok(if reach.has_canary() { StartedRollout::Started(reach) } else { StartedRollout::NoCanary })
+        Ok(reach)
     }
 
     /// Takes the tenants' rows for a start and gives those that are not archived. They are held exclusively: what a PC says is
@@ -702,7 +740,6 @@ impl PlatformTx {
         let result = self.lock_tenants_to_start_loop(tenants, budget).await;
         match result {
             Ok(locked) => {
-                set_tenant(&mut self.tx, None).await?;
                 // Nothing that comes after may wait for long either: every PC waits with it now.
                 sqlx::query_scalar!(
                     r#"SELECT set_config('statement_timeout', $1, true) AS "limit!""#,
@@ -710,16 +747,17 @@ impl PlatformTx {
                 )
                 .fetch_one(&mut *self.tx)
                 .await?;
+                set_tenant(&mut self.tx, None).await?;
                 Ok(locked)
             }
             Err(err) => {
-                let _ = set_tenant(&mut self.tx, None).await;
                 let _ = sqlx::query_scalar!(
                     r#"SELECT set_config('statement_timeout', $1, true) AS "limit!""#,
                     prior_timeout
                 )
                 .fetch_one(&mut *self.tx)
                 .await;
+                let _ = set_tenant(&mut self.tx, None).await;
                 Err(err)
             }
         }
@@ -1298,8 +1336,9 @@ impl TenantTx {
     }
 
     /// Takes the report locks for `device_id` before the tenant (`MT-192`, item 3; `SR-017`), escalating to
-    /// `Place::PlatformState` (`FOR NO KEY UPDATE`) only when this device actually has an unmarked, previously
-    /// offered (`was_target AND offers > 0 AND NOT connection_rollback`) rollout target for `status.version`.
+    /// `Place::PlatformState` (`FOR NO KEY UPDATE`) only when this device has an unmarked, previously offered
+    /// (`was_target AND offers > 0 AND NOT connection_rollback`) rollout target for `status.version` and no
+    /// already-marked offered target for that version, matching `rollouts_heard_status`.
     /// Returns `true` when the exclusive platform/rollout locks were acquired.
     ///
     /// # Errors
@@ -1317,16 +1356,29 @@ impl TenantTx {
         let device = convert::uuid(device_id)?;
         let version = numbers(status.version);
         let has_offered_target = sqlx::query_scalar!(
-            r#"SELECT EXISTS (
-                   SELECT 1
-                   FROM app.agent_rollout_targets AS x
-                   JOIN app.agent_rollouts AS r ON r.id = x.rollout_id
-                   WHERE x.tenant_id = $1
-                     AND x.device_id = $2
-                     AND x.was_target
-                     AND x.offers > 0
-                     AND NOT x.connection_rollback
-                     AND r.version = $3
+            r#"SELECT (
+                   EXISTS (
+                       SELECT 1
+                       FROM app.agent_rollout_targets AS x
+                       JOIN app.agent_rollouts AS r ON r.id = x.rollout_id
+                       WHERE x.tenant_id = $1
+                         AND x.device_id = $2
+                         AND x.was_target
+                         AND x.offers > 0
+                         AND NOT x.connection_rollback
+                         AND r.version = $3
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM app.agent_rollout_targets AS m
+                       JOIN app.agent_rollouts AS mr ON mr.id = m.rollout_id
+                       WHERE m.tenant_id = $1
+                         AND m.device_id = $2
+                         AND m.was_target
+                         AND m.offers > 0
+                         AND m.connection_rollback
+                         AND mr.version = $3
+                   )
                ) AS "has_target!""#,
             self.tenant,
             device,

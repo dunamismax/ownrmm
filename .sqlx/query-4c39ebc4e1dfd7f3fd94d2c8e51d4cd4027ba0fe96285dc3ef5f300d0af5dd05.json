@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (\n                   EXISTS (\n                       SELECT 1\n                       FROM app.agent_rollout_targets AS x\n                       JOIN app.agent_rollouts AS r ON r.id = x.rollout_id\n                       WHERE x.tenant_id = $1\n                         AND x.device_id = $2\n                         AND x.was_target\n                         AND x.offers > 0\n                         AND NOT x.connection_rollback\n                         AND r.version = $3\n                   )\n                   AND NOT EXISTS (\n                       SELECT 1\n                       FROM app.agent_rollout_targets AS m\n                       JOIN app.agent_rollouts AS mr ON mr.id = m.rollout_id\n                       WHERE m.tenant_id = $1\n                         AND m.device_id = $2\n                         AND m.was_target\n                         AND m.offers > 0\n                         AND m.connection_rollback\n                         AND mr.version = $3\n                   )\n               ) AS \"has_target!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "has_target!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4Array"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4c39ebc4e1dfd7f3fd94d2c8e51d4cd4027ba0fe96285dc3ef5f300d0af5dd05"
+}
