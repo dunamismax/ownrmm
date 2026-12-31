@@ -4,6 +4,8 @@
 //! (`docs/spec/alerting.md`, `AL-1` to `AL-20`; `docs/spec/multi-tenancy.md`, `MT-65`, `MT-72`, `MT-94`,
 //! `MT-95`, `MT-131` to `MT-134`; `docs/security.md`, sections 6 and 14).
 
+mod handover;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

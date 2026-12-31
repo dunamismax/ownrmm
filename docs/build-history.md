@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track O · Windows lifecycle diagnostics (`P4.4d`).**
+
+- Check effective policy as LocalSystem in the same Windows PowerShell before running the tokenless script. Stop on refusal or uncertainty. Require exit 1, the exact missing `-ServerHost` message and no input or installer state.
+- Q-87 review led to exact ordinal policy checks, a protected temporary capture removed after reading and fixed diagnostic labels. The existing `-Only` filter can exclude the probe. CI runs the full suite.
+- On the isolated `4124526` base, 14 PowerShell fixtures and six simulated case paths passed on macOS. ShellCheck, actionlint, workflow rules, 222 CI filter cases and 76 release comparison cases passed.
+- Check both native Windows jobs. A refusal keeps proof open. Preserve the Datto hold and leave `P6.4b` blocked.
+
 **2026-12-31 · Track O · Windows packaging and walkthrough checks (`P4.4d`, `P1.10`).**
 
 - Compare the three CI downloads separately against the nine expected names. Reject disagreement with the reviewed revision's version, key counts or independent build inventory. ShellCheck, actionlint, workflow rules, 222 filter cases and 76 offline comparison cases passed in isolation.
