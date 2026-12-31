@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track O · Windows packaging and walkthrough checks (`P4.4d`, `P1.10`).**
+
+- Compare the three CI downloads separately against the nine expected names. Reject disagreement with the reviewed revision's version, key counts or independent build inventory. ShellCheck, actionlint, workflow rules, 222 filter cases and 76 offline comparison cases passed in isolation.
+- Q-87 review found two gaps. The lifecycle suite now requires the permitted parameterless script to reach the missing `-ServerHost` check with exit 1 and no protected input. The desktop walkthrough provides a private suffix for its limited check and treats unreadable evidence as unverified.
+- The walkthrough stops before token creation on a policy or tenant mismatch. Seven synthetic event sequences passed with no log payload output. The fresh desktop run is still open.
+- Keep signed `0.3.0` unchanged. Finish the agent and new version before native proof, independent release comparison and owner signing. Both Datto jobs remain open. Preserve the evidence hold and keep `P6.4b` blocked.
+
 **2026-12-31 · Track O · Windows walkthrough prerequisites (`P1.10`).**
 
 - [One attempt stopped before Step 1.1](docs/community-priorities.md#windows-lab-walkthrough-findings). No console or desktop sign-in, installation, enrollment or policy change.
