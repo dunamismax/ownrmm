@@ -15,6 +15,25 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+- [x] **P5.5a · Reconcile shipped documentation** · Track W, O · Depends on: P0.7 (closed), P5.3 (closed), P4.5 (closed), P4.7 (closed), P5.5a1 (closed)
+  - Spec: TM-26, TM-42, TM-46, [TM-75–78](spec/site-deploy.md). Touches: site, deploy/site, README, CONTRIBUTING and guides.
+  - [x] `ownrmm.com` carries the Windows install guide, the signing guide, the self-hosting guide, the architecture and the security document, generated from `docs/` so that there is one copy.
+  - [x] No tracker and no third-party request. If a demo is shown, its data is synthetic and says so.
+  - [x] Check the README's phase order and status against **Now**, each claim against the evidence it names, the signing instructions against a known-good file and a changed file, and the platform labels against D-26. The documents keep unsigned lab builds, release artifacts and unverified options apart.
+  - Evidence: Session 1 on the `fec6844` baseline checked the sources against the tracker, Windows matrix and internal audit, including the [release distinctions](deploying.md#windows-platforms-and-builds) and [verification steps](deploying.md#verify-a-signed-release). Windows 11 Pro x64 build 26300 accepted the synthetic OpenSSH fixture and refused a one-byte change, then matched three inert files against a separate list and detected all three individual changes and a missing file.
+  - Evidence: Session 2 built the five guides from `a5b0d60` and verified all seven static pages through local Caddy. The site passed 51 unit tests and 71 browser cases across five projects (four intentional skips of the Chromium-only smoke check), including exact code blocks, local links, 320 px layouts, same-origin requests and script refusal.
+  - Evidence: `P5.5a1` isolated the deployment controls and passed 57 local helper tests and ten independent recheck scenarios. The unmodified host checker passed the complete 66-file static export locally. The separate Docker kit accounts for three unrelated repository-wide findings.
+  - Evidence: Independent review and both main tips matched `5d66f7e` and CI run `52995638960`. The isolated host passed conformance, frozen install, check, lint, unit tests, static build, private Chromium and revision smoke before protected promotion and the candidate probe.
+  - Deployed: On 2026-12-31 the locked switch moved the public site alone from `092f3d9` to `5d66f7e` without a proxy reload. The verified 26-entry manifest, journal, local and public HTTPS probes, all 24 public file digests, cached headers, redirects, 404 and 405 passed, with unrelated state unchanged.
+  - Evidence: Fresh Chromium checked seven pages, 91 headings and 32 code blocks against the five Markdown sources, 98 internal destinations, both synthetic captions, `Q-139` and the platform and signing labels. Its 30 requests included no third-party requests, scripts, trackers or errors.
+
+**2026-12-31 · Track S · Fixed the `P2.6c` alert test synchronization.**
+
+- Reproduced both timeouts from [CI run 52980314164](https://github.com/dunamismax/ownrmm/actions/runs/52980314164) twice on PostgreSQL 18.7. The test expected one waiter on `app.alerts` while delivery fan-out and the stale sweep both waited behind the acknowledgement.
+- The [alert tests](../crates/ownrmm-server/src/tests/alerts.rs) now identify the monitor's lock statement. The stale case checks that fan-out alone cannot release the acknowledgement and verifies all three persisted events after both workers finish. Production code and timeouts are unchanged.
+- Six concurrency tests passed ten consecutive rounds. All 30 alert tests and the local Rust gate passed (3,111 passed, 14 ignored). Verify the Linux server job on the landed revision.
+- The separate `P5.5a` site deployment and live checks remain next. The `Q-313` and `Q-314` backup work and retrieval check are still pending.
+
 - [x] **P5.5a1 · Align static site deployment with the host privilege boundaries** · Track O with P and W · Depends on: P0.7 (closed), generated P5.5a guides (`ffdc55a`)
   - Spec: TM-26, TM-42, TM-46, [TM-75–78](spec/site-deploy.md). Touches: deploy/site, CI filter, site deployment spec and manuals.
   - [x] Verify independent controls and clean pinned source, isolated preparation with Chromium, single protected promotion, full candidate validation, unchanged-fragment checks and atomic locked activation with fix-forward handling in disposable fixtures.

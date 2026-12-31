@@ -84,7 +84,7 @@ matrix](docs/windows-lab-matrix.md) records the exact systems and conditions.
 ### Still to verify for 1.0
 
 See the [roadmap](#roadmap) for the Windows hardware checks, walkthrough,
-deployment and shadow-run evidence, documentation, security review and
+deployment and shadow-run evidence, guide navigation, security review and
 release decisions still outstanding.
 
 ## Platforms
@@ -152,7 +152,7 @@ started ahead of the production shadow run (`Q-137`, `Q-311`). See the
 | 2 | Defender and alerts | Closed. The tracker retains service-monitor and delivery handover follow-ups. |
 | 3 | Windows Update | Closed. Cumulative update and restart checks on Windows 10 and Server 2019 and physical laptop battery, Fast Startup and sleep cases remain before 1.0. |
 | 4 | Containment and support | Signed updates and scripts, protection floor, terminal, RustDesk and backup monitoring complete. [Datto RMM itself](docs/deploying.md#datto-rmm) remains untested. |
-| 5 | Public kit | License notices and local self-hosting kit complete. Documentation publication and independent navigation checks remain open. |
+| 5 | Public kit | License notices and local self-hosting kit complete. The public site serves all five guides from the Markdown sources. A fresh evaluator still needs to check the public navigation paths. |
 | 6 | Proof and release | [500 simulated agents](docs/load-test.md), internal audit, recovery and observability work complete at their recorded revisions. Observation and handover rehearsals passed in the lab. The 30–60 day production shadow run including a full Patch Tuesday cycle, cutover, re-audit, candidate proof, cancellations, tag and publication remain open. |
 
 The [release checklist](BUILD.md#10-release-checklist) governs 1.0. The
