@@ -141,7 +141,7 @@ actionlint
 ./scripts/test-third-party-notices.sh              # notice collection, ledger parity, SPDX checks, repeatability (P5.6)
 ./scripts/test-check-ownrmm-health.sh              # external service health probe and DOWN/RECOVERED alerts (MT-318, P6.3b)
 ./scripts/test-docker-kit.sh --check              # Compose pins, notices, isolation, doctor and launcher refusals (P5.3a–c)
-./scripts/test-docker-kit.sh --stack              # disposable loopback Compose project, sole heavy run (TM-61–68)
+./scripts/test-docker-kit.sh --stack              # disposable loopback Compose project and grant checks, sole heavy run (P5.3)
 ./scripts/test-restore-drill.sh                    # isolated off-host restore drill offline checks + PG 18 drill (MT-320..MT-323, P6.3c)
 ./scripts/agent-trusts-no-dev-key.sh --self-test   # an agent that ships must not trust the development release key
 ./scripts/check-binary-hygiene.sh --self-test      # scans release binaries for tokens, keys, dev keys, dev-ca (TM-1, SR-001)
@@ -304,7 +304,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for scoped manuals.
 | [docs/release-signing.md](docs/release-signing.md) | The owner's guide to the release keys: the offline computer, two keys, comparing a build, signing, a lost and a stolen key (`P4.5a1`) |
 | [docs/community-priorities.md](docs/community-priorities.md) | Practitioner research and roadmap rationale |
 | [deploy/README.md](deploy/README.md), [deploy/site/README.md](deploy/site/README.md) | Server host runbook (`P1.9a`+) and `ownrmm.com` deploy runbook (`P0.7`) |
-| [docs/self-hosting.md](docs/self-hosting.md), [docs/docker-kit.md](docs/docker-kit.md), [docs/spec/docker-kit.md](docs/spec/docker-kit.md), [licenses/docker/manifest.md](licenses/docker/manifest.md) | Compose and native systemd installs, TM-61–70 and license ledger (`P5.3a`–`P5.3c`). Both examples bind IPv4 loopback. The local administrator must be able to bind TCP 443. Use the separate Chromium proof with disposable browser-only trust for timing. Isolated upgrade and recovery remain `P5.3`. |
+| [docs/self-hosting.md](docs/self-hosting.md), [docs/docker-kit.md](docs/docker-kit.md), [docs/spec/docker-kit.md](docs/spec/docker-kit.md), [licenses/docker/manifest.md](licenses/docker/manifest.md) | Compose and native systemd installs, TM-61–74 and license ledger (`P5.3`). Both examples bind IPv4 loopback. The local administrator must be able to bind TCP 443. Use the separate Chromium proof with disposable browser-only trust for timing. The browser recovery rehearsal is separate from the stack regression. Prepare only fresh quarantined storage and compare the independent permission inventory and exact anchor before sanitation. |
 | Planned docs | `docs/load-test.md` (`P6.1`), `docs/shadow-run.md` (`P6.4`) |
 
 Write plainly in short sentences; state facts with sources and mark anything unverified.

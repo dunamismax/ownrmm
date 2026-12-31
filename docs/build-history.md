@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track O · Completed `P5.3a · Package the stack` on the `58dac86` source baseline.**
+
+- Added the [local Compose package](docker-kit.md), [numbered rules and Q-87 corrections](spec/docker-kit.md) and [license notices](../licenses/docker/manifest.md). Only Caddy publishes TCP 443. Both server listeners stay on loopback in the shared namespace.
+- The offline initializer creates three PostgreSQL roles and the owner defaults. Separate volumes hold the migration and web passwords, proxy marks, sealing keys and persistent state. Migration checks the sealed rows before startup. Caddy waits for a marked health response.
+- Siblings on both bridges saw direct TCP refusals. Each saw 30 input refusals, 30 server rate limits and one Caddy rate limit on a different method. Both SQL dump variants restored on lz4-capable PostgreSQL 18.7. A restart with a sealed row succeeded and five failure cases stayed closed.
+- The ops gate passed, including 51 workflow and 189 filter cases. Next is `P5.3b`. Keep Q-48 separation and TM-53 reconciliation. Measure cold and warm installs in P5.3c (Q-312). No image was published or deployed. `P6.5b` re-audits Phase 5.
+
 - [x] **P5.3c · Time clean installs** · Track O · Depends on: P5.3b (closed)
   - Spec: TM-12, TM-13, TM-22, TM-33, TM-34, TM-47, TM-48, TM-53; PR-1 to PR-4; MT-13, MT-23; [security](security.md). Touches: deploy/docker, docs/self-hosting.md.
   - [x] `deploy/docker/` brings up `ownrmm-server`, `postgres:18` and Caddy with one command from a copied `.env.example`. Time first sign-in on a clean machine and record the result.

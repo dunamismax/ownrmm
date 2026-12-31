@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TM-61..68, P5.3a–c. --check reads configuration only. --stack owns one disposable
+# TM-61..74, P5.3. --check reads configuration only. --stack owns one disposable
 # Compose project and never uses a checkout .env or the host's HTTPS port.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -184,6 +184,25 @@ KIT_TEST_PORT=$((KIT_TEST_PORT == 4443 ? 4444 : 4443)) reject_doctor --after 'un
 database < "$kit/test-roles.sql" > /dev/null
 echo 'PASS three roles, session defaults, owner privileges, denied DDL, migrated schema and no initial operator'
 dc exec -T -e OWNRMM_TEST_DATABASE_REQUIRED -e OWNRMM_TEST_DATABASE_URL db bash < "$kit/test-dumps.sh"
+# TM-74. Compare catalog permissions before any operator or job exists.
+restore_fixture() {
+  local file mounts=()
+  for file in test-restore.sh roles.sql restore-prepare.sql restore-grants.sql test-roles.sql; do
+    mounts+=(-v "$PWD/$kit/$file:/kit/$file:ro")
+  done
+  dc exec -T db pg_dump --format=custom --role=ownrmm_owner --schema=app ownrmm |
+    docker run --rm -i --network none --pull never --user postgres --read-only \
+      --cap-drop ALL --security-opt no-new-privileges --ulimit core=0 \
+      --tmpfs /scratch:uid=999,gid=999,mode=0700,size=512m \
+      -e OWNRMM_TEST_DATABASE_REQUIRED -e OWNRMM_TEST_DATABASE_URL \
+      "${mounts[@]}" --entrypoint bash "$(jq -r '.services.db.image' <<< "$model")" \
+      /kit/test-restore.sh "$1"
+}
+source_grants=$(database -At < "$kit/restore-grants.sql")
+restore_fixture previous
+restored_grants=$(restore_fixture corrected)
+[[ -n $source_grants && $source_grants == "$restored_grants" ]] || fail 'restored privileges differ'
+echo 'PASS rejected broad restore defaults, verified archive grants and fresh object privileges'
 for service in server caddy db; do
   dc exec -T "$service" bash -ec 'test ! -e /migration; test -r /proc/1/environ
     if grep -aq OWNRMM_MIGRATION_DATABASE_URL /proc/1/environ; then exit 1; else test "$?" = 1; fi'
@@ -257,3 +276,42 @@ offline 'cp /state/quarantine.json /state/copy'
 reject_doctor --before 'quarantine active'
 offline 'cmp /state/copy /state/quarantine.json; rm /state/copy'
 refused_up 'TM-53 quarantine' migrate 3
+
+# TM-71, TM-72. The ordinary entry point refuses quarantine. Rehearse the
+# guide's offline maintenance path against this project's populated database.
+# Capture output privately, including failed CLI diagnostics and audit heads.
+maintenance() {
+  # shellcheck disable=SC2016 # Load credentials only in the one-shot process.
+  dc run --rm --no-deps -T --entrypoint bash migrate -ec '
+    test -s /state/quarantine.json
+    test ! -e /state/migrated
+    password=$(< /migration/password)
+    [[ $password =~ ^[a-f0-9]{64}$ ]]
+    export OWNRMM_MIGRATION_DATABASE_URL="postgres://ownrmm_migration:$password@db/ownrmm"
+    if [[ $1 == migrate ]]; then exec ownrmm-server migrate; fi
+    export OWNRMM_SEALING_KEYS
+    OWNRMM_SEALING_KEYS=$(< /sealing/keys)
+    exec ownrmm-cli "$@"' kit "$@"
+}
+refused_maintenance() {
+  local code=$1 reason=$2 output status
+  shift 2
+  output=$(maintenance "$@" 2>&1) && fail 'maintenance unexpectedly succeeded' || status=$?
+  [[ $status == "$code" && $output == *"$reason"* ]] || fail 'unexpected maintenance refusal'
+  closed
+  offline 'cmp /state/quarantine.json /state/copy; test ! -e /state/migrated'
+}
+offline 'cp /state/quarantine.json /state/copy'
+# A real SQLx failure after connection and SET ROLE, not a rejected login.
+flip_checksum() {
+  database -c 'UPDATE app._sqlx_migrations SET checksum = set_byte(checksum, 0, get_byte(checksum, 0) # 1) WHERE version = 1'
+}
+flip_checksum
+refused_maintenance 1 migrate_failed migrate
+flip_checksum
+maintenance migrate >/dev/null 2>&1
+maintenance sealing verify --min-rows 1 >/dev/null 2>&1
+echo 'PASS failed migration and offline migration with quarantine intact'
+maintenance restore quarantine-db >/dev/null 2>&1
+refused_maintenance 2 'refusing to release' restore release --state-dir /state
+echo 'PASS sanitation and missing withdrawal confirmation keep quarantine armed'

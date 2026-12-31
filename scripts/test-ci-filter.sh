@@ -93,7 +93,7 @@ expect_jobs "a public site edit beside a console edit still starts server tests"
 expect_jobs "a repository script" "false false false false true" scripts/ci-filter.sh
 expect_jobs "the local Windows agent check and lab helper scripts" "false false false false true" scripts/check-windows-agent.sh scripts/lab-windows.sh
 expect_jobs "a deploy script" "false false false false true" deploy/update.sh
-for path in deploy/docker/{compose.yaml,Dockerfile,Dockerfile.dockerignore,Caddyfile,provision.sh,roles.sql,caddy/go.sum,test-edge.mjs,app.sh,doctor.sh,doctor.py,test-signin.mjs,test.override.yaml,start.sh,test-start.sh,test-browser.mjs,native-build.sh,native-init.sh,native-start.sh,native-caddy.service,test-native.sh,proxy-notices.sh,test-marks.sh} \
+for path in deploy/docker/{compose.yaml,Dockerfile,Dockerfile.dockerignore,Caddyfile,provision.sh,roles.sql,restore-prepare.sql,restore-grants.sql,test-restore.sh,caddy/go.sum,test-edge.mjs,app.sh,doctor.sh,doctor.py,test-signin.mjs,test.override.yaml,start.sh,test-start.sh,test-browser.mjs,native-build.sh,native-init.sh,native-start.sh,native-caddy.service,test-native.sh,proxy-notices.sh,test-marks.sh} \
             licenses/docker/{caddy,caddy-ratelimit,postgresql}.txt scripts/test-docker-kit.sh; do
   expect_jobs "the Compose kit starts ops for $path" "false false false false true" "$path"
 done
