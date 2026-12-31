@@ -26,7 +26,7 @@ use ownrmm_proto::uninstall::UNINSTALL_FEATURE;
 use ownrmm_proto::update::UPDATE_FEATURE;
 use serde_json::json;
 
-use super::channel::{TestWsClient, sample_hello};
+use super::channel::{ClientWsEvent, TestWsClient, sample_hello};
 use super::output_stream::step_up;
 use super::signing::{Shop, key, list_file};
 use super::world::{World, actions, detail_of};
@@ -133,6 +133,17 @@ async fn recv(ws: &mut TestWsClient) -> Framed<ServerFrame> {
     tokio::time::timeout(Duration::from_secs(15), ws.recv_server_frame()).await.expect("frame in time")
 }
 
+// The channel finishes the preceding policy.ack transaction before reading the Ping.
+// Require the very next frame to be its Pong so an error or an extra policy.set fails the test.
+async fn wait_for_policy_ack(ws: &mut TestWsClient) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        ws.send_ping(b"policy.ack").await;
+        assert!(matches!(ws.recv().await, ClientWsEvent::Pong(payload) if payload == b"policy.ack"));
+    })
+    .await
+    .expect("Pong after policy.ack");
+}
+
 async fn effective_policy(world: &World, cookie: &str, tenant: &Id, device: &Id) -> DeviceEffectivePolicy {
     let reply =
         world.call("GET", &format!("/api/v1/tenants/{tenant}/devices/{device}/policy"), Some(cookie), None).await;
@@ -212,8 +223,10 @@ fn mt_285_mt_281_mt_282_exceptions_statements_order_repush_and_audit() {
         ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(refuse)).await;
 
         let admin = world.session(&shop.admin).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_policy_ack(&mut ws).await;
         let eff = effective_policy(world, &admin, &shop.tenant, dev0).await;
+        assert_eq!(eff.reported_policy_sha256, None);
+        assert_eq!(eff.policy_refused_sha256, Some(set1.sha256.to_string()));
         assert_eq!(eff.policy_refused_reason, Some(PolicyRefusal::BelowFloor));
         assert_eq!(eff.policy_refused_settings.as_deref(), Some(&["defender.realtime_protection".to_owned()][..]));
         assert_eq!(eff.policy_refused_count, Some(1));
@@ -282,10 +295,15 @@ fn mt_285_mt_281_mt_282_exceptions_statements_order_repush_and_audit() {
         // Accepting clears single-use statement AND refusal state (`MT-281` item 3).
         seq += 1;
         ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set2.sha256))).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_policy_ack(&mut ws).await;
         let eff_after = effective_policy(world, &admin, &shop.tenant, dev0).await;
+        assert_eq!(eff_after.reported_policy_sha256, Some(set2.sha256.to_string()));
+        assert_eq!(eff_after.policy_refused_sha256, None);
         assert_eq!(eff_after.policy_refused_reason, None);
         assert_eq!(eff_after.policy_refused_settings, None);
+        assert_eq!(eff_after.policy_refused_count, None);
+        assert_eq!(eff_after.policy_refused_check, None);
+        assert_eq!(eff_after.policy_refused_detail, None);
 
         // Verify audit entries contain zero setting names/values (`MT-285`).
         let entries = world.tenant_audit(&shop.tenant, &shop.admin).await;

@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track A · Local x64 MSI command (`P4.4d`).**
+
+- Added `install-msi` for an independently authorized LocalSystem job and documented recovery. Keep `0.4.0` unsigned. Preserve signed `0.3.0`, the Datto hold and the block on `P6.4b`.
+- Q-87 review led to four fixes. Compare service, image and waiting-file evidence and hold failed transactions. Preserve input on uncertain exits. Bound rotated log reads. Retain the reservation through result flush.
+- After correcting two disposable database setups (socket URL and overlong database name), PostgreSQL 18.7 workspace tests passed 3,116 with 14 ignored. Formatting, Clippy, workspace rules, four Windows cross-checks, ShellCheck, actionlint, workflow checks and 222 filter cases passed.
+- The Windows development VM listed and passed exactly six focused unit tests. Full Windows tests, §8a and both real jobs remain open. Preserve uncertain objects without independent creation evidence.
+- The new ARM64 diagnostic at `492ab98` found `Restricted`. The earlier failure remains unexplained. Keep the full lifecycle unchanged and await an authorized environment (Q-317).
+
 **2026-12-31 · Track O · Windows lifecycle diagnostics (`P4.4d`).**
 
 - Check effective policy as LocalSystem in the same Windows PowerShell before running the tokenless script. Stop on refusal or uncertainty. Require exit 1, the exact missing `-ServerHost` message and no input or installer state.

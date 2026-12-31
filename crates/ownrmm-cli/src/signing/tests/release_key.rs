@@ -294,6 +294,52 @@ fn up_42_a_signed_list_is_one_that_openssh_accepts_and_no_other() {
 }
 
 #[test]
+fn pk_46_openssh_checks_the_signature_on_all_nine_release_files() {
+    // Same inert contents and list order as scripts/test-compare-release.sh.
+    let names = [
+        "install-agent.ps1",
+        "make-transform.ps1",
+        "Msi.cs",
+        "ownrmm-agent-x64.msi",
+        "ownrmm-agent.exe",
+        "ownrmm-agent.THIRD-PARTY-NOTICES.txt",
+        "ownrmm-cli.exe",
+        "ownrmm-cli.THIRD-PARTY-NOTICES.txt",
+        "write-input.ps1",
+    ];
+    let (folder, keys, _) = with_key(b"");
+    let mut expected = String::from("# OwnRMM 1.4.0\n");
+    let paths = names.map(|name| {
+        let path = folder.0.join(name);
+        let contents = format!("what the source gives for {name}\n");
+        fs::write(&path, &contents).expect("an inert file");
+        expected.push_str(&format!("{}  {name}\n", Sha256Hex::of(contents.as_bytes())));
+        path
+    });
+    let mut arguments = vec!["release", "sign-files", keys.to_str().expect("a key folder")];
+    arguments.extend(paths.iter().rev().map(|path| path.to_str().expect("a path")));
+    let command = Command::read(&arguments).expect("release sign-files");
+    let mut screen = Scripted::new([Does::Types("1.4.0"), Does::Hides(PASSPHRASE)]);
+    carry_out(&mut screen, &AROUND, &folder.home(), &command).expect("signed");
+    let list = fs::read_to_string(folder.0.join("SHA256SUMS")).expect("a list");
+    assert_eq!(list, expected);
+    // shasum -a 256 of the offline comparison fixture's list.
+    assert!(screen.text().contains("6aa2bd70fed706b482a84e412cd8caefd54c18074a5e2dade45b9d328347bb04"));
+
+    let signer = signer_line(&key(KeyFamily::Release, 1).public_key());
+    assert!(openssh_says(&folder.0, &signer));
+
+    // The signature is last in the SSH blob. Change one base64 character before any padding.
+    let path = folder.0.join("SHA256SUMS.sig");
+    let mut signature = fs::read(&path).expect("a signature");
+    let end = signature.strip_suffix(b"\n-----END SSH SIGNATURE-----\n").expect("the footer").len();
+    let byte = signature[..end].iter_mut().rev().filter(|b| b.is_ascii_alphanumeric()).nth(3).expect("signature data");
+    *byte = if *byte == b'A' { b'B' } else { b'A' };
+    fs::write(path, signature).expect("a changed signature");
+    assert!(!openssh_says(&folder.0, &signer), "a changed signature on the original list");
+}
+
+#[test]
 fn up_42_nothing_is_listed_that_is_for_a_lab_or_lies_elsewhere_or_has_an_odd_name() {
     let (folder, keys, path) = with_key(&program([0x64, 0x86]));
     let refused = |paths: &[PathBuf], words: &str| {
