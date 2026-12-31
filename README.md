@@ -142,7 +142,8 @@ machines.
   verified an upgrade and a fresh restore with synthetic data and simulated peers.
   The [shared restore drill](docs/restore-drill.md#synthetic-permission-regression-p53d)
   matched source permissions on disposable PostgreSQL 18 with synthetic data.
-  Independent validation remains open.
+  An independent local check confirmed that both documented restore paths
+  reject a missing grant on future sequences even when the inventories match.
   No release image has been published.
 
 ### Still to build for 1.0
@@ -157,9 +158,8 @@ machines.
 - **Complete signed self-update lab rollouts and remaining 1.0 proofs.** Live
   signed upgrade/rollback proofs on Windows lab VMs, RustDesk launch UI lab
   verification, and backup monitoring UI.
-- **Ship it.** Independently validate the kit and shared recovery procedures,
-  finish the public documentation and kit re-audit, and complete the 30–60 day
-  shadow run.
+- **Ship it.** Finish the public documentation, re-audit Phase 5 and complete
+  the 30–60 day shadow run.
 
 ## Platforms
 
@@ -273,7 +273,7 @@ why containment, Windows hardening and patch evidence come first.
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Done: Defender policy, compliance, metrics, monitors, incidents, alert delivery, uninstall reporting, remote-access detection, and scheduled and triggered scripts |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Started: the agent scans and reports, and operators set rings and maintenance windows and approve, hold or decline updates in the console. Nothing installs yet |
 | 4 | Containment: the installer, updates signed offline, signed scripts and the protection floor. Beside it, the interactive shell, RustDesk and backup monitoring | Core containment proven on Windows 10, 11, and Server 2019: signed scripts by default, target-PC verification, the protection floor, and the 64-attack hostile-server proof all passed ([proof](docs/hostile-server-proof.md)). The MSI installer and production release signing keys are in place; live signed self-update rollouts, RustDesk lab launch, backup UI, and a few pre-1.0 Windows proofs remain |
-| 5 | The public kit: the Docker Compose kit and the documentation site | In progress. The [self-hosting guide](docs/self-hosting.md) covers both timed local installations. The Compose upgrade and recovery rehearsal passed. The [shared recovery checks](docs/restore-drill.md#synthetic-permission-regression-p53d) passed on synthetic data. Independent validation, the documentation site and the Phase 5 re-audit remain. |
+| 5 | The public kit: the Docker Compose kit and the documentation site | In progress. The [self-hosting guide](docs/self-hosting.md) covers both timed local installations. The Compose upgrade and recovery rehearsal passed. The kit and [shared recovery procedures](docs/restore-drill.md#synthetic-permission-regression-p53d) passed independent local checks on synthetic data. The documentation site and Phase 5 re-audit remain. |
 | 6 | Proof: a hostile server, 500 simulated agents, a security audit, and a 30 to 60 day run beside the tools it replaces, then `v1.0.0` | In progress: the 500-agent load and resilience proof (`P6.1`, [load test](docs/load-test.md)), internal security audit (`P6.2`, [security audit](docs/security-review.md); no independent third-party review), and backups, off-host restore drill, observability, and incident runbook (`P6.3`) are complete. The 30 to 60 day shadow run beside Datto RMM (`P6.4`) and `v1.0.0` (`P6.5`) remain |
 | After 1.0 | [The road to 2.0](#after-10-the-road-to-20), six `1.x` releases | After `v1.0.0` |
 
