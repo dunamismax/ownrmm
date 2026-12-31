@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Tracks W and O · Published the five guides (`P5.5a`).**
+
+- Both mirrors and CI run `52995638960` matched the independently reviewed `5d66f7e`. The isolated host build and candidate checks passed. The locked switch left the server, console and CLI at `092f3d9` and required no proxy reload.
+- All 24 public files matched the protected manifest. Local and external HTTPS probes passed. Chromium verified seven pages, 91 headings, 32 code blocks, 98 internal destinations and both synthetic captions. All 30 requests stayed on the site with no scripts, tracking or errors.
+- The journal and preservation checks passed. Removed only the completed builder workspace. Keep the protected evidence and immutable release.
+- Next is the separate `P5.5` evaluation through public links. Scheduled `Q-313`/`Q-314` retrieval verification and the `P6.5b` re-audit and release-candidate proof remain open.
+
 **2026-12-31 · Tracks O, P and W · Isolated the `P5.5a1` public site deployment.**
 
 - A plain Git export reproduced the old helper's checkout dependency. Split the helper work from live verification to isolate preparation and activate one protected candidate with independently reviewed controls.
