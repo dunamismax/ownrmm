@@ -142,7 +142,7 @@ actionlint
 ./scripts/test-check-ownrmm-health.sh              # external service health probe and DOWN/RECOVERED alerts (MT-318, P6.3b)
 ./scripts/test-docker-kit.sh --check              # Compose pins, notices, isolation, doctor and launcher refusals (P5.3a–c)
 ./scripts/test-docker-kit.sh --stack              # disposable loopback Compose project and grant checks, sole heavy run (P5.3)
-./scripts/test-restore-drill.sh                    # isolated off-host restore drill offline checks + PG 18 drill (MT-320..MT-323, P6.3c)
+./scripts/test-restore-drill.sh                    # offline checks + PG 18 drill (MT-320..MT-323.5). Artifact drills require --source-grants from protected backup evidence.
 ./scripts/agent-trusts-no-dev-key.sh --self-test   # an agent that ships must not trust the development release key
 ./scripts/check-binary-hygiene.sh --self-test      # scans release binaries for tokens, keys, dev keys, dev-ca (TM-1, SR-001)
 git diff --name-only origin/main | ./scripts/ci-filter.sh

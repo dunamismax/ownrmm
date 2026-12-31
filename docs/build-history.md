@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Tracks O and S · Completed `P5.3b · Bootstrap and diagnose` on the `f306147` source baseline.**
+
+- Added [two doctor modes](docker-kit.md). Before HTTPS, check the port, both names, Caddy configuration and stored certificates. First issuance is pending on fresh storage. After startup, verify both TLS 1.3 origins and their distinct backend responses.
+- Both modes check migration versions, the PostgreSQL clock against the host, a fresh web login and the one-shot sealing verifier. Checks preserved the startup marker, watermark, quarantine and key bytes. The clock comparison cannot detect a shared time error.
+- The one-time credentials went from the CLI straight to a disposable client. Repeat bootstrap left the account and factors unchanged. Password alone failed, password plus TOTP opened a session and passkey options required user verification. The server limited attempt 11 and Caddy limited request 61.
+- The ops gate passed with 51 workflow cases, 194 filter cases and 50 local stack checks. Next is `P5.3c` under `Q-312`. Public certificates and Windows Hello were outside this proof. `P5.3` still needs isolated recovery and `P6.5b` re-audits the kit.
+
 **2026-12-31 · Track O · Completed `P5.3a · Package the stack` on the `58dac86` source baseline.**
 
 - Added the [local Compose package](docker-kit.md), [numbered rules and Q-87 corrections](spec/docker-kit.md) and [license notices](../licenses/docker/manifest.md). Only Caddy publishes TCP 443. Both server listeners stay on loopback in the shared namespace.

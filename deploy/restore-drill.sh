@@ -10,7 +10,7 @@
 # Modes:
 #   1. Artifact drill (verifies an actual custom-format backup dump + off-host anchor + sealing keys):
 #        deploy/restore-drill.sh \
-#          --dump <FILE> \
+#          --dump <FILE> --source-grants <FILE> \
 #          --anchor <FILE> \
 #          --sealing-keys-file <FILE> \
 #          [--max-anchor-age-secs <1..=31536000>] \
@@ -33,12 +33,17 @@
 #   3. Standalone RPO comparison helper (offline, compares backup anchor vs reference anchor):
 #        deploy/restore-drill.sh --rpo-only --anchor <FILE> --reference-anchor <FILE>
 set -euo pipefail
+umask 077
+# Do not let inherited libpq routing override the private Unix socket.
+unset DATABASE_URL PGHOSTADDR PGSERVICE PGSERVICEFILE PGOPTIONS PGDATABASE PGHOST PGPORT PGUSER PGPASSWORD
+unset OWNRMM_METRICS_LISTEN
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 MODE="artifact"
 RUN_NEGATIVE_CHECKS=false
 DUMP_FILE=""
+SOURCE_GRANTS=""
 ANCHOR_FILE=""
 SEALING_KEYS_FILE=""
 MAX_ANCHOR_AGE_SECS="129600"
@@ -70,7 +75,7 @@ usage_err() {
 usage() {
   cat >&2 << 'EOF'
 usage:
-  deploy/restore-drill.sh --dump <FILE> --anchor <FILE> --sealing-keys-file <FILE>
+  deploy/restore-drill.sh --dump <FILE> --source-grants <FILE> --anchor <FILE> --sealing-keys-file <FILE>
     [--max-anchor-age-secs <1..=31536000>] [--min-sealed-rows <N>] [--check-perms]
     [--check-separation-marker-file <FILE>]
     [--synthetic-sealed-check <table.column>:<uuid> --synthetic-expected-sha256-file <FILE>]
@@ -243,6 +248,12 @@ while [[ $# -gt 0 ]]; do
       RUN_NEGATIVE_CHECKS=true
       shift
       ;;
+    --source-grants)
+      [[ $# -ge 2 && -n "$2" ]] || usage
+      [[ -z "$SOURCE_GRANTS" ]] || usage_err "repeated --source-grants"
+      SOURCE_GRANTS="$2"
+      shift 2
+      ;;
     --dump)
       [[ $# -ge 2 ]] || usage
       [[ -z "$DUMP_FILE" ]] || usage_err "repeated --dump"
@@ -334,6 +345,9 @@ if [[ -n "$SYNTHETIC_CHECK" && -z "$SYNTHETIC_SHA_FILE" ]] || [[ -z "$SYNTHETIC_
   usage_err "--synthetic-sealed-check and --synthetic-expected-sha256-file must be provided together"
 fi
 
+if [[ "$MODE" != artifact && -n "$SOURCE_GRANTS" ]]; then
+  usage_err "--source-grants is valid only for an artifact drill"
+fi
 if [[ "$MODE" == "rpo-only" ]]; then
   [[ -n "$ANCHOR_FILE" && -n "$REFERENCE_ANCHOR" ]] || usage_err "--rpo-only requires --anchor and --reference-anchor"
   [[ ! -L "$ANCHOR_FILE" && -f "$ANCHOR_FILE" ]] || usage_err "anchor file is missing or not a regular file"
@@ -349,6 +363,8 @@ if [[ "$MODE" == "self-contained" ]]; then
 else
   [[ -n "$DUMP_FILE" && -n "$ANCHOR_FILE" && -n "$SEALING_KEYS_FILE" ]] \
     || usage_err "artifact drill requires --dump, --anchor, and --sealing-keys-file"
+  [[ "$SOURCE_GRANTS" != - && -f "$SOURCE_GRANTS" && ! -L "$SOURCE_GRANTS" && -s "$SOURCE_GRANTS" ]] \
+    || usage_err "--source-grants requires a nonempty regular non-symlink source inventory"
   [[ "$RUN_NEGATIVE_CHECKS" == false ]] || usage_err "--run-negative-checks is valid only with --self-contained"
   [[ ! -L "$DUMP_FILE" && -f "$DUMP_FILE" ]] || usage_err "dump file must be a regular non-symlink file: $DUMP_FILE"
   [[ ! -L "$ANCHOR_FILE" && -f "$ANCHOR_FILE" ]] || usage_err "anchor file must be a regular non-symlink file: $ANCHOR_FILE"
@@ -361,13 +377,13 @@ else
   load_sealing_keys_file "$SEALING_KEYS_FILE"
   # Validate custom-format archive header BEFORE touching PostgreSQL (`MT-323.2`).
   command -v pg_restore > /dev/null || die "required tool not found on PATH: pg_restore"
-  if ! pg_restore --list "$DUMP_FILE" > /dev/null 2>&1; then
+  if ! pg_restore --format=custom --list -- "$DUMP_FILE" > /dev/null 2>&1; then
     die "dump file is not a valid PostgreSQL custom-format archive (plain SQL dumps are refused): $DUMP_FILE"
   fi
 fi
 
 # Verify required tools before allocating scratch clusters.
-for tool in initdb pg_ctl psql pg_dump pg_restore openssl curl python3; do
+for tool in initdb pg_ctl psql pg_dump pg_restore openssl curl python3 cmp; do
   command -v "$tool" > /dev/null || die "required tool not found on PATH: $tool"
 done
 
@@ -494,6 +510,8 @@ HBA
 listen_addresses = ''
 unix_socket_directories = '$sock_dir'
 unix_socket_permissions = 0700
+max_connections = 500
+log_min_error_statement = panic
 port = $port
 EOF
 
@@ -517,16 +535,47 @@ pg_socket_url() {
 
 provision_ownrmm_db() {
   local sock_dir="$1" port="$2" super_pass="$3" web_pass="$4" mig_pass="$5"
-  sed \
-    -e "s/{db}/ownrmm/g" \
-    -e "s/{web_password}/$web_pass/g" \
-    -e "s/{migration_password}/$mig_pass/g" \
-    "$ROOT/crates/ownrmm-db/provision/cluster.sql" \
+  # Feed passwords to psql over stdin. Disable startup files for fixture provisioning.
+  WEB="$web_pass" MIG="$mig_pass" python3 - "$ROOT/crates/ownrmm-db/provision/cluster.sql" <<'PYSQL' \
     | PGHOST="$sock_dir" PGPORT="$port" PGUSER=postgres PGPASSWORD="$super_pass" \
-      psql -d postgres -v ON_ERROR_STOP=1 -q
+      psql -Xqw -d postgres -v ON_ERROR_STOP=1 > /dev/null 2>&1 || die "scratch role provisioning failed"
+import os, pathlib, sys
+print(pathlib.Path(sys.argv[1]).read_text().replace("{db}", "ownrmm")
+      .replace("{web_password}", os.environ["WEB"]).replace("{migration_password}", os.environ["MIG"]))
+PYSQL
   sed -e "s/{db}/ownrmm/g" "$ROOT/crates/ownrmm-db/provision/database.sql" \
     | PGHOST="$sock_dir" PGPORT="$port" PGUSER=postgres PGPASSWORD="$super_pass" \
-      psql -d ownrmm -v ON_ERROR_STOP=1 -q
+      psql -Xqw -d ownrmm -v ON_ERROR_STOP=1
+}
+
+# MT-323.5. These functions receive a scratch socket and credentials via PG*.
+read_grants() {
+  psql -XqAtw -d ownrmm -v ON_ERROR_STOP=1 < "$ROOT/deploy/docker/restore-grants.sql" > "$1" \
+    || die "permission inventory failed"
+  [[ -s "$1" ]] || die "empty permission inventory"
+}
+
+compare_grants() {
+  read_grants "$WORK/observed.grants"
+  cmp -s -- "$SOURCE_GRANTS" "$WORK/observed.grants" || die "source permission inventory mismatch"
+}
+
+load_archive() {
+  pg_restore --schema=app --no-owner --role=ownrmm_owner --no-comments --exit-on-error \
+    --single-transaction --format=custom --no-password -d ownrmm -- "$1" > /dev/null 2>&1 \
+    || die "custom archive restore failed"
+}
+
+restore_verified() {
+  local archive="$1" state="$2" kind="$3"
+  [[ -s "$state/quarantine.json" ]] || die "missing restore quarantine"
+  [[ -s "$ROOT/deploy/docker/restore-prepare.sql" && -s "$ROOT/deploy/restore-probe.sql" ]] \
+    || die "missing restore checks"
+  psql -Xqw -d ownrmm -v ON_ERROR_STOP=1 < "$ROOT/deploy/docker/restore-prepare.sql"
+  load_archive "$archive"
+  compare_grants
+  psql -Xqw -d ownrmm -v ON_ERROR_STOP=1 < "$ROOT/deploy/restore-probe.sql"
+  echo "ok: $kind permissions match ($(awk 'END {print NR}' "$WORK/observed.grants") entries), fresh grants verified"
 }
 
 # Passes proxy header via a mode-0600 temp curl config file so neither secret enters argv
@@ -539,8 +588,13 @@ curl_with_proxy_mark() {
   escaped="${escaped//\"/\\\"}"
   cfg="$(umask 077 && mktemp "$WORK/curl-hdr.XXXXXX")"
   printf 'header = "x-ownrmm-proxy: %s"\nheader = "x-ownrmm-client-address: 127.0.0.1"\n' "$escaped" > "$cfg"
+  if [[ "$1" == --session ]]; then
+    [[ "$SESSION_COOKIE" =~ ^__Host-ownrmm_session=[0-9A-Za-z._=-]+$ ]] || die "invalid session cookie"
+    printf 'header = "cookie: %s"\n' "$SESSION_COOKIE" >> "$cfg"
+    shift
+  fi
   set +e
-  curl --config "$cfg" "$@"
+  curl -q --noproxy '*' --max-time 30 --config "$cfg" "$@"
   rc=$?
   set -e
   rm -f "$cfg"
@@ -569,6 +623,37 @@ stop_pid() {
   fi
 }
 
+# TM-53. Bound startup even if a regression leaves the server listening.
+# Only synthetic fixtures test active mode or use the advanced source watermark.
+require_quarantine() {
+  local state="$1" mode="$2" log="$WORK/blocked-start.log" rc=0
+  local -a command=("$SERVER_BIN" serve)
+  if [[ "$mode" == candidate ]]; then
+    command+=(--candidate)
+  elif [[ "$MODE" != self-contained ]]; then
+    die "active check requires synthetic data"
+  fi
+  OWNRMM_DATABASE_URL="$web_url" \
+    OWNRMM_AGENT_LISTEN="127.0.0.1:$agent_port" \
+    OWNRMM_OPERATOR_LISTEN="127.0.0.1:$op_port" \
+    OWNRMM_AGENT_PROXY_SECRET="$agent_mark" \
+    OWNRMM_OPERATOR_PROXY_SECRET="$op_mark" \
+    OWNRMM_OPERATOR_ORIGIN="https://drill.invalid" \
+    OWNRMM_AGENT_ORIGIN="agent.drill.invalid" \
+    OWNRMM_SEALING_KEYS="$keys_value" \
+    OWNRMM_STATE_DIR="$state" \
+    python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=30).returncode)' \
+      "${command[@]}" 2> "$log" || rc=$?
+  if [[ "$rc" != 3 || ! -s "$state/quarantine.json" ]] || grep -q '"event":"listening"' "$log"; then
+    die "expected exit 3 with quarantine latched and neither listener bound"
+  fi
+  if [[ "$mode" == rewind ]]; then
+    grep -q '"event":"quarantine_entered"' "$log" || die "rewind did not latch"
+    grep -q '"reason":"database_rewind"' "$log" || die "missing rewind reason"
+    echo "ok: automatic rewind refused"
+  fi
+}
+
 # Runs the isolated artifact restore drill (`MT-323.2`) into a fresh scratch PostgreSQL 18 cluster.
 # Sets DRILL_SCRATCH_PG_SOCK, DRILL_SCRATCH_PG_PORT, DRILL_SCRATCH_PG_SUPER_PASS,
 # DRILL_WEB_URL, DRILL_STATE_DIR, and timing globals.
@@ -580,7 +665,7 @@ run_artifact_drill() {
   local sep_marker="$5"
   local synth_check="$6"
   local synth_sha="$7"
-  local ref_anchor="$8"
+  local ref_anchor="$8" kind="${9:-artifact}"
 
   local drill_start_ms phase_start_ms
   drill_start_ms="$(now_mono_ms)"
@@ -635,40 +720,28 @@ run_artifact_drill() {
   mkdir -p "$state_dir"
   chmod 0700 "$state_dir"
 
-  step "Artifact drill: restore schema app from custom archive as non-superuser ownrmm_migration"
+  step "Artifact drill: arm quarantine before preparing the fresh app schema"
+  "$CLI_BIN" restore arm-quarantine --state-dir "$state_dir"
   phase_start_ms="$(now_mono_ms)"
-  # provision_ownrmm_db already created empty schema `app` owned by ownrmm_owner with exact grants;
-  # `pg_restore --schema=app --no-owner --role=ownrmm_owner` restores strictly as non-superuser
-  # `ownrmm_migration` (`SR-038`, `TM-34`, `TM-53`), skipping `CREATE DATABASE`/`CREATE SCHEMA`
-  # so both `ownrmm-cli backup snapshot` and `ubuntu-vm-backup` (`--create`) dumps restore cleanly.
   PGHOST="$sock_dir" PGPORT="$pg_port" PGUSER=ownrmm_migration PGPASSWORD="$mig_pass" \
-    pg_restore --schema=app --no-owner --role=ownrmm_owner --no-comments --exit-on-error -d ownrmm "$dump_path"
+    restore_verified "$dump_path" "$state_dir" "$kind"
   local rto_pg_restore_ms="$(($(now_mono_ms) - phase_start_ms))"
 
-  step "Artifact drill: arm TM-53 quarantine and prove server refuses to bind listeners"
-  "$CLI_BIN" restore arm-quarantine --state-dir "$state_dir"
-  local agent_port op_port agent_mark op_mark q_exit
+  step "Artifact drill: prove the quarantined server refuses to bind listeners"
+  local agent_port op_port agent_mark op_mark
   agent_port="$(free_port)"
   op_port="$(free_port)"
   agent_mark="drill-agent-mark-$(openssl rand -hex 16)"
   op_mark="drill-op-mark-$(openssl rand -hex 16)"
 
-  set +e
-  OWNRMM_DATABASE_URL="$web_url" \
-    OWNRMM_AGENT_LISTEN="127.0.0.1:$agent_port" \
-    OWNRMM_OPERATOR_LISTEN="127.0.0.1:$op_port" \
-    OWNRMM_AGENT_PROXY_SECRET="$agent_mark" \
-    OWNRMM_OPERATOR_PROXY_SECRET="$op_mark" \
-    OWNRMM_OPERATOR_ORIGIN="https://drill.invalid" \
-    OWNRMM_AGENT_ORIGIN="agent.drill.invalid" \
-    OWNRMM_SEALING_KEYS="$keys_value" \
-    OWNRMM_STATE_DIR="$state_dir" \
-    "$SERVER_BIN" serve --candidate 2> "$WORK/restore-quarantined.log"
-  q_exit=$?
-  set -e
-  [[ "$q_exit" == "3" ]] || die "expected exit 3 while quarantined, got $q_exit"
-  ! grep -q '"event":"listening"' "$WORK/restore-quarantined.log" || die "server bound a listener during quarantine!"
+  require_quarantine "$state_dir" candidate
   echo "ok: TM-53 quarantine exited 3 with both listeners closed and zero outbound work"
+  if [[ "$MODE" == self-contained ]]; then
+    require_quarantine "$state_dir" active
+    [[ -s "$SRC_STATE_DIR/audit-watermark.json" && ! -e "$SRC_STATE_DIR/quarantine.json" ]] \
+      || die "expected unlatched source watermark"
+    require_quarantine "$SRC_STATE_DIR" rewind
+  fi
 
   step "Artifact drill: verify all audit chains against off-host anchor (Exact + freshness)"
   phase_start_ms="$(now_mono_ms)"
@@ -686,9 +759,23 @@ run_artifact_drill() {
     "$CLI_BIN" "${seal_args[@]}"
   local rto_sealing_verify_ms="$(($(now_mono_ms) - phase_start_ms))"
 
+  if [[ "$MODE" == self-contained ]]; then
+    local blocked=0
+    OWNRMM_MIGRATION_DATABASE_URL="$mig_url" OWNRMM_SEALING_KEYS="$keys_value" \
+      "$CLI_BIN" restore release --state-dir "$state_dir" --anchor "$anchor_path" \
+      --max-anchor-age-secs "$MAX_ANCHOR_AGE_SECS" --confirm-withdrawals-reconciled \
+      > "$WORK/early.log" 2>&1 || blocked=$?
+    if [[ "$blocked" != 1 || ! -s "$state_dir/quarantine.json" ]] || ! grep -q 'unfinished_jobs=' "$WORK/early.log"; then
+      die "premature release was not blocked by unfinished work"
+    fi
+  fi
+
   step "Artifact drill: sanitize restored DB (restore quarantine-db)"
   phase_start_ms="$(now_mono_ms)"
   OWNRMM_MIGRATION_DATABASE_URL="$mig_url" "$CLI_BIN" restore quarantine-db
+  if [[ "$MODE" == self-contained ]]; then
+    OWNRMM_MIGRATION_DATABASE_URL="$mig_url" "$CLI_BIN" restore revoke-device "$TENANT_A" "$DEVICE_ID" > /dev/null
+  fi
   local rto_quarantine_db_ms="$(($(now_mono_ms) - phase_start_ms))"
 
   step "Artifact drill: release TM-53 quarantine (PrefixExtension + freshness + §6 item 12 checklist)"
@@ -754,6 +841,7 @@ rpo_anchor_age_secs=$anchor_age_secs
 rpo_time_secs=$rpo_time_secs
 rpo_entries_lost=$rpo_entries_lost
 rpo_tenants_missing_from_backup=$rpo_tenants_missing
+permission_entries=$(awk 'END {print NR}' "$WORK/observed.grants")
 rto_cluster_ms=$rto_cluster_ms
 rto_pg_restore_ms=$rto_pg_restore_ms
 rto_audit_verify_ms=$rto_audit_verify_ms
@@ -830,19 +918,23 @@ SRC_AGENT_PORT="$(free_port)"
 SRC_OP_PORT="$(free_port)"
 SRC_AGENT_MARK="src-agent-mark-$(openssl rand -hex 16)"
 SRC_OP_MARK="src-op-mark-$(openssl rand -hex 16)"
-OWNRMM_DATABASE_URL="$SRC_WEB_URL" \
-  OWNRMM_AGENT_LISTEN="127.0.0.1:$SRC_AGENT_PORT" \
-  OWNRMM_OPERATOR_LISTEN="127.0.0.1:$SRC_OP_PORT" \
-  OWNRMM_AGENT_PROXY_SECRET="$SRC_AGENT_MARK" \
-  OWNRMM_OPERATOR_PROXY_SECRET="$SRC_OP_MARK" \
-  OWNRMM_OPERATOR_ORIGIN="https://drill.invalid" \
-  OWNRMM_AGENT_ORIGIN="agent.drill.invalid" \
-  OWNRMM_SEALING_KEYS="1:$SEALING_HEX" \
-  OWNRMM_STATE_DIR="$SRC_STATE_DIR" \
-  "$SERVER_BIN" serve 2> "$WORK/src-server.log" &
-SRC_PID=$!
-CHILD_PIDS+=("$SRC_PID")
-wait_for_healthz "$SRC_OP_PORT" "$SRC_OP_MARK" "$WORK/src-healthz.json"
+command -v tar > /dev/null || die "synthetic fixture requires tar"
+start_source_server() {
+  OWNRMM_DATABASE_URL="$SRC_WEB_URL" \
+    OWNRMM_AGENT_LISTEN="127.0.0.1:$SRC_AGENT_PORT" \
+    OWNRMM_OPERATOR_LISTEN="127.0.0.1:$SRC_OP_PORT" \
+    OWNRMM_AGENT_PROXY_SECRET="$SRC_AGENT_MARK" \
+    OWNRMM_OPERATOR_PROXY_SECRET="$SRC_OP_MARK" \
+    OWNRMM_OPERATOR_ORIGIN="https://drill.invalid" \
+    OWNRMM_AGENT_ORIGIN="agent.drill.invalid" \
+    OWNRMM_SEALING_KEYS="1:$SEALING_HEX" \
+    OWNRMM_STATE_DIR="$SRC_STATE_DIR" \
+    "$SERVER_BIN" serve 2> "$WORK/src-server.log" &
+  SRC_PID=$!
+  CHILD_PIDS+=("$SRC_PID")
+  wait_for_healthz "$SRC_OP_PORT" "$SRC_OP_MARK" "$WORK/src-healthz.json"
+}
+start_source_server
 
 # Sign in via stdin payload (`--data-binary @-`) so password never appears on argv.
 TOTP_CODE="$(printf '%s' "$ADMIN_TOTP_SEED" | totp_now)"
@@ -857,9 +949,8 @@ SESSION_COOKIE="$(awk 'tolower($1)=="set-cookie:" {sub(/\r$/,""); sub(/^[^:]+:[[
 
 api_post() {
   local path="$1"
-  curl_with_proxy_mark "$SRC_OP_MARK" -fsS \
+  curl_with_proxy_mark "$SRC_OP_MARK" --session -fsS \
     -H "origin: https://drill.invalid" \
-    -H "cookie: $SESSION_COOKIE" \
     -H "content-type: application/json" \
     --data-binary @- \
     "http://127.0.0.1:$SRC_OP_PORT$path"
@@ -869,16 +960,19 @@ TENANT_A="$(printf '{"name":"Drill Clinic A","signed_script_mode":false}' | api_
 TENANT_B="$(printf '{"name":"Drill Clinic B"}' | api_post "/api/v1/tenants" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
 SITE_A="$(printf '{"name":"Main Site"}' | api_post "/api/v1/tenants/$TENANT_A/sites" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
 
+printf '{"site_id":"%s","lifetime_s":null,"max_uses":1}' "$SITE_A" \
+  | api_post "/api/v1/tenants/$TENANT_A/enrollment-tokens" > /dev/null
+
 DEVICE_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 DEV_KEY_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 DEV_PUB_HEX="$(openssl rand -hex 32)"
 PGHOST="$SRC_PG_SOCK" PGPORT="$SRC_PG_PORT" PGUSER=postgres PGPASSWORD="$SRC_SUPER_PASS" \
-  psql -d ownrmm -v ON_ERROR_STOP=1 -q -c "
+  psql -Xqw -d ownrmm -v ON_ERROR_STOP=1 <<SQL
   INSERT INTO app.devices (id, tenant_id, site_id, enrolled_at, hostname, os_family, arch, agent_version)
   VALUES ('$DEVICE_ID', '$TENANT_A', '$SITE_A', now(), 'drill-pc-01', 'windows', 'x86_64', '0.1.0');
   INSERT INTO app.device_keys (id, tenant_id, device_id, public_key, created_at)
   VALUES ('$DEV_KEY_ID', '$TENANT_A', '$DEVICE_ID', decode('$DEV_PUB_HEX', 'hex'), now());
-"
+SQL
 
 REQ_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 JOB_ID="$(printf '{"request_id":"%s","device_ids":["%s"],"interpreter":"powershell","body":"Write-Output drill","args":[],"env":{"DRILL_SECRET":"synthetic-job-secret"},"secret_env":["DRILL_SECRET"],"stdin":null,"timeout_s":60,"output_cap_bytes":4096,"expires_in_s":null}' "$REQ_ID" "$DEVICE_ID" \
@@ -886,12 +980,6 @@ JOB_ID="$(printf '{"request_id":"%s","device_ids":["%s"],"interpreter":"powershe
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["jobs"][0]["id"])')"
 
 # Seed a disabled synthetic alert route with a known canonical sealed JSON payload (`MT-321`, `MT-323.3`).
-# Note: `alert_routes` API validates URLs against AL-23 (public domain), so insert directly via scratch DB
-# using RFC 2606 `.invalid` + `enabled = false` and exact `ownrmm_db::credentials` sealing? Better: create
-# via the real operator API with `enabled: false` and a syntactically valid `https://example.invalid`? Wait:
-# `example.invalid` fails DNS only on test-send, NOT on CRUD create! Let's check: `enabled: false` +
-# `https://drill.example.com/webhook` is NEVER dialed because `enabled: false` AND drill runs `--candidate`!
-# Even safer: use RFC 2606 `https://drill.example/webhook` (reserved IANA TLD `.example`, non-routable) with `enabled: false`!
 SYNTH_SECRET="synthetic-drill-value-$(openssl rand -hex 16)"
 SYNTH_CANONICAL_JSON="$(printf '{"signing_secret":"%s"}' "$SYNTH_SECRET")"
 SYNTH_SHA_FILE="$WORK/synthetic-expected.sha256"
@@ -905,15 +993,28 @@ SYNTH_ROUTE_ID="$(S="$SYNTH_SECRET" python3 -c 'import json,os; print(json.dumps
 [[ -n "$SYNTH_ROUTE_ID" ]] || die "failed to create synthetic alert route"
 
 step "Self-contained drill: capture synchronized backup snapshot + ubuntu-vm-backup --create custom dump"
+stop_pid "$SRC_PID"
+SOURCE_COMPRESSION="$(PGHOST="$SRC_PG_SOCK" PGPORT="$SRC_PG_PORT" PGUSER=ownrmm_migration PGPASSWORD="$SRC_MIG_PASS" \
+  psql -XqAtw -d ownrmm -v ON_ERROR_STOP=1 -c "SET ROLE ownrmm_owner;
+    SELECT attcompression FROM pg_attribute WHERE attrelid='app.compiled_policies'::regclass AND attname='document'")"
+[[ "$SOURCE_COMPRESSION" == l || -z "$SOURCE_COMPRESSION" ]] || die "unexpected source compression"
+SOURCE_GRANTS="$WORK/source.grants"
+PGHOST="$SRC_PG_SOCK" PGPORT="$SRC_PG_PORT" PGUSER=ownrmm_migration PGPASSWORD="$SRC_MIG_PASS" \
+  read_grants "$SOURCE_GRANTS"
 SRC_DUMP="$BACKUP_DIR/ownrmm.dump"
 SRC_ANCHOR="$WORK/offhost-anchor.json"
 OWNRMM_MIGRATION_DATABASE_URL="$SRC_MIG_URL" "$CLI_BIN" backup snapshot "$SRC_DUMP" "$SRC_ANCHOR"
+
+mkdir "$WORK/config"
+printf '%s\n' 'OWNRMM_AGENT_ORIGIN=agent.drill.invalid' 'OWNRMM_OPERATOR_ORIGIN=https://drill.invalid' > "$WORK/config/server.env"
+tar -czf "$BACKUP_DIR/config.tar.gz" -C "$WORK" config
 
 # Also prove Q-48 separation against the synthetic plaintext secret (neither key nor plaintext is in dump).
 "$ROOT/deploy/check-backup-separation.sh" \
   --key-path "$KEY_FILE" \
   --check-perms \
   --archive "$SRC_DUMP" \
+  --archive "$BACKUP_DIR/config.tar.gz" \
   --marker-file "$KEY_MARKER_FILE"
 "$ROOT/deploy/check-backup-separation.sh" \
   --key-path "$KEY_FILE" \
@@ -926,10 +1027,19 @@ UVB_DUMP="$BACKUP_DIR/ownrmm-uvb-create.dump"
 PGHOST="$SRC_PG_SOCK" PGPORT="$SRC_PG_PORT" PGUSER=ownrmm_migration PGPASSWORD="$SRC_MIG_PASS" \
   pg_dump --format=custom --create --role=ownrmm_owner --dbname=ownrmm > "$UVB_DUMP"
 
+PORTABLE_DUMP="$BACKUP_DIR/portable.dump"
+PGHOST="$SRC_PG_SOCK" PGPORT="$SRC_PG_PORT" PGUSER=ownrmm_migration PGPASSWORD="$SRC_MIG_PASS" \
+  pg_dump --format=custom --create --no-toast-compression --role=ownrmm_owner --dbname=ownrmm > "$PORTABLE_DUMP"
+PGHOST="$SRC_PG_SOCK" PGPORT="$SRC_PG_PORT" PGUSER=ownrmm_migration PGPASSWORD="$SRC_MIG_PASS" \
+  compare_grants
+
+start_source_server
 step "Self-contained drill: advance source DB after backup to create measurable RPO"
 sleep 1
 TENANT_POST="$(printf '{"name":"Post Backup Clinic C"}' | api_post "/api/v1/tenants" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
 [[ -n "$TENANT_POST" ]] || die "failed to create post-backup tenant"
+printf '%s' '{"email":"postbackup@example.test","display_name":"Post Backup","is_super_admin":false,"setup_lifetime_s":null}' \
+  | api_post "/api/v1/operators" > /dev/null
 REF_ANCHOR="$WORK/reference-anchor.json"
 OWNRMM_MIGRATION_DATABASE_URL="$SRC_MIG_URL" "$CLI_BIN" audit verify --write-anchor "$REF_ANCHOR" > /dev/null
 stop_pid "$SRC_PID"
@@ -945,18 +1055,106 @@ run_artifact_drill \
   "$KEY_MARKER_FILE" \
   "alert_routes.secret_sealed:$SYNTH_ROUTE_ID" \
   "$SYNTH_SHA_FILE" \
-  "$REF_ANCHOR"
+  "$REF_ANCHOR" app
 
 step "Self-contained drill: verify ubuntu-vm-backup --create custom dump restores cleanly via --schema=app"
-UVB_PG_SOCK="$PG_CLUSTER_BASE/uvbcheck-sock"
-UVB_PG_PORT="5432"
-UVB_SUPER_PASS="uvb-super-$(openssl rand -hex 24)"
-UVB_WEB_PASS="uvb-web-$(openssl rand -hex 12)"
-UVB_MIG_PASS="uvb-mig-$(openssl rand -hex 12)"
-start_pg_cluster "uvbcheck" "$UVB_PG_PORT" "$UVB_SUPER_PASS"
-provision_ownrmm_db "$UVB_PG_SOCK" "$UVB_PG_PORT" "$UVB_SUPER_PASS" "$UVB_WEB_PASS" "$UVB_MIG_PASS"
-PGHOST="$UVB_PG_SOCK" PGPORT="$UVB_PG_PORT" PGUSER=ownrmm_migration PGPASSWORD="$UVB_MIG_PASS" \
-  pg_restore --schema=app --no-owner --role=ownrmm_owner --no-comments --exit-on-error -d ownrmm "$UVB_DUMP"
+# Each attempt has separate storage, credentials and an armed state directory.
+fresh_target() {
+  UVB_PG_SOCK="$PG_CLUSTER_BASE/$1-sock"
+  UVB_PG_PORT="5432"
+  UVB_SUPER_PASS="uvb-super-$(openssl rand -hex 24)"
+  UVB_WEB_PASS="uvb-web-$(openssl rand -hex 12)"
+  UVB_MIG_PASS="uvb-mig-$(openssl rand -hex 12)"
+  UVB_STATE="$WORK/$1-state"
+  "$CLI_BIN" restore arm-quarantine --state-dir "$UVB_STATE" > /dev/null
+  [[ -s "$UVB_STATE/quarantine.json" ]] || die "missing fixture quarantine"
+  start_pg_cluster "$1" "$UVB_PG_PORT" "$UVB_SUPER_PASS"
+  provision_ownrmm_db "$UVB_PG_SOCK" "$UVB_PG_PORT" "$UVB_SUPER_PASS" "$UVB_WEB_PASS" "$UVB_MIG_PASS"
+}
+as_migration() {
+  PGHOST="$UVB_PG_SOCK" PGPORT="$UVB_PG_PORT" PGUSER=ownrmm_migration PGPASSWORD="$UVB_MIG_PASS" "$@"
+}
+
+# MT-323.5. Reproduce the previous default-grant order only on a throwaway
+# quarantined target. A generic SQL or connection failure cannot pass the test.
+previous_order() {
+  local archive="$1" kind="$2" excess
+  fresh_target "old-$kind"
+  as_migration load_archive "$archive"
+  excess="$(as_migration psql -XqAtw -v ON_ERROR_STOP=1 -d ownrmm <<'SQL'
+SET ROLE ownrmm_owner;
+SELECT has_table_privilege('ownrmm_web','app.audit_events','UPDATE')
+   AND has_table_privilege('ownrmm_web','app.platform_audit_events','DELETE')
+   AND has_table_privilege('ownrmm_web','app._sqlx_migrations','SELECT')
+   AND has_table_privilege('ownrmm_web','app.terminals','UPDATE')
+   AND EXISTS (SELECT FROM pg_class WHERE relispartition AND relkind = 'r'
+        AND relnamespace = 'app'::regnamespace AND has_table_privilege('ownrmm_web',oid,'SELECT'));
+SQL
+)"
+  [[ "$excess" == t ]] || die "previous $kind order did not reproduce excess grants"
+  if (as_migration compare_grants) 2> "$WORK/previous.err"; then
+    die "previous $kind order unexpectedly passed"
+  fi
+  grep -Fq 'unexpected audit permissions' "$WORK/previous.err" || die "unexpected old-order refusal"
+  [[ -s "$UVB_STATE/quarantine.json" ]] || die "old-order latch missing"
+  echo "ok: previous $kind restore refused (audit, ledger, partition and column restrictions lost)"
+}
+
+check_compression() {
+  local method
+  method="$(as_migration psql -XqAtw -v ON_ERROR_STOP=1 -d ownrmm -c "SET ROLE ownrmm_owner;
+    SELECT 'method=' || attcompression::text FROM pg_attribute
+    WHERE attrelid='app.compiled_policies'::regclass AND attname='document'")"
+  [[ "$method" == "method=$1" ]] || die "unexpected restored compression ($method)"
+}
+
+if [[ "$RUN_NEGATIVE_CHECKS" == true ]]; then
+  previous_order "$SRC_DUMP" app
+  previous_order "$UVB_DUMP" create
+fi
+
+fresh_target portable
+as_migration restore_verified "$PORTABLE_DUMP" "$UVB_STATE" portable
+check_compression ''
+if [[ "$RUN_NEGATIVE_CHECKS" == true ]]; then
+  if as_migration psql -Xqw -d ownrmm < "$ROOT/deploy/docker/restore-prepare.sql" 2> "$WORK/populated.err"; then
+    die "restore preparation accepted populated schema"
+  fi
+  grep -q 'expected migration login and fresh kit schema' "$WORK/populated.err" || die "unexpected populated schema refusal"
+  # One missing column grant leaves every table ACL and the audit heads intact.
+  as_migration psql -Xqw -v ON_ERROR_STOP=1 -d ownrmm -c \
+    'SET ROLE ownrmm_owner; REVOKE UPDATE (ended_at) ON app.terminals FROM ownrmm_web'
+  if (as_migration compare_grants) 2> "$WORK/column.err"; then die "column drift passed"; fi
+  grep -q 'source permission inventory mismatch' "$WORK/column.err" || die "unexpected column refusal"
+  echo "ok: column drift refused"
+  # Exercise the public artifact entry point against valid but different evidence.
+  cp "$WORK/observed.grants" "$WORK/changed.grants"
+  artifact=("$ROOT/deploy/restore-drill.sh" --dump "$UVB_DUMP" --anchor "$SRC_ANCHOR"
+    --check-perms --sealing-keys-file "$KEY_FILE" --server-bin "$SERVER_BIN" --cli-bin "$CLI_BIN")
+  rc=0
+  "${artifact[@]}" --source-grants "$WORK/changed.grants" > "$WORK/mismatch.log" 2>&1 || rc=$?
+  if [[ "$rc" != 1 ]] || ! grep -q 'source permission inventory mismatch' "$WORK/mismatch.log" \
+    || grep -Eq 'sanitize restored|release TM-53|start recovered server' "$WORK/mismatch.log"; then
+    die "mismatched artifact did not stop before sanitation"
+  fi
+  echo "ok: artifact evidence mismatch refused"
+  "${artifact[@]}" --source-grants "$SOURCE_GRANTS" > "$WORK/accepted.log"
+  grep -q 'PASS: Isolated off-host restore drill succeeded' "$WORK/accepted.log" || die "artifact acceptance failed"
+
+  as_migration psql -Xqw -v ON_ERROR_STOP=1 -d ownrmm -c \
+    'SET ROLE ownrmm_owner; ALTER DEFAULT PRIVILEGES GRANT USAGE ON TYPES TO PUBLIC'
+  if as_migration psql -Xqw -d ownrmm < "$ROOT/deploy/restore-probe.sql" 2> "$WORK/probe.err"; then
+    die "fresh probe accepted PUBLIC type usage"
+  fi
+  grep -q 'unexpected owner defaults' "$WORK/probe.err" || die "unexpected fresh probe refusal"
+  [[ -s "$UVB_STATE/quarantine.json" ]] || die "probe test lost quarantine"
+  echo "ok: populated target and PUBLIC default drift refused"
+fi
+
+fresh_target uvbcheck
+as_migration restore_verified "$UVB_DUMP" "$UVB_STATE" create
+check_compression "$SOURCE_COMPRESSION"
+echo "ok: verified compiled policy compression (source and create=${SOURCE_COMPRESSION:-default}, portable=default)"
 UVB_MIG_URL="$(pg_socket_url ownrmm_migration "$UVB_MIG_PASS" "$UVB_PG_SOCK" "$UVB_PG_PORT" ownrmm)"
 OWNRMM_MIGRATION_DATABASE_URL="$UVB_MIG_URL" \
   "$CLI_BIN" audit verify --anchor "$SRC_ANCHOR" --max-anchor-age-secs "$MAX_ANCHOR_AGE_SECS" > /dev/null
@@ -983,19 +1181,35 @@ ACT_PID=$!
 CHILD_PIDS+=("$ACT_PID")
 wait_for_healthz "$ACT_OP_PORT" "$DRILL_OP_MARK" "$WORK/restore-active-healthz.json"
 
-OLD_SESSION_STATUS="$(curl_with_proxy_mark "$DRILL_OP_MARK" -sS -o /dev/null -w '%{http_code}' \
-  -H "cookie: $SESSION_COOKIE" "http://127.0.0.1:$ACT_OP_PORT/api/v1/session")"
+OLD_SESSION_STATUS="$(curl_with_proxy_mark "$DRILL_OP_MARK" --session -sS -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$ACT_OP_PORT/api/v1/session")"
 [[ "$OLD_SESSION_STATUS" == "401" ]] || die "expected 401 for pre-backup session, got $OLD_SESSION_STATUS"
 
 JOB_STATE="$(PGHOST="$DRILL_SCRATCH_PG_SOCK" PGPORT="$DRILL_SCRATCH_PG_PORT" PGUSER=postgres PGPASSWORD="$DRILL_SCRATCH_PG_SUPER_PASS" \
   psql -d ownrmm -XAtc \
-    "SELECT state || ':' || (secret_env_sealed IS NULL)::text FROM app.jobs WHERE id = '$JOB_ID'")"
+    "SELECT state || ':' || (secret_env_sealed IS NULL AND statement_salt_sealed IS NULL AND restore_lost_at IS NOT NULL)::text FROM app.jobs WHERE id = '$JOB_ID'")"
 [[ "$JOB_STATE" == "lost:true" ]] || die "unexpected restored job state: $JOB_STATE"
 
 DELIVERY_COUNT="$(PGHOST="$DRILL_SCRATCH_PG_SOCK" PGPORT="$DRILL_SCRATCH_PG_PORT" PGUSER=postgres PGPASSWORD="$DRILL_SCRATCH_PG_SUPER_PASS" \
   psql -d ownrmm -XAtc \
     "SELECT count(*) FROM app.alert_deliveries")"
 [[ "$DELIVERY_COUNT" == "0" ]] || die "expected 0 alert_deliveries during isolated drill, got $DELIVERY_COUNT"
+DEV_REVOKED="$(PGHOST="$DRILL_SCRATCH_PG_SOCK" PGPORT="$DRILL_SCRATCH_PG_PORT" PGUSER=postgres PGPASSWORD="$DRILL_SCRATCH_PG_SUPER_PASS" \
+  psql -d ownrmm -XAtc "SELECT revoked_at IS NOT NULL FROM app.devices WHERE id='$DEVICE_ID'")"
+[[ "$DEV_REVOKED" == t ]] || die "offline device revocation missing"
+# TOTP reuse is forbidden. Wait at most one additional time step plus slack.
+deadline=$((SECONDS + 35))
+while [[ "$(printf '%s' "$ADMIN_TOTP_SEED" | totp_now)" == "$TOTP_CODE" ]]; do
+  ((SECONDS < deadline)) || die "TOTP step did not advance"
+  sleep 1
+done
+FRESH_CODE="$(printf '%s' "$ADMIN_TOTP_SEED" | totp_now)"
+FRESH_STATUS="$(P="$ADMIN_PASS" T="$FRESH_CODE" python3 -c 'import json,os; print(json.dumps({"email":"drill-admin@example.test","password":os.environ["P"],"totp":os.environ["T"]}))' \
+  | curl_with_proxy_mark "$DRILL_OP_MARK" -sS -o /dev/null -w '%{http_code}' \
+      -H "origin: https://drill.invalid" -H "content-type: application/json" \
+      --data-binary @- "http://127.0.0.1:$ACT_OP_PORT/api/v1/session")"
+[[ "$FRESH_STATUS" == 200 ]] || die "fresh sign-in failed"
+echo "ok: fresh sign-in and revocation verified"
 stop_pid "$ACT_PID"
 echo "ok: pre-backup session rejected (401), unfinished job lost/erased, 0 outbound deliveries"
 
@@ -1007,18 +1221,15 @@ if [[ "$RUN_NEGATIVE_CHECKS" == true ]]; then
   NEG_ERR="$WORK/neg.stderr"
   NEG_OUT="$WORK/neg.stdout"
 
+  printf '%s\n' "$SEALING_HEX" "$WRONG_HEX" "$OTHER_VER_HEX" "$SYNTH_SECRET" > "$WORK/leak-markers"
   assert_no_secret_leak() {
     local label="$1"
-    if grep -Fq "$SEALING_HEX" "$NEG_OUT" "$NEG_ERR" \
-      || grep -Fq "$WRONG_HEX" "$NEG_OUT" "$NEG_ERR" \
-      || grep -Fq "$OTHER_VER_HEX" "$NEG_OUT" "$NEG_ERR" \
-      || grep -Fq "$SYNTH_SECRET" "$NEG_OUT" "$NEG_ERR"; then
+    if grep -Fq -f "$WORK/leak-markers" "$NEG_OUT" "$NEG_ERR"; then
       die "negative check '$label' leaked a secret to stdout/stderr!"
     fi
   }
 
-  # Reset the UVB scratch DB to exact post-restore state for clean negative checks.
-  # (It currently holds the exact snapshot state matching $SRC_ANCHOR before quarantine-db.)
+  # Keep the full-create target at the verified snapshot until the sanitation tests.
 
   # --- (1) MISSING CHAIN: (1a) tenant omitted from anchor, (1b) phantom tenant in anchor missing from DB ---
   ANCHOR_OMIT="$WORK/neg-omit-chain.json"
@@ -1134,8 +1345,7 @@ PY
   [[ "$rc" == "1" ]] || die "neg 3b (future anchor audit verify): expected exit 1, got $rc"
   grep -q "ahead of current UTC clock" "$NEG_ERR" || die "neg 3b: future skew not reported"
 
-  NEG_STATE="$WORK/neg-state"
-  "$CLI_BIN" restore arm-quarantine --state-dir "$NEG_STATE" > /dev/null
+  NEG_STATE="$UVB_STATE"
   OWNRMM_MIGRATION_DATABASE_URL="$UVB_MIG_URL" "$CLI_BIN" restore quarantine-db > /dev/null
   SEQ_BEFORE="$(PGHOST="$UVB_PG_SOCK" PGPORT="$UVB_PG_PORT" PGUSER=postgres PGPASSWORD="$UVB_SUPER_PASS" \
     psql -d ownrmm -XAtc 'SELECT seq FROM app.platform_audit_chain_head')"
@@ -1149,6 +1359,15 @@ PY
   set -e
   [[ "$rc" == "1" ]] || die "neg 3c (stale anchor restore release): expected exit 1, got $rc"
   [[ -f "$NEG_STATE/quarantine.json" ]] || die "neg 3c: quarantine.json was removed despite stale anchor!"
+  set +e
+  OWNRMM_MIGRATION_DATABASE_URL="$UVB_MIG_URL" OWNRMM_SEALING_KEYS="$LOADED_SEALING_KEYS" \
+    "$CLI_BIN" restore release --state-dir "$NEG_STATE" --anchor "$ANCHOR_FUTURE" \
+    --max-anchor-age-secs "$MAX_ANCHOR_AGE_SECS" --confirm-withdrawals-reconciled \
+    > "$NEG_OUT" 2> "$NEG_ERR"
+  rc=$?
+  set -e
+  [[ "$rc" == 1 && -s "$NEG_STATE/quarantine.json" ]] || die "future release did not stay blocked"
+  grep -q 'ahead of current UTC clock' "$NEG_ERR" || die "future release lacked freshness diagnostic"
   SEQ_AFTER="$(PGHOST="$UVB_PG_SOCK" PGPORT="$UVB_PG_PORT" PGUSER=postgres PGPASSWORD="$UVB_SUPER_PASS" \
     psql -d ownrmm -XAtc 'SELECT seq FROM app.platform_audit_chain_head')"
   [[ "$SEQ_BEFORE" == "$SEQ_AFTER" ]] || die "neg 3c: platform audit seq changed during blocked release"
@@ -1209,7 +1428,7 @@ print(h)
 PY
 )"
   PGHOST="$UVB_PG_SOCK" PGPORT="$UVB_PG_PORT" PGUSER=postgres PGPASSWORD="$UVB_SUPER_PASS" \
-    psql -d ownrmm -v ON_ERROR_STOP=1 -q -c "
+    psql -X -d ownrmm -v ON_ERROR_STOP=1 -q -c "
     UPDATE app.audit_events
     SET id = encode(substring(decode('$REWRITTEN_HASH', 'hex') FROM 1 FOR 16), 'hex')::uuid,
         time_ms = 1800000000999, actor_kind = 'system', actor_id = NULL,

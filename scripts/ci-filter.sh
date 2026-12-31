@@ -112,7 +112,7 @@ classify() {
     # Isolated staging load-test wrapper: tested in both the ops job and ownrmm-server's Rust calibration suite.
     deploy/load-test.sh) echo "rust ops" ;;
     # Isolated off-host restore drill: tested in the ops job (offline) and locally with PG 18.
-    deploy/restore-drill.sh | scripts/test-restore-drill.sh) echo ops ;;
+    deploy/restore-drill.sh | deploy/restore-probe.sql | deploy/verify-isolated-recovery.sh | scripts/test-restore-drill.sh) echo ops ;;
     # Installs the browsers for each job that runs browser tests.
     scripts/ci-install-browsers.sh) echo "server web site ops" ;;
     web/*) echo "server web" ;;

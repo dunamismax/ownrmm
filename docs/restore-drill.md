@@ -8,11 +8,14 @@ This runbook documents OwnRMM's repeatable isolated restore drill (`deploy/resto
 
 ## 1. End-to-end isolated restore procedure
 
-To verify a real off-host backup dump (`ownrmm.dump`), its synchronized off-host audit anchor (`ownrmm-anchor.json`, `Q-17`), and the separately stored sealing key file (`sealing.env`, `Q-48`):
+Run from a trusted, matching source checkout. The drill reads the provisioning templates and SQL helpers from that tree. Use the matching binaries or pass both `--server-bin` and `--cli-bin`. Keep all evidence in private directories and verify provenance and digests against independent records before opening an archive. A custom dump can execute SQL during restore. Reject any untrusted dump.
+
+The drill needs the synchronized custom dump and audit anchor, the matching **source permission inventory** and the separately recovered sealing keys. If the inventory is missing, stop. An audit anchor covers audit history. It cannot attest to grants. Never substitute a later database, another backup or an inventory taken from the restore.
 
 ```sh
 deploy/restore-drill.sh \
   --dump /path/to/ownrmm.dump \
+  --source-grants /path/to/source.grants \
   --anchor /path/to/ownrmm-anchor.json \
   --sealing-keys-file /path/to/sealing.env \
   --check-perms \
@@ -27,15 +30,72 @@ Optional flags:
 - `--reference-anchor <FILE>` — compares the backup's anchor against a current anchor to measure exact `rpo_time_secs`, `rpo_entries_lost` (including entries in tenants created after the backup), and `rpo_tenants_missing_from_backup` (`MT-323.2`).
 - `--summary-file <FILE>` — writes machine-parseable `key=value` RPO and RTO measurements.
 
+### Capture source permissions
+
+Use a private, new directory for each backup. Run the following from the trusted source checkout as the backup administrator with the local source connection selected explicitly. Set `PGHOST` to its local socket directory or loopback address, `PGPORT` to its port and `PGUSER=ownrmm_migration`. Use a protected password file. The CLI separately reads the matching migration connection from its private environment. Do not put credentials on command lines or enable shell tracing.
+
+Stop schema changes, partition maintenance and grant changes for the entire interval. For a standalone snapshot, stop the service and exclude all other writers. Use Bash with error-stop. The [inventory reader](../deploy/docker/restore-grants.sql) sets the owner role inside a read-only transaction.
+
+```bash
+set -euo pipefail
+umask 077
+unset PGHOSTADDR PGSERVICE PGSERVICEFILE PGOPTIONS
+: "${PGHOST:?local address required}" "${PGPORT:?local port required}"
+test "${PGUSER:?}" = ownrmm_migration
+: "${backup:?new private backup directory required}"
+mkdir -m 700 "$backup"
+psql -XqAtw -v ON_ERROR_STOP=1 -d ownrmm < deploy/docker/restore-grants.sql > "$backup/source.grants"
+test -s "$backup/source.grants"
+ownrmm-cli backup snapshot "$backup/ownrmm.dump" "$backup/ownrmm-anchor.json"
+psql -XqAtw -v ON_ERROR_STOP=1 -d ownrmm < deploy/docker/restore-grants.sql > "$backup/after.grants"
+cmp -s "$backup/source.grants" "$backup/after.grants"
+```
+
+On any failure reject the backup set. Investigate, then repeat in a new directory. Retain the verified inventory with the exact dump and anchor digests under independent protection outside the server's control. Keep sealing keys and withdrawal history separately recoverable. Neither the CLI snapshot nor the documented nightly pair supplies this file automatically. For a full custom archive with create metadata, require equivalent source evidence from the same backup interval and a synchronized audit anchor. See [nightly backups](#3-q-17-off-host-audit-anchor-in-nightly-host-backups-wired-2026-12-29-q-7).
+
+### Load and compare under quarantine
+
+This is the database part of a manual recovery. The drill runs these checks itself. Keep the service, automatic restarts, scheduling, outbound delivery and both origins closed. Use new storage and the standard three roles with fresh credentials. Provision an empty `app` owned by `ownrmm_owner`. Arm quarantine on the fresh state directory first. Set `PGHOST`, `PGPORT`, `PGUSER=ownrmm_migration` and the protected password file for the **target** in a fresh shell. Use only a local socket or loopback with SCRAM. Verify the target and state directory independently before running the commands. Set `backup` to the verified private input directory and `state` to the armed directory. Run from the trusted checkout.
+
+```bash
+set -euo pipefail
+umask 077
+unset PGHOSTADDR PGSERVICE PGSERVICEFILE PGOPTIONS
+: "${PGHOST:?local address required}" "${PGPORT:?local port required}"
+test "${PGUSER:?}" = ownrmm_migration
+test -s "${state:?}/quarantine.json"
+test -f "${backup:?}/source.grants"
+test ! -L "$backup/source.grants"
+test -s "$backup/source.grants"
+test -f "$backup/ownrmm.dump"
+test ! -L "$backup/ownrmm.dump"
+pg_restore --format=custom --list -- "$backup/ownrmm.dump" > /dev/null
+work=$(mktemp -d)
+psql -Xqw -v ON_ERROR_STOP=1 -d ownrmm < deploy/docker/restore-prepare.sql
+pg_restore --schema=app --no-owner --role=ownrmm_owner --no-comments --exit-on-error \
+  --single-transaction --format=custom --no-password -d ownrmm -- "$backup/ownrmm.dump" \
+  > /dev/null 2>&1 || { echo 'Archive restore failed. Keep quarantine armed.' >&2; exit 1; }
+psql -XqAtw -v ON_ERROR_STOP=1 -d ownrmm < deploy/docker/restore-grants.sql > "$work/restored.grants"
+test -s "$work/restored.grants"
+cmp -s "$backup/source.grants" "$work/restored.grants"
+psql -Xqw -v ON_ERROR_STOP=1 -d ownrmm < deploy/restore-probe.sql
+```
+
+[Preparation](../deploy/docker/restore-prepare.sql) removes only the owner's three app-specific defaults for the web role on empty storage. Leaving them active grants extra rights when objects are created. The archive can then add narrower grants without removing the excess. Preserve the global PUBLIC revocations, schema USAGE and archive ACLs. Do not use restore-time `--create`, `--clean` or `--no-acl`. The [PostgreSQL 18 default privilege rules](https://www.postgresql.org/docs/18/sql-alterdefaultprivileges.html) explain how schema grants combine with global defaults.
+
+Compare immediately, before migration, partition changes or sanitation. Check ownership and grants on the schema, relations, individual columns, sequences, routines, types and owner defaults. Require web SELECT and INSERT on both audit tables without UPDATE on any column, DELETE or TRUNCATE. Require no direct partition or migration ledger rights. The [probe](../deploy/restore-probe.sql) creates a table, sequence, type and function as owner, checks exact web rights and PUBLIC restrictions, then rolls back.
+
+Keep the target quarantined on **any** error or difference. Preserve the evidence and start over on new storage. Never try to fix existing grants by changing defaults afterward. After success remove the temporary comparison copy and directory, then verify the exact anchor and sealed values. Neither `restore quarantine-db` nor `restore release` compares permissions. Continue with the [withdrawal checklist](#2-threat-modelmd-6-item-12-reconciliation-matrix-mt-322) and the applicable recovery runbook before reopening.
+
 ### What the drill verifies in order
 
 1. **Archive and secret-file hygiene (`MT-323.2`):** rejects symlinks, non-regular files, oversized (`> 4096` B) or shell-metacharacter key files (parsed strictly without `source`/`eval`), and non-custom dumps (`pg_restore --list` verified, avoiding `psql` client meta-command risks). Supports PostgreSQL custom-format archives produced by both `ownrmm-cli backup snapshot` (`--schema=app`) and the host's nightly `pg_dump --format=custom --create`.
-2. **Disposable PostgreSQL 18 scratch cluster (`MT-323.1`, `TM-48`, `SR-038`):** runs `initdb -A scram-sha-256 --pwfile=<mode-0600-temp> --encoding=UTF8 --locale=C` bound **strictly to a mode-`0700` Unix-domain socket directory** (`listen_addresses = ''`, `unix_socket_permissions = 0700`, zero TCP listener, zero `trust` entries; executing cluster processes under the unprivileged `postgres` account when invoked as `root`, while keeping secret files `0600` readable only by root), provisions the exact three-role layout (`ownrmm_owner`, `ownrmm_web`, `ownrmm_migration`) from `crates/ownrmm-db/provision/{cluster,database}.sql`, and restores strictly schema `app` as **non-superuser `ownrmm_migration`** via `pg_restore --schema=app --no-owner --role=ownrmm_owner --no-comments --exit-on-error -d ownrmm` preserving exact ownership and role grants without superuser SQL privileges.
-3. **`TM-53` quarantine isolation (`MT-323.2`):** arms `quarantine.json` (`ownrmm-cli restore arm-quarantine`) and confirms `ownrmm-server serve --candidate` exits **`3`** with neither listener bound and zero outbound work started.
+2. **Isolated PostgreSQL 18 and quarantine** (`MT-323.1`, `TM-53`, `SR-038`). Provision the three-role contract on a new private UTF8/C cluster with SCRAM, no TCP listener and mode-`0700` Unix socket and directory. When invoked as root the cluster runs as the unprivileged database account. Arm the fresh state before preparing the schema.
+3. **Permission parity** (`MT-323.5`). Follow [load and compare](#load-and-compare-under-quarantine) as the non-superuser migration login. Confirm that a quarantined candidate exits 3 without listening. In synthetic mode also verify active startup refusal and automatic rewind detection using the advanced watermark on separate state.
 4. **Exact audit-chain & off-host anchor verification (`MT-320`, `TM-33`, `Q-17`):** runs `ownrmm-cli audit verify --anchor <FILE> --max-anchor-age-secs <N>` (`AnchorCheckMode::Exact`), verifying the platform chain and every tenant chain end to end from the identical backup snapshot and failing closed (exit `1`) on any missing chain, unexpected/unanchored chain, truncated tail, post-capture unanchored entry, rewritten hash, stale anchor (`age >= max_age_secs`), or future-skewed anchor (`>= 300` s ahead of UTC).
 5. **Sealing-key & synthetic sealed-value verification (`MT-321`, `TM-34`, `Q-48`, `R-13`):** runs `ownrmm-cli sealing verify --min-rows <N>` (plus optional `--check-row` + `--expected-sha256-file`) across all five columns in `SealedPlace::ALL` (`operator_totp.seed_sealed`, `ceremonies.pending_seed_sealed`, `jobs.secret_env_sealed`, `jobs.statement_salt_sealed`, `alert_routes.secret_sealed`) without printing any plaintext, key material, or digest hex.
-6. **Pre-reopen database sanitization (`TM-53`, `PR-148`, `Q-56`, `MT-160`, `MT-173`, `MT-176`, `UP-41`):** runs `ownrmm-cli restore quarantine-db`, voiding all active sessions, open ceremonies, and live setup tokens, marking unfinished jobs `lost` with erased sealed secrets, ending open terminals, pausing running rollouts, dropping pending trust changes, disabling signed rules, and reconciling expired retention.
-7. **Quarantine release & §6 item 12 checklist (`MT-320`, `MT-322`):** runs `ownrmm-cli restore release --state-dir <DIR> --anchor <FILE> --max-anchor-age-secs <N> --confirm-withdrawals-reconciled`, mechanically verifying all nine DB blockers, `PrefixExtension` anchor integrity, anchor freshness, and all sealed columns before writing `restore.quarantine_released`, advancing `audit-watermark.json`, removing `quarantine.json`, and emitting the complete §6 item 12 reconciliation checklist.
+6. **Pre-reopen database sanitization (`TM-53`, `PR-148`, `Q-56`, `MT-160`, `MT-173`, `MT-176`, `UP-41`):** runs `ownrmm-cli restore quarantine-db`, voiding all active sessions, open ceremonies, and live setup tokens, marking unfinished jobs `lost` with erased sealed secrets, ending open terminals, pausing running rollouts, dropping pending trust changes, disabling signed rules, quarantining pending uninstall requests, clearing uninstall and per-device policy statements, and reconciling expired retention.
+7. **Quarantine release & §6 item 12 checklist (`MT-320`, `MT-322`):** runs `ownrmm-cli restore release --state-dir <DIR> --anchor <FILE> --max-anchor-age-secs <N> --confirm-withdrawals-reconciled`, mechanically verifying all eleven DB blockers, `PrefixExtension` anchor integrity, anchor freshness, and all sealed columns before writing `restore.quarantine_released`, advancing `audit-watermark.json`, removing `quarantine.json`, and emitting the complete §6 item 12 reconciliation checklist.
 8. **Zero-outbound recovered readiness (`MT-323.2`, `TM-56`):** starts `ownrmm-server serve --candidate` on ephemeral loopback ports (zero background workers, zero alert deliveries, zero sweeps), verifies operator `GET /healthz` returns HTTP `200` (`status == "ok"`, `database == "ok"`, passing proxy marks via a mode-`0600` temp curl config file so no secret enters argv) and agent `GET /healthz` returns HTTP `404`, and records exact measured RPO and monotonic per-phase/total RTO.
 
 ---
@@ -60,6 +120,7 @@ Restoring a database backup rewinds every state transition committed after the s
 | 12 | Deleted/edited unsigned schedules/rules & policy/Defender exclusion tightenings | **Re-enter via console on reopen** (else accepted lost within RPO) | Re-apply removed exclusions, policy tightenings, and unsigned schedule deletions with the agent origin blocked before letting PCs reconnect. |
 | 13 | Rotated operator signing key lists, removed tenant protection exceptions (`PF-n`), per-PC `taken-back-*.json` withdrawals (`MT-284`) | **Re-enter via console on reopen** (else accepted lost within RPO) | Re-upload newer signed operator key lists, updated tenant protection exception lists, and per-PC `taken-back-*.json` files before re-enabling signed rules or opening the agent origin. |
 | 14 | Devices enrolled after the backup snapshot (`PR-133`, `Q-55`) | **Lost within backup RPO** | Forgotten by the restored database. Agents receive `4401` and refuse automatic re-enrollment (`PR-133`); an administrator must perform a deliberate local reset and re-enrollment on each affected machine (`Q-55`). |
+| 15 | Pending uninstall requests and signed per-device policy statements | **Mechanically reconciled** | Quarantine pending requests and clear uninstall statements and device policy statements, IDs and digests. Review current authorization before issuing anything again. |
 
 ---
 
@@ -71,11 +132,19 @@ The host's nightly backup system (`ubuntu-vm-backup.timer`, daily at `07:30 UTC 
 2. While that snapshot stays open, `bin/backup` runs `pg_dump --format=custom --create --snapshot=<id> --dbname=ownrmm` into `data/postgresql/ownrmm.dump` (keeping `--create` so `bin/postgres-verify` verifies every database uniformly) and `/srv/www/ownrmm-server/current/ownrmm-cli audit verify --snapshot <id> --write-anchor data/postgresql/ownrmm-anchor.json` (verifying every audit chain end-to-end inside that exact snapshot and refusing the backup if any chain is broken).
 3. Both `data/postgresql/ownrmm.dump` and `data/postgresql/ownrmm-anchor.json` are encrypted and uploaded to off-site storage via restic (with their SHA-256 digests recorded in `inventory/offsite.tsv`) where `ownrmm_web` cannot alter them (`Q-17`, `R-10`), while `/var/lib/ownrmm-keys/sealing.env` stays strictly excluded (`Q-48`, verified by `deploy/check-backup-separation.sh` and `bin/coverage`).
 4. For standalone or pre-migration snapshots outside `ubuntu-vm-backup`, `ownrmm-cli backup snapshot <dump> <anchor>` performs the same single-snapshot dump (`--schema=app`) and anchor capture in one command.
-5. Periodically (and verified live on 2026-12-29 below), pull `data/postgresql/ownrmm.dump` and `data/postgresql/ownrmm-anchor.json` from off-site storage into a mode-`0700` temporary directory and run `deploy/restore-drill.sh --dump ... --anchor ... --sealing-keys-file /var/lib/ownrmm-keys/sealing.env --check-perms --max-anchor-age-secs 129600` to verify live off-host RPO and RTO.
+5. The historical pull below proved the dump and anchor path. It predates the permission gate. A new drill also requires independently retained `source.grants` for that backup. The documented nightly and pre-migration procedures alone are insufficient. Adding automated capture to the shared backup service and repeating a live off-site drill need separate owner approval under Q-7. Do not infer coverage from the historical timings.
+
+### Synthetic permission regression (P5.3d)
+
+Run `OWNRMM_RESTORE_DRILL_FULL_REQUIRED=1 ./scripts/test-restore-drill.sh` with PostgreSQL 18 tools. The [earlier rewind rehearsal](../deploy/verify-isolated-recovery.sh) now builds both programs and runs the same synthetic checks. The source is stopped while the CLI snapshot, full custom archive with create metadata and portable custom archive are taken. Its inventory must match before and after. In this isolated fixture the source stays unchanged between captures. A live backup still requires snapshot synchronization.
+
+On 2026-12-31, local PostgreSQL 18.7 restored all 1,338 entries in each case. The normal full archive retained lz4 on the compiled policy document. The `pg_dump --no-toast-compression` archive restored the default method on the same lz4-capable build. A build without lz4 was not tested. Both old-order restores reproduced excess audit, partition, migration ledger and terminal UPDATE rights. The corrected path refused one missing column grant, differing artifact evidence, populated preparation and a PUBLIC default change. These checks used synthetic data only. The summary's `permission_entries` and `rto_pg_restore_ms` cover the primary restore including permission verification. Check the entire command's exit status for the additional rehearsals.
 
 ---
 
 ## 4. Measured timed scratch-DB drill record (`P6.3c`)
+
+The following historical timings predate permission comparison and the current eleven release blockers. They do not establish permission parity.
 
 - **Date:** 2026-12-29
 - **Environment:** Apple M5 (`aarch64-apple-darwin`, macOS, PostgreSQL `18.7 (Homebrew)`, Rust `1.99.1`, `UTF8`/`C` disposable clusters)

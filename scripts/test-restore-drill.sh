@@ -13,6 +13,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DRILL="$ROOT/deploy/restore-drill.sh"
+umask 077
 
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/ownrmm-test-restore-drill.XXXXXX")"
 chmod 0700 "$SCRATCH"
@@ -99,6 +100,21 @@ ln -s "$GOOD_KEY_FILE" "$SYMLINK_KEY"
 SYMLINK_DUMP="$SCRATCH/dump-link.dump"
 ln -s "$PLAIN_SQL_DUMP" "$SYMLINK_DUMP"
 
+# MT-323.5. Missing evidence must fail before archive inspection. Supply a nonempty
+# placeholder for unrelated offline cases so each still reaches its own guard.
+GRANTS="$SCRATCH/source.grants"
+printf 'fixture\n' > "$GRANTS"
+: > "$SCRATCH/empty"
+ln -s "$GRANTS" "$SCRATCH/link"
+mkfifo "$SCRATCH/fifo"
+artifact=("$DRILL" --dump "$PLAIN_SQL_DUMP" --anchor "$ANCHOR_A" --sealing-keys-file "$GOOD_KEY_FILE")
+expect_exit "missing --source-grants" 2 "${artifact[@]}"
+for invalid in absent empty link fifo .; do
+  expect_exit "invalid --source-grants ($invalid)" 2 "${artifact[@]}" --source-grants "$SCRATCH/$invalid"
+done
+expect_exit "duplicate --source-grants" 2 "${artifact[@]}" --source-grants "$GRANTS" --source-grants "$GRANTS"
+expect_exit "external evidence forbidden on synthetic source" 2 "$DRILL" --self-contained --source-grants "$GRANTS"
+
 # 1. Offline argument & security refusal checks (always run).
 expect_exit "missing required flags exits 2" 2 "$DRILL"
 expect_exit "--self-contained combined with --dump exits 2" 2 "$DRILL" --self-contained --dump "$PLAIN_SQL_DUMP"
@@ -107,21 +123,21 @@ expect_exit "non-canonical --max-anchor-age-secs=01 exits 2" 2 "$DRILL" --self-c
 expect_exit "oversized --max-anchor-age-secs exits 2" 2 "$DRILL" --self-contained --max-anchor-age-secs 31536001
 expect_exit "invalid --min-sealed-rows=0 exits 2" 2 "$DRILL" --self-contained --min-sealed-rows 0
 expect_exit "unpaired --synthetic-sealed-check exits 2" 2 "$DRILL" --self-contained --synthetic-sealed-check "alert_routes.secret_sealed:11111111-1111-4111-8111-111111111111"
-expect_exit "symlink --dump refused (exit 2)" 2 "$DRILL" --dump "$SYMLINK_DUMP" --anchor "$ANCHOR_A" --sealing-keys-file "$GOOD_KEY_FILE"
-expect_exit "symlink --sealing-keys-file refused (exit 2)" 2 "$DRILL" --dump "$PLAIN_SQL_DUMP" --anchor "$ANCHOR_A" --sealing-keys-file "$SYMLINK_KEY"
-expect_exit "shell-injection --sealing-keys-file refused (exit 2)" 2 "$DRILL" --dump "$PLAIN_SQL_DUMP" --anchor "$ANCHOR_A" --sealing-keys-file "$INJECT_KEY"
+expect_exit "symlink --dump refused (exit 2)" 2 "$DRILL" --dump "$SYMLINK_DUMP" --source-grants "$GRANTS" --anchor "$ANCHOR_A" --sealing-keys-file "$GOOD_KEY_FILE"
+expect_exit "symlink --sealing-keys-file refused (exit 2)" 2 "$DRILL" --dump "$PLAIN_SQL_DUMP" --source-grants "$GRANTS" --anchor "$ANCHOR_A" --sealing-keys-file "$SYMLINK_KEY"
+expect_exit "shell-injection --sealing-keys-file refused (exit 2)" 2 "$DRILL" --dump "$PLAIN_SQL_DUMP" --source-grants "$GRANTS" --anchor "$ANCHOR_A" --sealing-keys-file "$INJECT_KEY"
 if [[ -e "$INJECT_MARKER" ]]; then
   fail_case "shell-injection marker must not be executed" "marker $INJECT_MARKER exists!"
 else
   pass_case "shell-injection in sealing-keys-file did not execute"
 fi
-expect_exit "unknown variable in --sealing-keys-file refused (exit 2)" 2 "$DRILL" --dump "$PLAIN_SQL_DUMP" --anchor "$ANCHOR_A" --sealing-keys-file "$UNKNOWN_KEY"
-expect_exit "oversized --sealing-keys-file refused (exit 2)" 2 "$DRILL" --dump "$PLAIN_SQL_DUMP" --anchor "$ANCHOR_A" --sealing-keys-file "$BIG_KEY"
-expect_exit "--check-perms rejects world-readable key file (exit 1)" 1 "$DRILL" --dump "$PLAIN_SQL_DUMP" --anchor "$ANCHOR_A" --sealing-keys-file "$BAD_PERMS_KEY" --check-perms
+expect_exit "unknown variable in --sealing-keys-file refused (exit 2)" 2 "$DRILL" --dump "$PLAIN_SQL_DUMP" --source-grants "$GRANTS" --anchor "$ANCHOR_A" --sealing-keys-file "$UNKNOWN_KEY"
+expect_exit "oversized --sealing-keys-file refused (exit 2)" 2 "$DRILL" --dump "$PLAIN_SQL_DUMP" --source-grants "$GRANTS" --anchor "$ANCHOR_A" --sealing-keys-file "$BIG_KEY"
+expect_exit "--check-perms rejects world-readable key file (exit 1)" 1 "$DRILL" --dump "$PLAIN_SQL_DUMP" --source-grants "$GRANTS" --anchor "$ANCHOR_A" --sealing-keys-file "$BAD_PERMS_KEY" --check-perms
 
 # Plain SQL dump with `\!` meta-command must be refused fail-closed without executing `\!`.
 if command -v pg_restore > /dev/null 2>&1; then
-  expect_exit "plain SQL dump (with \\!) refused fail-closed (exit 1)" 1 "$DRILL" --dump "$PLAIN_SQL_DUMP" --anchor "$ANCHOR_A" --sealing-keys-file "$GOOD_KEY_FILE"
+  expect_exit "plain SQL dump (with \\!) refused fail-closed (exit 1)" 1 "$DRILL" --dump "$PLAIN_SQL_DUMP" --source-grants "$GRANTS" --anchor "$ANCHOR_A" --sealing-keys-file "$GOOD_KEY_FILE"
   if [[ -e "$INJECT_MARKER" ]]; then
     fail_case "plain SQL \\! meta-command must not execute" "marker $INJECT_MARKER exists!"
   else
@@ -180,8 +196,19 @@ fi
 
 if [[ "$HAS_PG18" == true ]]; then
   SUMMARY="$SCRATCH/drill-summary.txt"
-  if "$DRILL" --self-contained --run-negative-checks --summary-file "$SUMMARY"; then
-    if grep -q '^rto_total_ms=[1-9][0-9]*$' "$SUMMARY" \
+  if "$DRILL" --self-contained --run-negative-checks --summary-file "$SUMMARY" | tee "$SCRATCH/proof"; then
+    for proof in 'app permissions match' 'create permissions match' 'portable permissions match' \
+      'previous app restore refused' 'previous create restore refused' 'column drift refused' \
+      'artifact evidence mismatch refused' 'populated target and PUBLIC default drift refused' \
+      'verified compiled policy compression' 'automatic rewind refused' 'fresh sign-in and revocation verified'; do
+      if grep -qF "ok: $proof" "$SCRATCH/proof"; then
+        pass_case "$proof"
+      else
+        fail_case "missing proof: $proof"
+      fi
+    done
+    if grep -q '^permission_entries=[1-9][0-9]*$' "$SUMMARY" \
+      && grep -q '^rto_total_ms=[1-9][0-9]*$' "$SUMMARY" \
       && grep -q '^rpo_tenants_missing_from_backup=1$' "$SUMMARY" \
       && grep -q '^rpo_entries_lost=[1-9][0-9]*$' "$SUMMARY"; then
       pass_case "full isolated PG 18 self-contained restore drill + all 4 negative checks"

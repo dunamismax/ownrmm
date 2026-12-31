@@ -59,7 +59,7 @@ Never reuse binaries, unit files, environment files, or PostgreSQL clusters from
 
 1. **Provision a clean host and fresh PostgreSQL 18 cluster (`UTF8`/`C`):**
    - Install a clean OS and PostgreSQL 18 (`initdb --encoding=UTF8 --locale=C`, loopback SCRAM authentication).
-   - Provision the three-role schema contract (`<db>_owner` `NOLOGIN`, `<db>_web` `CONNECTION LIMIT 12`, `<db>_migration` `CONNECTION LIMIT 12`) using **brand-new rotated passwords** (`crates/ownrmm-db/provision/{cluster,database}.sql` or the host's `bin/provision-app-database`). Never reuse pre-incident DB passwords.
+   - Provision the three-role schema contract (`<db>_owner` `NOLOGIN`, `<db>_web` `CONNECTION LIMIT 12`, `<db>_migration` `CONNECTION LIMIT 12`) using **brand-new rotated passwords** through the approved host provisioning tool. The SQL in `crates/ownrmm-db/provision/` is a disposable test reference only. Never reuse pre-incident DB passwords.
 2. **Build and verify trusted `ownrmm-server`, `ownrmm-cli`, and console from a reviewed commit:**
    - Verify the commit hash independently on a trusted workstation (`git log`, signed/dual-pushed history on GitHub and Codeberg).
    - Build strictly with `--locked --release` and `OWNRMM_REVISION=<commit>`:
@@ -86,10 +86,11 @@ Never reuse binaries, unit files, environment files, or PostgreSQL clusters from
 
 ## 3. Restore, audit-anchor verification, and `TM-53` quarantine
 
-Keep both agent and operator origins **blocked** and `ownrmm-server` **stopped** throughout Steps 3–5.
+Keep both origins blocked, automatic restarts disabled and the server stopped through reconciliation. Keep outbound delivery fenced. Only after release perform the isolated candidate checks and controlled reopening in Step 5.
 
 1. **Pull the last clean pre-compromise off-host backup and `Q-17` audit anchor:**
    - Retrieve `ownrmm.dump` (custom-format archive) and `ownrmm-anchor.json` from off-site storage into a mode-`0700` working directory, verifying their SHA-256 digests against the off-site inventory.
+   - Require the [independently captured permission inventory](restore-drill.md#capture-source-permissions) for that clean backup. Verify the provenance and association of all three files. An audit anchor alone cannot prove permissions. If the inventory is missing or untrusted, stop. Never reconstruct it from the compromised database or the restored target.
    - Retrieve the pre-rotation sealing key file (`sealing.env`) from its separate off-host recovery store (`Q-48`) and install it at `/var/lib/ownrmm-keys/sealing.env` (`0700` dir / `0600` file, `root:root`). Confirm zero key material leaked into the dump via `deploy/check-backup-separation.sh`.
 2. **Arm `TM-53` quarantine before restoring or starting anything:**
 
@@ -99,15 +100,9 @@ Keep both agent and operator origins **blocked** and `ownrmm-server` **stopped**
    ```
 
    While `quarantine.json` is armed, `ownrmm-server` (both active and `--candidate`) exits **`3`** with neither listener bound and zero outbound work started.
-3. **Restore strictly schema `app` into the clean PostgreSQL 18 database:**
+3. **Restore and verify permissions before any other database change.**
 
-   ```sh
-   psql -h 127.0.0.1 -p 5432 -U postgres -d ownrmm -v ON_ERROR_STOP=1 -c 'DROP SCHEMA IF EXISTS app CASCADE;'
-   PGHOST=127.0.0.1 PGPORT=5432 PGUSER=ownrmm_migration PGPASSWORD="$NEW_MIG_PASS" \
-     pg_restore -d ownrmm --role=ownrmm_owner --no-comments --exit-on-error /root/restore/ownrmm.dump
-   ```
-
-   Verify the old compromised DB password is rejected on the clean cluster.
+   Follow [Load and compare under quarantine](restore-drill.md#load-and-compare-under-quarantine) from the reviewed source checkout with `backup=/root/restore`, `state=/var/lib/ownrmm-server` and the new local `ownrmm_migration` login. Confirm the new empty target and keep the pre-provisioned `app` schema. Remove only its three web defaults before loading the archive with ACLs. Require the exact comparison and rolled-back probes before continuing. Verify the old compromised database password is rejected. On any failure retain quarantine, preserve evidence and rebuild on fresh storage.
 4. **Verify every audit chain against the `Q-17` off-host anchor (`MT-320`, `TM-33`):**
 
    ```sh
@@ -138,7 +133,7 @@ Keep both agent and operator origins **blocked** and `ownrmm-server` **stopped**
    OWNRMM_MIGRATION_DATABASE_URL="$NEW_MIG_URL" ownrmm-cli restore quarantine-db
    ```
 
-   What `restore quarantine-db` mechanically invalidates in one atomic transaction (all nine gated by `restore release`):
+   `restore quarantine-db` applies the following changes. The eleven database blockers on release are separate from permission verification.
 
    | Table / artifact | Sanitization action | Effect on reopen |
    | --- | --- | --- |
@@ -150,6 +145,8 @@ Keep both agent and operator origins **blocked** and `ownrmm-server` **stopped**
    | `app.rules` | Disables all enabled signed rules while preserving signatures (`MT-176`) | No signed schedule/trigger runs until post-backup `taken-back-*.json` withdrawals are uploaded. |
    | `app.agent_rollouts` | Sets all `running` rollouts to `paused` (`UP-41`) | Zero agent update offers fire automatically on reopen. |
    | `app.terminals` | Ends all open terminals with `terminal.close` audit entries (`MT-160`) | Zero orphaned terminal rows survive. |
+   | `app.device_uninstall_requests` | Quarantines pending requests and clears all uninstall statements | No old uninstall authorization remains pending. |
+   | `app.devices` | Clears policy statements, IDs and digests | Reassess per-device exceptions before issuing new statements. |
    | Expired retention rows | Purges expired `job_output`, expired patch evidence (`> 400 d`), and stale auth rows (`MT-111`, `MT-292`, `MT-314`) | Cleans `sessions`, `sa_view_uses`, `ceremonies`, and `operator_setup_tokens` past retention. |
 
    > **Important:** `restore quarantine-db` intentionally leaves `app.enrollment_tokens` intact for non-compromise disaster restores (`MT-322` item 10). In a **compromised-server incident**, revoke **every** active enrollment token in Step 5.2 while the public agent origin is still blocked!
@@ -335,7 +332,7 @@ Execute this separate workflow if **Key A** (routine signing key) is lost or sto
 
 ## 8. Recorded isolated lab rehearsal evidence (`P6.3`)
 
-Both drills below were executed on **2026-12-30** on isolated disposable local PostgreSQL `18.7` (`UTF8`/`C`, Apple M5 `aarch64-apple-darwin`, Rust `1.99.1`) with zero live hosts, zero production resources, and **zero production release keys** (`D-12`, `Q-9`). All disposable clusters, temp directories, and throwaway scratch keys were deleted immediately on completion.
+These historical results predate the [permission checks](restore-drill.md#synthetic-permission-regression-p53d). They do not establish grant parity. Both drills below were executed on **2026-12-30** on isolated disposable local PostgreSQL `18.7` (`UTF8`/`C`, Apple M5 `aarch64-apple-darwin`, Rust `1.99.1`) with zero live hosts, zero production resources, and **zero production release keys** (`D-12`, `Q-9`). All disposable clusters, temp directories, and throwaway scratch keys were deleted immediately on completion.
 
 ### 8.1 Automated CI regression proofs
 
