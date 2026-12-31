@@ -15,6 +15,23 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Phase 5 · The public kit
+
+What makes v1.0.0 something anyone can install and read about. Under Q-311, work began before the shadow run. The [Compose package and diagnostics](docker-kit.md) and [two clean installations](self-hosting.md) were checked locally under [TM-61–70](spec/docker-kit.md) (`P5.3a`–`P5.3c`). Independent verification of the [recovery procedures](self-hosting.md#restore-under-quarantine) closed `P5.3d` and `P5.3` on 2026-12-31 (`2563086`). Both source builds missed the 60-second cold target (`Q-312`). `P5.1` and `P5.2` were the macOS and Linux agents, which are not planned. Single sign-on (`P5.4`) comes after 1.0 (Q-136).
+
+- [x] **P5.5 · The documentation site** · Track W, O · Depends on: P5.5a (closed)
+  - Spec: TM-26, TM-42, TM-46. Touches: site/e2e, deploy/site and guides.
+  - [x] An evaluator can find the supported releases and platforms, instructions to verify a signed release, the public security advisories, the private reporting channel, and a way to contribute a redacted lab reproduction. Verify each of these paths from the published guide.
+  - [x] The check is made by a fresh evaluator who follows only public links; any invitation follows Q-43. Check the deployed revision, the navigation, the Content-Security-Policy, and that no third-party request is made.
+  - Evidence: On 2026-12-31 a fresh signed-out evaluator followed only public links from home at `5d66f7e` and found all five paths, including both sign-in boundaries and readable reporting instructions. The 23 built files matched, and two Chromium passes checked seven pages, 98 internal destinations, both synthetic captions and 68 same-origin requests with strict CSP and no scripts or tracking (51 unit and 15 local browser tests passed).
+
+**2026-12-31 · Track O · Installed synchronized backup evidence (`Q-313`, `Q-314`).**
+
+- Backup revision `c8143df` is installed and published on both mirrors. The two 74-entry package lists and 38 runtime files matched the reviewed hashes. The prior package and protected rollback copies are retained.
+- Independent review passed 193 checks. The source boundary test and 41 evidence cases passed during installation. No service or timer changed.
+- Verify [automatic retrieval](restore-drill.md#3-q-17-off-host-audit-anchor-in-nightly-host-backups-wired-2026-12-29-q-7) at the next scheduled run. Keep `Q-48` separation and all recovery gates. A live off-site drill needs separate approval.
+- The separate `P5.5a` site deployment and live checks remain next. Keep the Phase 5 re-audit and release-candidate hostile-server proof in `P6.5b`.
+
 - [x] **P5.5a · Reconcile shipped documentation** · Track W, O · Depends on: P0.7 (closed), P5.3 (closed), P4.5 (closed), P4.7 (closed), P5.5a1 (closed)
   - Spec: TM-26, TM-42, TM-46, [TM-75–78](spec/site-deploy.md). Touches: site, deploy/site, README, CONTRIBUTING and guides.
   - [x] `ownrmm.com` carries the Windows install guide, the signing guide, the self-hosting guide, the architecture and the security document, generated from `docs/` so that there is one copy.
