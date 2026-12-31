@@ -10,10 +10,11 @@ import {
 } from './lib/stack.ts';
 import { settleBeforeNavigating } from './lib/watch.ts';
 
-// P4.5d3 against a real ownrmm-server, PostgreSQL 18, a release store with a signed release, and three
-// simulated PCs: a canary that goes back from the release, one of the next ring, and one whose agent cannot
-// update itself. The server offers nothing in its first five minutes (UP-29), so the canary reports without
-// an offer, which counts all the same (UP-34, item 1).
+// P4.5d3 against a real ownrmm-server, PostgreSQL 18, a release store with a signed release, and simulated PCs.
+// The server offers nothing in its first five minutes (UP-29). Under SR-014 (`Q-310`), only a target that was
+// actually offered a version (`offers > 0`) triggers a fleet-wide `connection_rollback` stop; tests that exercise
+// connection rollbacks mark the target offered via `stack.markRolloutTargetOffered`, and also verify an unoffered
+// (`offers == 0`) target's `timeout_connect` does not trigger a version stop.
 
 const VERSION = '9.1.0';
 
@@ -67,7 +68,7 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 		await page.getByLabel('New site name').fill('Main Office');
 		await page.getByRole('button', { name: 'Create site' }).click();
 		await expect(page.getByText('Site "Main Office" created.')).toBeVisible();
-		await page.getByLabel('Max uses').fill('4');
+		await page.getByLabel('Max uses').fill('5');
 		await page.getByRole('button', { name: 'Create enrollment token' }).click();
 		const token = (await page.getByTestId('issued-enrollment-token').textContent())?.trim() ?? '';
 		const tenantId = await page.getByLabel('Active tenant').inputValue();
@@ -75,10 +76,11 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 		const genuine = new SimulatedAgent(stack, { hostname: 'ROLL-GENUINE' });
 		const peer = new SimulatedAgent(stack, { hostname: 'ROLL-PEER' });
 		const unmatched = new SimulatedAgent(stack, { hostname: 'ROLL-UNMATCHED' });
+		const unoffered = new SimulatedAgent(stack, { hostname: 'ROLL-UNOFFERED' });
 		const standard = new SimulatedAgent(stack, { hostname: 'ROLL-STANDARD' });
 		try {
 			const features = ['inventory.v1', 'job.start-grant', 'update.v1'];
-			for (const agent of [genuine, peer, unmatched, standard]) {
+			for (const agent of [genuine, peer, unmatched, unoffered, standard]) {
 				expect((await agent.enroll(token)).status).toBe(200);
 				await agent.connect({ features });
 			}
@@ -103,7 +105,7 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 				);
 				expect(status).toBe(200);
 			};
-			for (const agent of [genuine, peer, unmatched]) await place(agent, 'canary');
+			for (const agent of [genuine, peer, unmatched, unoffered]) await place(agent, 'canary');
 
 			// 1. Unmatched `timeout_connect` for 9.1.0 before any rollout bars only ROLL-UNMATCHED.
 			unmatched.sendUpdateStatus(VERSION, 'rolled_back', 'timeout_connect');
@@ -122,14 +124,14 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 			await expect(async () => {
 				await page.getByRole('button', { name: /^(See which PCs it reaches|Look again)$/ }).click();
 				await expect(
-					page.getByRole('button', { name: `Roll out ${VERSION} to 3 PCs` })
+					page.getByRole('button', { name: `Roll out ${VERSION} to 4 PCs` })
 				).toBeVisible({
 					timeout: 2_000
 				});
 			}).toPass({ timeout: 30_000 });
 			await page.getByLabel('Waiting time in hours').fill('0');
 			await page.getByLabel('Reason').fill('Unmatched check');
-			await page.getByRole('button', { name: `Roll out ${VERSION} to 3 PCs` }).click();
+			await page.getByRole('button', { name: `Roll out ${VERSION} to 4 PCs` }).click();
 			await expect(page.getByTestId('rollouts-notice')).toContainText('has started');
 
 			const view = page.getByTestId('rollout-view');
@@ -146,12 +148,32 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 			await expect(page.getByTestId('rollout-notice')).toHaveText('1 PC set aside.');
 			await expect(lines).not.toContainText('Stopped');
 
-			// End 9.1.0 so ROLL-GENUINE remains a genuine target of an ended 9.1.0 rollout.
+			// 1b. SR-014 (`Q-310`): an unoffered (`offers == 0`) target reporting `timeout_connect`
+			// bars only itself; setting it aside clears the ordinary stop and leaves no version stop.
+			unoffered.sendUpdateStatus(VERSION, 'rolled_back', 'timeout_connect');
+			const unofferedRow = page.getByRole('row').filter({ hasText: 'ROLL-UNOFFERED' });
+			await expect(async () => {
+				await view.getByRole('button', { name: 'Refresh' }).click();
+				await expect(unofferedRow).toContainText(
+					'the new program did not reach the server in time',
+					{ timeout: 2_000 }
+				);
+			}).toPass({ timeout: 30_000 });
+			await unofferedRow.getByRole('checkbox').check();
+			await page.getByRole('button', { name: 'Set aside (1)…' }).click();
+			await page.getByLabel('Reason').fill('Unoffered target rollback');
+			await page.getByRole('button', { name: 'Set 1 PC aside' }).click();
+			await expect(page.getByTestId('rollout-notice')).toHaveText('1 PC set aside.');
+			await expect(lines).not.toContainText('Stopped');
+
+			// Mark ROLL-GENUINE offered (`offers = 1`) before ending 9.1.0 so it remains a genuinely
+			// offered target of an ended 9.1.0 rollout (`SR-014`, `Q-310`).
+			stack.markRolloutTargetOffered(genuine.deviceId!, VERSION);
 			await view.getByRole('button', { name: 'End…' }).click();
 			await view.getByRole('button', { name: 'End the rollout' }).click();
 			await expect(lines).toContainText('Ended by a person.');
 
-			// 2. Start lower version 9.0.0; set aside ROLL-UNMATCHED so 9.0.0 is unstopped.
+			// 2. Start lower version 9.0.0; set aside barred PCs so 9.0.0 is unstopped.
 			await page.getByLabel('Version', { exact: true }).selectOption('9.0.0');
 			await page.getByRole('button', { name: /^(See which PCs it reaches|Look again)$/ }).click();
 			await expect(page.getByRole('button', { name: 'Roll out 9.0.0 to 3 PCs' })).toBeVisible();
@@ -159,14 +181,12 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 			await page.getByLabel('Reason').fill('Lower version check');
 			await page.getByRole('button', { name: 'Roll out 9.0.0 to 3 PCs' }).click();
 			await expect(page.getByTestId('rollouts-notice')).toContainText('has started');
-			await page
-				.getByRole('row')
-				.filter({ hasText: 'ROLL-UNMATCHED' })
-				.getByRole('checkbox')
-				.check();
-			await page.getByRole('button', { name: 'Set aside (1)…' }).click();
+			for (const name of ['ROLL-UNMATCHED', 'ROLL-UNOFFERED']) {
+				await page.getByRole('row').filter({ hasText: name }).getByRole('checkbox').check();
+			}
+			await page.getByRole('button', { name: 'Set aside (2)…' }).click();
 			await page.getByLabel('Reason').fill('Barred from 9.1.0');
-			await page.getByRole('button', { name: 'Set 1 PC aside' }).click();
+			await page.getByRole('button', { name: 'Set 2 PCs aside' }).click();
 			await expect(lines).not.toContainText('Stopped');
 
 			// 3. ROLL-GENUINE reports a LATE matched `timeout_connect` for ended 9.1.0 -> pauses lower 9.0.0 (`Q-248`, `Q-254`).
@@ -195,18 +215,18 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 			await page.getByLabel('Reason').fill('Retry lower after restart');
 			await page.getByRole('button', { name: 'Roll out 9.0.0 to 2 PCs' }).click();
 			await expect(page.getByTestId('rollouts-notice')).toContainText('has started');
-			for (const name of ['ROLL-GENUINE', 'ROLL-UNMATCHED']) {
+			for (const name of ['ROLL-GENUINE', 'ROLL-UNMATCHED', 'ROLL-UNOFFERED']) {
 				await page.getByRole('row').filter({ hasText: name }).getByRole('checkbox').check();
 			}
-			await page.getByRole('button', { name: 'Set aside (2)…' }).click();
-			await page.getByLabel('Reason').fill('Both barred by 9.1.0');
-			await page.getByRole('button', { name: 'Set 2 PCs aside' }).click();
-			await expect(page.getByTestId('rollout-notice')).toHaveText('2 PCs set aside.');
+			await page.getByRole('button', { name: 'Set aside (3)…' }).click();
+			await page.getByLabel('Reason').fill('Barred by 9.1.0');
+			await page.getByRole('button', { name: 'Set 3 PCs aside' }).click();
+			await expect(page.getByTestId('rollout-notice')).toHaveText('3 PCs set aside.');
 			await expect(lines).toContainText('Stopped.');
 
 			expect(errors).toEqual([]);
 		} finally {
-			for (const agent of [genuine, peer, unmatched, standard]) await agent.disconnect();
+			for (const agent of [genuine, peer, unmatched, unoffered, standard]) await agent.disconnect();
 		}
 	});
 
@@ -293,7 +313,11 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 			const lines = page.getByTestId('rollout-situation');
 			await expect(lines).toContainText('1 PC holds the ring Standard up.');
 
-			// The canary goes back.
+			// The canary goes back. Under SR-014 (`Q-310`), mark it offered (`offers = 1`) for `timeout_connect`
+			// so the server treats it as a genuine connection rollback rather than an unoffered claim.
+			if (reason === 'timeout_connect') {
+				stack.markRolloutTargetOffered(canary.deviceId!, VERSION);
+			}
 			canary.sendUpdateStatus(VERSION, 'rolled_back', reason);
 			await expect(async () => {
 				await view.getByRole('button', { name: 'Refresh' }).click();

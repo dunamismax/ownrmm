@@ -447,3 +447,16 @@ export class TerminalSession {
 		if (ws && ws.readyState <= WebSocket.OPEN) ws.close(1000);
 	}
 }
+
+export type TerminalOutcomeAction = 'sign_out' | 'refresh_session' | 'reload_device';
+
+/**
+ * Decides the console-session follow-up for a terminal end (RT-48, RT-63, TM-35).
+ * Close code `4401` is reserved strictly for ended or changed sessions and signs out
+ * immediately without waiting on an HTTP round-trip.
+ */
+export function terminalOutcomeAction(outcome: TerminalOutcome): TerminalOutcomeAction {
+	if (outcome.kind === 'closed' && outcome.code === 4401) return 'sign_out';
+	if (outcome.kind === 'closed' && outcome.code === 4403) return 'refresh_session';
+	return 'reload_device';
+}

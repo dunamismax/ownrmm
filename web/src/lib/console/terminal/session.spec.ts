@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	clampSize,
@@ -10,6 +11,7 @@ import {
 	PASTE_BYTES,
 	SILENT_MS,
 	STARTING_MS,
+	terminalOutcomeAction,
 	TerminalSession,
 	terminalUrl,
 	type LastInput,
@@ -450,5 +452,35 @@ describe('RT-48 the end', () => {
 		const running = open();
 		vi.advanceTimersByTime(STARTING_MS * 2);
 		expect(running.outcomes).toEqual([]);
+	});
+
+	it('RT-48 / RT-63 / TM-35: 4401 signs out directly without waiting on a follow-up session check', () => {
+		expect(terminalOutcomeAction({ kind: 'closed', code: 4401, asked: true })).toBe('sign_out');
+		expect(terminalOutcomeAction({ kind: 'closed', code: 4401, asked: false })).toBe('sign_out');
+		expect(terminalOutcomeAction({ kind: 'closed', code: 4403, asked: true })).toBe(
+			'refresh_session'
+		);
+		expect(terminalOutcomeAction({ kind: 'closed', code: 1006, asked: true })).toBe(
+			'reload_device'
+		);
+		expect(
+			terminalOutcomeAction({
+				kind: 'ended',
+				reason: 'exited',
+				exitCode: 0,
+				outputDropped: false
+			})
+		).toBe('reload_device');
+		expect(terminalOutcomeAction({ kind: 'refused', reason: 'busy' })).toBe('reload_device');
+
+		const pageSource = readFileSync(
+			new URL(
+				'../../../routes/devices/[tenantId]/[deviceId]/terminal/+page.svelte',
+				import.meta.url
+			),
+			'utf8'
+		);
+		expect(pageSource).toContain('consoleStore.handleUnauthorized()');
+		expect(pageSource).not.toContain('consoleStore.api.getSession()');
 	});
 });

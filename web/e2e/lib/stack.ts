@@ -131,6 +131,12 @@ export type IsolatedStack = {
 	expireStepUp: () => void;
 	/** Moves a device's `enrolled_at` back by `daysAgo` in the throwaway test database for rolling-year latency tests. */
 	backdateDeviceEnrollment: (deviceId: string, daysAgo: number) => void;
+	/**
+	 * Marks a device's target row for `version` as offered (`offers >= 1`) directly in the throwaway
+	 * test database. A freshly started test server holds offers for 5 minutes (`UP-29`), while
+	 * `SR-014` (`Q-310`) requires `offers > 0` before a `timeout_connect` triggers a version stop.
+	 */
+	markRolloutTargetOffered: (deviceId: string, version: string) => void;
 	/** Kills the server's process without a word, as a crash does, and starts it again on the same database and ports. */
 	crash: () => Promise<void>;
 	stop: () => Promise<void>;
@@ -460,6 +466,44 @@ export async function startIsolatedStack(
 				);
 				if (moved.status !== 0 || moved.stdout.trim() !== deviceId) {
 					throw new Error(`could not backdate device enrollment: ${moved.stderr}`);
+				}
+			},
+			markRolloutTargetOffered: (deviceId, version) => {
+				if (!/^[0-9a-f-]{36}$/.test(deviceId)) throw new Error('not the id of a device');
+				const parsed = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+				if (!parsed) throw new Error(`not a semantic version: ${version}`);
+				const parts = parsed.slice(1).map(Number);
+				if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 65_535)) {
+					throw new Error(`version component out of range: ${version}`);
+				}
+				const updated = spawnSync(
+					'psql',
+					[
+						'-qAt',
+						'-v',
+						'ON_ERROR_STOP=1',
+						'-c',
+						`UPDATE app.agent_rollout_targets AS x
+						 SET offers = GREATEST(x.offers, 1),
+						     state = CASE WHEN x.state = 'waiting' THEN 'offered' ELSE x.state END,
+						     offered_at = COALESCE(x.offered_at, now()),
+						     asked_at = COALESCE(x.asked_at, now())
+						 FROM app.agent_rollouts AS r
+						 WHERE x.rollout_id = r.id
+						   AND x.device_id = '${deviceId}'
+						   AND x.was_target
+						   AND r.version = ARRAY[${parts.join(', ')}]
+						 RETURNING x.device_id`
+					],
+					{
+						env: cleanEnv({ ...psqlEnv(admin), PGDATABASE: database }),
+						stdio: ['ignore', 'pipe', 'pipe'],
+						encoding: 'utf8'
+					}
+				);
+				const rows = updated.stdout.trim().split('\n').filter(Boolean);
+				if (updated.status !== 0 || rows.length === 0 || rows.some((row) => row !== deviceId)) {
+					throw new Error(`could not mark rollout target offered: ${updated.stderr}`);
 				}
 			},
 			crash: async () => {

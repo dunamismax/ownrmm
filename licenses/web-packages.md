@@ -60,7 +60,7 @@ The full tree behind those 23 packages: every package pnpm installed, with the v
 cd web && pnpm licenses list --json
 ```
 
-By license: MIT 150, Apache-2.0 21, BSD-2-Clause 8, ISC 7, MPL-2.0 4, BlueOak-1.0.0 3, BSD-3-Clause 2. Total: 195 packages under 186 names, because some are there in two versions (counted again on 2026-12-26, with `@xterm/headless`; the table agrees with the command, row for row).
+By license: MIT 150, Apache-2.0 21, BSD-2-Clause 8, ISC 7, MPL-2.0 4, BlueOak-1.0.0 3, BSD-3-Clause 2. Total: 195 packages under 186 names, because some are there in two versions (re-verified on 2026-12-30 after updating transitive `minimatch` to `11.0.31` and `@isaacs/nonrecursive-glob-match` to `1.1.14`; the table agrees with the command, row for row).
 
 | Package | Version | License |
 | --- | --- | --- |
@@ -80,7 +80,7 @@ By license: MIT 150, Apache-2.0 21, BSD-2-Clause 8, ISC 7, MPL-2.0 4, BlueOak-1.
 | `@humanfs/types` | `0.15.0` | Apache-2.0 |
 | `@humanwhocodes/module-importer` | `1.0.1` | Apache-2.0 |
 | `@humanwhocodes/retry` | `0.4.3` | Apache-2.0 |
-| `@isaacs/nonrecursive-glob-match` | `1.1.9` | BlueOak-1.0.0 |
+| `@isaacs/nonrecursive-glob-match` | `1.1.14` | BlueOak-1.0.0 |
 | `@jridgewell/gen-mapping` | `0.3.13` | MIT |
 | `@jridgewell/remapping` | `2.3.5` | MIT |
 | `@jridgewell/resolve-uri` | `3.1.3` | MIT |
@@ -198,7 +198,7 @@ By license: MIT 150, Apache-2.0 21, BSD-2-Clause 8, ISC 7, MPL-2.0 4, BlueOak-1.
 | `locate-path` | `6.0.0` | MIT |
 | `magic-string` | `0.30.21` | MIT |
 | `magic-string` | `1.5.1` | MIT |
-| `minimatch` | `11.0.19` | BlueOak-1.0.0 |
+| `minimatch` | `11.0.31` | BlueOak-1.0.0 |
 | `mri` | `1.2.0` | MIT |
 | `mrmime` | `2.0.1` | MIT |
 | `ms` | `2.1.3` | MIT |

@@ -17,6 +17,7 @@
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 	import {
+		terminalOutcomeAction,
 		terminalUrl,
 		type LastInput,
 		type TerminalOutcome,
@@ -185,6 +186,13 @@
 		// Closing the question leaves nothing to answer: what it speaks of has ended.
 		const isAsked = leaveDialog?.open === true;
 		if (isAsked) stay();
+		const action = terminalOutcomeAction(ended);
+		if (action === 'sign_out') {
+			// RT-48, RT-63, TM-35: 4401 is reserved strictly for ended or changed sessions.
+			// Evict the transcript and sign out immediately even if the server becomes unreachable.
+			consoleStore.handleUnauthorized();
+			return;
+		}
 		// RT-50, item 3: at once, and only if the focus was the terminal's.
 		isWordsFocused =
 			isAsked ||
@@ -195,13 +203,8 @@
 		words = outcomeWords(ended, lastInput);
 		await tick();
 		if (isWordsFocused) wordsBox?.focus();
-		if (ended.kind === 'closed' && ended.code === 4401) {
-			// The console asks who is there, and shows the sign-in if nobody is.
-			await consoleStore.api.getSession().catch(() => undefined);
-			return;
-		}
 		// A role may have changed, and with it what is offered here.
-		if (ended.kind === 'closed' && ended.code === 4403) {
+		if (action === 'refresh_session') {
 			await consoleStore.refreshSession().catch(() => undefined);
 		}
 		await read(tenantId, deviceId);
