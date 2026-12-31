@@ -259,10 +259,21 @@ self_test() {
   if scan_binary agent no "$dir/empty.exe" > /dev/null 2>&1; then
     fail "self-test expected empty file to fail"
   fi
-  ln -s "$clean" "$dir/link.exe"
-  cases=$((cases + 1))
-  if scan_binary agent no "$dir/link.exe" > /dev/null 2>&1; then
-    fail "self-test expected symlinked file to fail"
+  if MSYS=winsymlinks:nativestrict CYGWIN=winsymlinks:nativestrict ln -s "$clean" "$dir/link.exe" 2>/dev/null \
+    && [[ -L "$dir/link.exe" ]]; then
+    cases=$((cases + 1))
+    if scan_binary agent no "$dir/link.exe" > /dev/null 2>&1; then
+      fail "self-test expected symlinked file to fail"
+    fi
+  else
+    case "$(uname -s)" in
+      MINGW*|MSYS*|CYGWIN*)
+        echo "check-binary-hygiene.sh: skipping symlink self-test (host cannot create native symlinks)" >&2
+        ;;
+      *)
+        fail "self-test could not create symlink $dir/link.exe"
+        ;;
+    esac
   fi
 
   # 3. Every forbidden rule in ASCII (and verify zero secret bytes leak to stderr).
