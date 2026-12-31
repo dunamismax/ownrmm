@@ -1,82 +1,55 @@
-# Deploying ownrmm.com
+# Deploying the static site
 
-The project site in `site/` is static files with no JavaScript (D-8). On `ubuntu-vm` Caddy serves them straight from the live release: there is no unit, no port, no database and no settings file. The deploy follows the host's web platform contract (`docs/web-platform.md` in the owner's `ubuntu-vm-backup` repository, which wins where this file differs): build and test outside the host-wide lock, then stage, check, switch and verify inside it, and fix forward only.
+Caddy serves the public project site from the absolute current link under its existing release directory. There is no application service, account credential, runtime package or database in this release. Keep the existing DNS, backup registration and proxy configuration. The host web platform contract and privilege manual govern deployment (`docs/web-platform.md` and `docs/PRIVILEGES.md` in the host backup repository). See [TM-75–78](../../docs/spec/site-deploy.md). This procedure updates an existing site only. A missing incumbent or changed fragment requires separate review.
 
-| What | Where |
-| --- | --- |
-| Releases | `/srv/www/ownrmm.com/releases/<commit>`, the live one at `current` (`REVISION`, `build/`, `deploy/`) |
-| Caddy site | `/etc/caddy/sites/ownrmm.com.caddy`, from [`ownrmm.com.caddy`](ownrmm.com.caddy), changed only through `caddy-apply` |
-| Build work | `/home/sawyer/web-work/ownrmm.com-<commit>/`, as `sawyer` |
-| Backup | The `ownrmm.com` entry in the host's `config/applications.json` (kind `site`, no entry point) |
-| What is live | `readlink /srv/www/ownrmm.com/current`, and `https://ownrmm.com/version.txt` |
+## Before deployment
 
-DNS for `ownrmm.com` and `www.ownrmm.com` points straight at the host (Cloudflare "DNS only", no `AAAA`), so Caddy gets and renews both certificates itself. Changing DNS is the owner's (Q-7), and so is the host's `cloudflare-ddns` list, which keeps fixed records pointing at the host's changing address.
+Use one exclusive session. Read the host contract and privilege manual, confirm the site’s existing backup registration, review the exact commit and control files on the trusted workstation, and verify green CI and both mirror tips. Confirm current, both revision files, the external version and installed fragment agree with the incumbent. Check free space, the candidate port, toolchain, isolated builder, protected directories and the host tools. The candidate and release parents must share a filesystem. Stop if another build or deployment is active. Never run the checkout or builder output as root.
 
-The headers every answer carries are [`site/scripts/lib/security-headers.js`](../../site/scripts/lib/security-headers.js), written out in the fragment. [`site/scripts/smoke.js`](../../site/scripts/smoke.js) compares each answer with that file, so a header that drifts fails the deploy rather than going live unnoticed.
-
-## Before changing the fragment
-
-Try it on the Mac with a local Caddy (the host runs 2.11.9) against a fresh build:
+Run the [site and operations gates](../../AGENTS.md#4-git), including these local checks, in order. Use the pinned tools and the unprivileged workstation account.
 
 ```sh
-(cd site && pnpm build) && deploy/site/try-fragment.sh
+python3 -B deploy/site/test-release.py -b
+(cd site && pnpm check && pnpm lint && pnpm test && pnpm build && pnpm e2e --project chromium)
+deploy/site/try-fragment.sh
 ```
 
-## First time only
+## Prepare, inspect and activate
 
-As `sawyer` on the host, check out the repository:
+From the clean main checkout on the trusted workstation, set REVIEWED_SHA to the full independently reviewed commit and ROOT_DESTINATION to the approved root SSH destination from the host manual. Use a previously verified SSH host key. Run the first command alone.
 
 ```sh
-git clone https://github.com/dunamismax/ownrmm.git ~/github/ownrmm
+python3 -I deploy/site/publish.py build "$REVIEWED_SHA" "$ROOT_DESTINATION"
 ```
 
-## Every deploy
+Both public main tips must match the pin. The workstation exports the exact deployment controls, smoke imports and static asset hashes from Git. The receiver checks the transfer digest, uses a fresh protected directory in the host review parent and verifies the driver before each step. Before the driver starts and again when it enters each phase, the private root-owned review directory must be 0700. Sync expects only `release.py`. Build also requires `start`. Activation also requires `ready`. Every file must be root-owned, 0600, regular, nonempty and single-linked, at most 8 MiB. Any unexpected entry stops the operation. The public smoke modules are installed separately under the protected candidate parent so an unprivileged process can read them.
 
-1. Push the commit to `main`.
-2. As `sawyer` on the host, build and test it in a fresh work directory. Nothing live changes:
+The host takes its deploy lock to fast-forward the clean checkout as its owner and run unprivileged conformance on the complete site export. That export contains the site, site deployment directory and the five guide sources. The static export excludes the separate [Docker kit](../../docs/docker-kit.md). At `69c16dd` the repository-wide check reported three unrelated findings in that kit, one `container-runtime` for the Node build stage and two `own-postgres` for database image declarations. The static check uses the unmodified checker on every file in its export. Passing it establishes conformance only for that export.
 
-   ```sh
-   cd ~/github/ownrmm && git pull --ff-only && deploy/site/prepare.sh
-   ```
+A checker refusal reports only the total and fixed category counts. Unknown categories appear as `other`. The protected review parent retains one safe category per finding in a 0600 sibling file named after the review directory with the suffix `.conformance`. A checker execution error, malformed summary or excessive output stops the deployment without relying on partial counts. Both outcomes require investigation before another attempt. Reproduce findings privately on the same export. Never paste raw checker output into a log or message.
 
-   It refuses a checkout with changes or a commit that is not `origin/main`, exports the commit with `git archive`, and in `site/` runs `pnpm install --frozen-lockfile`, `check`, `lint`, `test`, `build`, the browser tests in Chromium (CI runs all five browser projects on every push), and the smoke check against the build with its `version.txt`. It then assembles the release and prints the cutover command.
+Outside the lock the checkout owner streams the same commit’s Git archive to the isolated build account. Only the per-commit work directory is writable in the build tree. The pinned wrapper runs frozen install, check, lint, tests, build, Chromium and local revision smoke. The locked Playwright installer runs with `--only-shell --no-remove chromium` in the private browser path under that work directory. It can also fetch its matching FFmpeg. Stop on any browser or system library failure. Never install system packages, use an administrator cache or skip the browser check.
 
-3. As root, run the command `prepare.sh` printed:
-
-   ```sh
-   /usr/local/sbin/with-deploy-lock /home/sawyer/web-work/ownrmm.com-<commit>/src/deploy/site/cutover.sh /home/sawyer/web-work/ownrmm.com-<commit>
-   ```
-
-The cutover runs in one locked process and stops at the first failure, naming the step. Its steps are numbered from 2, because `prepare.sh` was step 1:
-
-2. **Stage** the release as `releases/<commit>`, root-owned and read-only to everyone else, checked against the prepared checksums, with no script in it.
-3. **Check** the fragment with `caddy-apply --check`, as the `caddy` user would load it, if it differs from the installed one. Nothing a reader sees has changed yet.
-4. **Switch** `current` to the release, atomically. From here the new files are live.
-5. **Caddy**, only if the fragment changed: `caddy-apply ownrmm.com <fragment>`, which validates, installs, reloads and confirms.
-6. **Public check** over HTTPS through this host's Caddy, with the real names and certificates: the smoke check with `--public` and `--revision` (every file the home page loads, the headers on `200`, `304`, `404` and `405`, types and caching, `robots.txt`, the commit in `/version.txt`, and the redirects from `http://` and `www` to the apex). It then confirms that no other site, unit or shared Caddy file changed, and logs `web-deploy` to the journal.
-
-## After a Playwright update
-
-A Playwright version works with one exact Chromium build. When `site/` moves to a version that needs a newer one, `prepare.sh` fails in the browser tests until the build account has that build. Install it as `sawyer` on the host, from the checkout:
+The installed promotion tool copies only the revision and built files once. The helper checks the protected copy, adds the reviewed fragment as `deploy/Caddyfile` and a full `SHA256SUMS` beside `REVISION`, checks the unchanged fragment through `caddy-apply --check` and runs `static-probe` in candidate mode. The helper reports phase success. Use separate verification for detailed test and probe counts. Confirm the build step passed, the controls digest matches, the incumbent still serves, and the candidate and recorded inventory agree. Only then run the second command with the same inputs.
 
 ```sh
-cd ~/github/ownrmm && git pull --ff-only && cd site && node-26 pnpm install --frozen-lockfile
-node-26 pnpm exec playwright install --dry-run chromium       # what it would fetch, and where
-node-26 pnpm exec playwright install --no-remove chromium
+python3 -I deploy/site/publish.py activate "$REVIEWED_SHA" "$ROOT_DESTINATION"
 ```
 
-- **Always pass `--no-remove`.** Other sites' builds share `~/.cache/ms-playwright`, and without it Playwright deletes builds it thinks nobody uses.
-- **Install from the checkout, not from a work directory,** and leave its `node_modules` in place. Playwright records which folder uses a build, and a later install for another site may delete a build whose folder is gone.
-- **Never pass `--with-deps`.** It installs system packages, and the host is shared. If Chromium lacks a system library, stop and ask the owner.
+Activation verifies the tips and controls again and holds the inherited host lock. It rechecks the checkout, protected inventory, incumbent, unrelated links, units and shared proxy files. It renames the same candidate into the absent immutable destination, verifies every checksum as the serving account, and atomically replaces the absolute current link. It never applies a fragment or reloads Caddy. It requires `static-probe` in live mode and runs the reviewed public revision smoke over local HTTPS as an unprivileged account. Check the deployment journal event, the actual link and revisions and unchanged unrelated state.
 
-## If a deploy fails
+## Public verification and cleanup
 
-Up to and including cutover step 3 the previous release is still serving and nothing needs cleaning up. If cutover step 5 or 6 fails, the new release is live: read the cutover's output and `journalctl -u caddy`, fix the cause in a new commit, and deploy that. Never point `current` back at an older release. If the check missed something, extend `site/scripts/smoke.js` in the same commit.
-
-## Checks
+Run the public smoke independently on the workstation using the same revision.
 
 ```sh
-node site/scripts/smoke.js https://ownrmm.com --public     # from anywhere, after a deploy
-curl -s https://ownrmm.com/version.txt                       # the live commit
-curl -sI https://www.ownrmm.com/ | grep -iE '^HTTP|^location'  # 301 to https://ownrmm.com/
+node site/scripts/smoke.js https://ownrmm.com --public --revision "$REVIEWED_SHA"
 ```
+
+Verify all seven pages and assets, canonical addresses, cached responses, security headers, redirects with path and query, 404, 405 and version. With a fresh browser visit the home page, index and five guides. Compare headings, code blocks, navigation and anchors against the committed Markdown. Verify both synthetic captions, platform and release distinctions, and review disclosures. Record counts of requests, third-party origins, scripts, tracking and errors. Require zero for the last four. Do not file a report or invite anyone.
+
+Only after all checks pass, confirm the transient unit has exited and the release is independent of the work directory. As the isolated builder, inspect and remove only its exact `/var/lib/web-build/work/ownrmm.com-<full-reviewed-commit>` directory, including its private home and browsers. Validate the full commit, owner and real path first. Refuse linked work paths, unexpected mounts, active work and wildcard cleanup. Do not follow links inside the workspace. Leave the parent, other builds, protected controls, evidence and immutable releases alone.
+
+## Failure
+
+Stop and preserve failed work, candidate, controls and evidence. Check the actual link, HTTPS bytes, active proxy configuration and unrelated state. Before the switch the incumbent stays live. After a switch leave the observed release in place and fix forward from a new reviewed commit. Never overwrite an existing destination, reuse an unverified candidate or repoint current to an older release. Investigate a missing dependency or changed fragment separately.

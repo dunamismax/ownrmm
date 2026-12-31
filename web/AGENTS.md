@@ -34,18 +34,7 @@ pnpm e2e:server                   # pnpm e2e with that stack behind the origin: 
 
 ### The public site's deploy
 
-[deploy/site/README.md](../deploy/site/README.md) is the runbook and says what each step checks.
-
-```sh
-(cd site && pnpm build) && deploy/site/try-fragment.sh   # on the Mac, after changing ownrmm.com.caddy: needs caddy
-
-# On ubuntu-vm, after the commit is on origin/main. First, as sawyer; nothing live changes:
-cd ~/github/ownrmm && git pull --ff-only && deploy/site/prepare.sh
-# Then as root, the command prepare.sh printed:
-/usr/local/sbin/with-deploy-lock /home/sawyer/web-work/ownrmm.com-<commit>/src/deploy/site/cutover.sh /home/sawyer/web-work/ownrmm.com-<commit>
-
-node site/scripts/smoke.js https://ownrmm.com --public --revision <commit>   # from anywhere, afterwards
-```
+Use [the public site runbook](../deploy/site/README.md). From the repository root, run `python3 -B deploy/site/test-release.py -b`, the site gate and `deploy/site/try-fragment.sh` sequentially. The workstation entry point is `deploy/site/publish.py`. Build and activate are separate operations on the same reviewed commit. The isolated builder runs `prepare.sh` on a Git export. Only independently reviewed controls may perform the locked switch. Keep the guide list, allowed static asset set, smoke imports and tests together. Never use an administrator browser cache, run checkout or builder code as root, or reload the proxy for this deployment.
 
 ## Web invariants
 

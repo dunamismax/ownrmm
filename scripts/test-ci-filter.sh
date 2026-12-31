@@ -92,6 +92,9 @@ expect_jobs "the public site does not start the console's jobs" "$site_only" sit
 expect_jobs "a public site edit beside a console edit still starts server tests" "false true false true false false true" site/package.json web/src/app.css
 expect_jobs "a repository script" "false false false false true" scripts/ci-filter.sh
 expect_jobs "the local Windows agent check and lab helper scripts" "false false false false true" scripts/check-windows-agent.sh scripts/lab-windows.sh
+for path in deploy/site/{common.sh,prepare.sh,publish.py,release.py,test-release.py,ownrmm.com.caddy,try-fragment.sh} docs/spec/site-deploy.md; do
+  expect_jobs "site deployment starts site and ops for $path" "false false false false true false true" "$path"
+done
 expect_jobs "a deploy script" "false false false false true" deploy/update.sh
 for path in deploy/docker/{compose.yaml,Dockerfile,Dockerfile.dockerignore,Caddyfile,provision.sh,roles.sql,restore-prepare.sql,restore-grants.sql,test-restore.sh,caddy/go.sum,test-edge.mjs,app.sh,doctor.sh,doctor.py,test-signin.mjs,test.override.yaml,start.sh,test-start.sh,test-browser.mjs,native-build.sh,native-init.sh,native-start.sh,native-caddy.service,test-native.sh,proxy-notices.sh,test-marks.sh} \
             licenses/docker/{caddy,caddy-ratelimit,postgresql}.txt scripts/test-docker-kit.sh; do

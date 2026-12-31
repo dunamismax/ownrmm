@@ -15,6 +15,19 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+- [x] **P5.5a1 · Align static site deployment with the host privilege boundaries** · Track O with P and W · Depends on: P0.7 (closed), generated P5.5a guides (`ffdc55a`)
+  - Spec: TM-26, TM-42, TM-46, [TM-75–78](spec/site-deploy.md). Touches: deploy/site, CI filter, site deployment spec and manuals.
+  - [x] Verify independent controls and clean pinned source, isolated preparation with Chromium, single protected promotion, full candidate validation, unchanged-fragment checks and atomic locked activation with fix-forward handling in disposable fixtures.
+  - Evidence: On the `69c16dd` baseline, the complete static export passed scoped conformance locally, the site passed 51 unit and 15 Chromium tests and revision smoke, and the adapted local probe matched 24 files including seven HTML pages and verified a real 404. The corrected controls passed 57 helper tests, ten independent recheck scenarios, 51 workflow cases, 222 filter cases, Docker kit configuration checks and local fragment smoke.
+  - Real host execution, live HTTPS and external browser verification remain under [P5.5a](../BUILD.md#phase-5--the-public-kit).
+
+**2026-12-31 · Tracks W and O · Generated the `P5.5a` documentation site.**
+
+- The [guide index](../site/src/routes/docs/+page.svelte) and five prerendered guides use the Markdown sources from `a5b0d60`. The site ships no scripts and labels the console examples as synthetic.
+- The site gate passed across five browser projects. The [smoke check](../site/scripts/smoke.js) covered all seven pages through local Caddy. All 214 CI filter cases passed, including site coverage for each guide and Rust coverage for the Windows guide.
+- Next is the separate solo site deployment and live verification under `Q-7`. Leave `P5.5a` open until then and reserve `P5.5` for the fresh evaluation. Keep the Phase 5 re-audit and release-candidate hostile-server proof in `P6.5b`.
+- The approved `Q-313` backup change and retrieval verification remain separate and pending. A live off-site restore still needs approval.
+
 **2026-12-31 · Tracks O and S · Reconciled the `P5.5a` sources.**
 
 - The [README](README.md) and [architecture](docs/architecture.md) separate lab evidence, unsupported targets and pending release checks. The audit was internal. Review of subsequent changes and a repeat of the hostile-server proof remain in `P6.5b`.
