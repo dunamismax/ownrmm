@@ -15,7 +15,7 @@ use ownrmm_agent_core::sim::SimulatedStorage;
 use ownrmm_agent_core::store::{IDENTITY_CACHE_PATH, IdentityState, StoreError, read_identity_state, write_atomic};
 use ownrmm_agent_core::tls::TlsPinSet;
 use ownrmm_agent_core::transport::{AgentOrigin, HttpProxy};
-use ownrmm_agent_core::trust::{TRUST_RECORD_PATH, Trust, TrustRecord, TrustText, same_trust};
+use ownrmm_agent_core::trust::{FLOOR_ENGAGED_PATH, TRUST_RECORD_PATH, Trust, TrustRecord, TrustText, same_trust};
 use ownrmm_proto::encoding::Sha256Hex;
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::intent::TrustAnchor;
@@ -1292,7 +1292,10 @@ pub fn undo(storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), Refusal
         // The record goes before the configuration: a cut in between leaves a PC that runs nothing.
         match joined.as_deref() {
             _ if settled => {}
-            Some(word) if word == JOIN_NEW.as_bytes() => remove(storage, TRUST_RECORD_PATH)?,
+            Some(word) if word == JOIN_NEW.as_bytes() => {
+                remove(storage, TRUST_RECORD_PATH)?;
+                remove(storage, FLOOR_ENGAGED_PATH)?;
+            }
             Some(word) if word == JOIN_LEFT.as_bytes() => {
                 if let Ok(Some(record)) = TrustRecord::read(storage, 0) {
                     let record = record.left();
@@ -1536,8 +1539,8 @@ pub fn self_check_portable() -> Result<(), String> {
 #[must_use]
 pub const fn removal_keep_passes() -> [&'static [&'static str]; 3] {
     [
-        &[REMOVAL_MARK, PROOF_FILE_NAME, CONFIG_FILE_NAME, TRUST_RECORD_PATH],
-        &[REMOVAL_MARK, PROOF_FILE_NAME, TRUST_RECORD_PATH],
+        &[REMOVAL_MARK, PROOF_FILE_NAME, CONFIG_FILE_NAME, TRUST_RECORD_PATH, FLOOR_ENGAGED_PATH],
+        &[REMOVAL_MARK, PROOF_FILE_NAME, TRUST_RECORD_PATH, FLOOR_ENGAGED_PATH],
         &[REMOVAL_MARK, PROOF_FILE_NAME],
     ]
 }

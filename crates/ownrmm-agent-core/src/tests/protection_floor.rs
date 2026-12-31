@@ -45,7 +45,8 @@ use crate::os::{
 use crate::sim::{FaultRule, ScriptedRecv, SimulatedDefenderBackend, SimulatedDriver, SimulatedTransport, WriteFault};
 use crate::store::{POLICY_CACHE_PATH, VerifiedPolicy, open_record};
 use crate::trust::{
-    LocalTrustAction, LocalTrustOutcome, LocalTrustRequest, TRUST_RECORD_PATH, TrustKeeper, TrustRecord, TrustText,
+    FLOOR_ENGAGED_PATH, LocalTrustAction, LocalTrustOutcome, LocalTrustRequest, TRUST_RECORD_PATH, TrustKeeper,
+    TrustRecord, TrustText,
 };
 use crate::uninstall::LocalUninstallAction;
 use crate::update;
@@ -330,6 +331,9 @@ impl AgentDriver for RefusalSpyDriver {
     }
     fn update_phase(&self) -> Phase {
         self.inner.update_phase()
+    }
+    fn take_update_wake(&mut self) -> bool {
+        self.inner.take_update_wake()
     }
     fn begin_remote_uninstall(&mut self, request_id: &Id, leave: crate::trust::UninstallLeave) -> LocalUninstallAction {
         self.inner.begin_remote_uninstall(request_id, leave)
@@ -1323,9 +1327,260 @@ fn up_9_pf_9_self_check_knows_floor_and_needs_floor() {
 }
 
 #[test]
-fn pf_3_tm_19_tm_60_floor_only_enforces_on_startup_corrupt_cache_restart_and_withheld_policy() {
-    // 1. Fresh startup with active floor and NO policy.cache (hostile server withholds `policy.set`):
-    // Defender must still be held to the floor on startup/offline ticks (`PF-3`, `TM-60`).
+fn pf_3_pr_93_fresh_enrollment_without_policy_makes_zero_defender_writes() {
+    // 0. Brand-new UNENROLLED PC in signed-script mode (exact live Windows `P6.4o` path: `step()` runs
+    // `maybe_enforce_policy(driver, false)` and `wait_offline_enforcing` before `/v1/agent/enroll`):
+    // must make ZERO Defender reads or writes (`PF-3` sentence 2, `PR-93`).
+    {
+        let mut unenrolled = SimulatedDriver::new(1);
+        unenrolled.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), WINDOWS_UPDATE_SCHEMA_V1_0.major);
+        unenrolled.policy_schemas.insert(DEFENDER_FAMILY.to_owned(), DEFENDER_SCHEMA_V1_0.major);
+        let a = anchor(1);
+        unenrolled.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+        TrustRecord::joining(a, None, None, unenrolled.clock.now_ms())
+            .write(unenrolled.storage(), unenrolled.rng(), unenrolled.clock.now_ms())
+            .expect("writes trust.cache");
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        if let Ok(prefs) = &mut backend.snapshot.preferences {
+            prefs.disable_realtime_monitoring = Some(true);
+            prefs.enable_network_protection = Some(0);
+        }
+        let status_reads = backend.status_read_count.clone();
+        let pref_reads = backend.preference_read_count.clone();
+        unenrolled = unenrolled.with_defender_backend(backend);
+
+        let mut pc_unenrolled = Pc::start(unenrolled);
+        assert!(matches!(pc_unenrolled.agent.store().identity(), crate::store::IdentityState::Unenrolled));
+        let step = pc_unenrolled.agent.step(&mut pc_unenrolled.driver, &mut pc_unenrolled.transport);
+        assert_eq!(step, LoopStep::WaitingForToken);
+        pc_unenrolled.agent.wait_offline(&mut pc_unenrolled.driver, 2_000);
+        assert_eq!(pc_unenrolled.agent.enforced_count(), 0, "PR-93/PF-3: unenrolled PC must not enforce");
+        let b = pc_unenrolled.driver.inner.defender_backend.as_ref().expect("backend");
+        assert!(b.recorded_writes.is_empty(), "unenrolled PC must make 0 writes: {:?}", b.recorded_writes);
+        assert!(b.recorded_asr_writes.is_empty());
+        assert!(b.recorded_exclusion_writes.is_empty());
+        assert_eq!(status_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(pref_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(b.snapshot.preferences.as_ref().expect("prefs").disable_realtime_monitoring, Some(true));
+    }
+
+    // 1. Fresh signed-script enrollment (`TrustRecord::joining(a, None, ...)`) with NO `policy.cache`
+    // and NO `policy.set` ever sent: must make ZERO Defender reads or writes after enrollment when server
+    // withholds `policy.set`, after receiving `trust.keys` + `trust.exceptions` ahead of `policy.set`, and
+    // across a service restart (`PF-3` sentence 2, `PR-93`).
+    let mut inner = make_driver();
+    let a = anchor(1);
+    inner.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    TrustRecord::joining(a, None, Some(inner.clock.unix_ms()), inner.clock.now_ms())
+        .write(inner.storage(), inner.rng(), inner.clock.now_ms())
+        .expect("writes trust.cache");
+    inner.clock.advance_both_ms(21 * MINUTE);
+
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+        prefs.enable_network_protection = Some(0);
+    }
+    let status_reads = backend.status_read_count.clone();
+    let pref_reads = backend.preference_read_count.clone();
+    inner = inner.with_defender_backend(backend);
+
+    let mut pc = Pc::start(inner);
+    assert!(pc.agent.store().policy().is_none());
+
+    // Offline tick before any policy arrives.
+    pc.agent.tick_policy_offline(&mut pc.driver);
+    assert_eq!(pc.agent.enforced_count(), 0, "PR-93/PF-3: fresh PC sent nothing must not enforce");
+
+    // Empty session (server withholds `policy.set`) and session delivering only `trust.keys` + `trust.exceptions`.
+    let now = pc.wall();
+    let observe_ex = tenant_exceptions(
+        ALICE,
+        now,
+        30 * DAY,
+        vec![Exception {
+            family: DEFENDER_FAMILY.to_owned(),
+            setting: "enforcement_mode".to_owned(),
+            value: Value::Str("observe".to_owned()),
+            until_ms: None,
+        }],
+    );
+    pc.session(vec![]);
+    pc.session(vec![
+        key_list(1, 1, now, 30 * DAY, &[ALICE]),
+        ServerFrame::TrustExceptions(Box::new(TrustExceptions { exceptions_list: observe_ex })),
+    ]);
+    pc.agent.tick_policy_offline(&mut pc.driver);
+    assert_eq!(pc.agent.enforced_count(), 0, "PR-93/PF-3: trust.keys/trust.exceptions alone must not enforce");
+
+    // Service restart while still holding no policy.
+    let mut restarted = pc.restarted();
+    restarted.agent.tick_policy_offline(&mut restarted.driver);
+    assert_eq!(restarted.agent.enforced_count(), 0, "PR-93/PF-3: restart with no policy sent must not enforce");
+
+    let backend_ref = restarted.driver.inner.defender_backend.as_ref().expect("backend");
+    assert!(backend_ref.recorded_writes.is_empty(), "expected 0 scalar writes, got {:?}", backend_ref.recorded_writes);
+    assert!(backend_ref.recorded_asr_writes.is_empty(), "expected 0 ASR writes");
+    assert!(backend_ref.recorded_exclusion_writes.is_empty(), "expected 0 exclusion writes");
+    assert_eq!(status_reads.load(std::sync::atomic::Ordering::SeqCst), 0, "expected 0 status reads");
+    assert_eq!(pref_reads.load(std::sync::atomic::Ordering::SeqCst), 0, "expected 0 preference reads");
+    assert_eq!(
+        backend_ref.snapshot.preferences.as_ref().expect("prefs").disable_realtime_monitoring,
+        Some(true),
+        "Defender preferences must remain untouched"
+    );
+}
+
+#[test]
+fn df_64_pf_3_accepted_signed_observe_policy_makes_zero_writes_across_restart_and_lost_cache() {
+    let mut inner = make_driver();
+    let a = anchor(1);
+    inner.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    TrustRecord::joining(a, None, Some(inner.clock.unix_ms()), inner.clock.now_ms())
+        .write(inner.storage(), inner.rng(), inner.clock.now_ms())
+        .expect("writes trust.cache");
+    inner.clock.advance_both_ms(21 * MINUTE);
+
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+        prefs.enable_network_protection = Some(0);
+    }
+    inner = inner.with_defender_backend(backend);
+
+    let mut pc = Pc::start(inner);
+    let now = pc.wall();
+    let observe_doc = defender_doc(DefenderPolicyDocument {
+        enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+        ..Default::default()
+    });
+    let observe_ex = tenant_exceptions(
+        ALICE,
+        now,
+        30 * DAY,
+        vec![Exception {
+            family: DEFENDER_FAMILY.to_owned(),
+            setting: "enforcement_mode".to_owned(),
+            value: Value::Str("observe".to_owned()),
+            until_ms: None,
+        }],
+    );
+
+    pc.session(vec![
+        key_list(1, 1, now, 30 * DAY, &[ALICE]),
+        ServerFrame::TrustExceptions(Box::new(TrustExceptions { exceptions_list: observe_ex })),
+        policy_frame(1, &observe_doc, None),
+    ]);
+    assert!(pc.policy_acks()[0].accepted, "signed observe policy must be accepted");
+
+    // Steady-state cycle with signed observe policy: zero writes.
+    pc.agent.tick_policy_offline(&mut pc.driver);
+    {
+        let b = pc.driver.inner.defender_backend.as_ref().expect("backend");
+        assert!(
+            b.recorded_writes.is_empty(),
+            "observe steady-state must make 0 scalar writes: {:?}",
+            b.recorded_writes
+        );
+        assert!(b.recorded_asr_writes.is_empty(), "observe steady-state must make 0 ASR writes");
+        assert!(b.recorded_exclusion_writes.is_empty(), "observe steady-state must make 0 exclusion writes");
+    }
+
+    // Corrupt `policy.cache` and restart: `Question::FloorOnly` runs with `floor.enforcement_mode == Observe`,
+    // so it MUST make ZERO Defender writes (`DF-64`, `P6.4o`).
+    pc.driver.inner.storage.overwrite_raw(POLICY_CACHE_PATH, b"{corrupt".to_vec());
+    let mut restarted = pc.restarted();
+    assert!(restarted.agent.trust().is_floor_engaged(), "floor must stay engaged after restart");
+    restarted.agent.tick_policy_offline(&mut restarted.driver);
+    restarted.agent.tick_policy_offline(&mut restarted.driver);
+    assert!(restarted.agent.enforced_count() >= 1, "FloorOnly must actually execute (non-vacuous zero-write proof)");
+    {
+        let b = restarted.driver.inner.defender_backend.as_ref().expect("backend");
+        assert!(
+            b.recorded_writes.is_empty(),
+            "observe FloorOnly (corrupt) must make 0 writes: {:?}",
+            b.recorded_writes
+        );
+        assert!(b.recorded_asr_writes.is_empty(), "observe FloorOnly (corrupt) must make 0 ASR writes");
+        assert!(b.recorded_exclusion_writes.is_empty(), "observe FloorOnly (corrupt) must make 0 exclusion writes");
+    }
+
+    // Restart again after corrupt cache was erased (no `policy.cache` at all) with withheld `policy.set`: still 0 writes.
+    let mut restarted2 = restarted.restarted();
+    assert!(restarted2.agent.trust().is_floor_engaged(), "floor must stay engaged after corrupt cache erasure");
+    restarted2.session(vec![]);
+    restarted2.agent.tick_policy_offline(&mut restarted2.driver);
+    assert!(restarted2.agent.enforced_count() >= 1, "FloorOnly must execute on missing-cache restart");
+    let b2 = restarted2.driver.inner.defender_backend.as_ref().expect("backend");
+    assert!(
+        b2.recorded_writes.is_empty(),
+        "observe FloorOnly (missing cache) must make 0 writes: {:?}",
+        b2.recorded_writes
+    );
+    assert!(b2.recorded_asr_writes.is_empty());
+    assert!(b2.recorded_exclusion_writes.is_empty());
+    assert_eq!(
+        b2.snapshot.preferences.as_ref().expect("prefs").disable_realtime_monitoring,
+        Some(true),
+        "DF-64: Defender must remain completely untouched under observe floor"
+    );
+
+    // Sub-case (`PF-16`): a TIMED `observe` exception enforces again via `FloorOnly` once `until_ms` expires.
+    let mut timed_inner = make_driver();
+    let a = anchor(1);
+    timed_inner.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    TrustRecord::joining(a, None, Some(timed_inner.clock.unix_ms()), timed_inner.clock.now_ms())
+        .write(timed_inner.storage(), timed_inner.rng(), timed_inner.clock.now_ms())
+        .expect("writes trust.cache");
+    timed_inner.clock.advance_both_ms(21 * MINUTE);
+    let mut timed_backend = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut timed_backend.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+    }
+    timed_inner = timed_inner.with_defender_backend(timed_backend);
+    let mut timed_pc = Pc::start(timed_inner);
+    let t_now = timed_pc.wall();
+    let timed_observe_ex = tenant_exceptions(
+        ALICE,
+        t_now,
+        30 * DAY,
+        vec![Exception {
+            family: DEFENDER_FAMILY.to_owned(),
+            setting: "enforcement_mode".to_owned(),
+            value: Value::Str("observe".to_owned()),
+            until_ms: Some(t_now + HOUR),
+        }],
+    );
+    timed_pc.session(vec![
+        key_list(1, 1, t_now, 30 * DAY, &[ALICE]),
+        ServerFrame::TrustExceptions(Box::new(TrustExceptions { exceptions_list: timed_observe_ex })),
+        policy_frame(1, &observe_doc, None),
+    ]);
+    assert!(timed_pc.policy_acks()[0].accepted);
+    // Delete policy.cache while timed observe exception is still active: zero writes.
+    let _ = timed_pc.driver.inner.storage.remove_file(POLICY_CACHE_PATH);
+    let mut timed_restarted = timed_pc.restarted();
+    timed_restarted.agent.tick_policy_offline(&mut timed_restarted.driver);
+    assert!(
+        timed_restarted.driver.inner.defender_backend.as_ref().expect("backend").recorded_writes.is_empty(),
+        "active timed observe exception must keep 0 writes under FloorOnly"
+    );
+    // Advance clock past `until_ms` and past the drift interval: floor reverts to `enforce` (`PF-16`).
+    timed_restarted.driver.inner.clock.advance_both_ms(2 * HOUR);
+    timed_restarted.agent.tick_policy_offline(&mut timed_restarted.driver);
+    let snap = timed_restarted.driver.defender_backend().expect("backend").observe_defender();
+    assert_eq!(
+        snap.preferences.expect("prefs").disable_realtime_monitoring,
+        Some(false),
+        "PF-16: expired timed observe exception must resume FloorOnly enforcement"
+    );
+}
+
+#[test]
+fn pf_3_tm_19_tm_60_floor_only_enforces_on_refusal_corrupt_cache_accepted_policy_reset_and_restart() {
+    // 1. Fresh enrollment refuses weak `policy.set` -> durably engages floor in `floor_engaged.cache`,
+    // enforces `Floor::start()` immediately, AND persists across service restart even when hostile server
+    // withholds `policy.set` (`PF-3`, `TM-19`, `TM-60`, `SR-028`).
     let mut inner = make_driver();
     let a = anchor(1);
     inner.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
@@ -1340,16 +1595,47 @@ fn pf_3_tm_19_tm_60_floor_only_enforces_on_startup_corrupt_cache_restart_and_wit
 
     let mut pc = Pc::start(inner);
     assert!(pc.agent.store().policy().is_none());
+    assert!(!pc.agent.trust().is_floor_engaged());
     pc.agent.tick_policy_offline(&mut pc.driver);
-    assert!(pc.agent.enforced_count() >= 1, "PF-3: floor-only must enforce even without policy.set");
+    assert_eq!(pc.agent.enforced_count(), 0, "PR-93/PF-3: zero writes before any policy is sent");
+
+    // Hostile server sends unsigned `observe` policy -> refused -> floor engages durably.
+    let unsigned_observe = defender_doc(DefenderPolicyDocument {
+        enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+        ..Default::default()
+    });
+    pc.session(vec![policy_frame(1, &unsigned_observe, None)]);
+    assert_eq!(pc.policy_acks()[0].reason, Some(PolicyRefusal::BelowFloor));
+    assert!(pc.agent.trust().is_floor_engaged(), "PF-3: refusal must engage floor");
+    assert!(
+        pc.driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_some(),
+        "PF-3: refusal must persist floor_engaged marker durably"
+    );
+    pc.agent.tick_policy_offline(&mut pc.driver);
+    assert!(pc.agent.enforced_count() >= 1, "PF-3: refusal must enforce Floor::start()");
     let snap = pc.driver.defender_backend().expect("backend").observe_defender();
     assert_eq!(snap.preferences.expect("prefs").disable_realtime_monitoring, Some(false));
 
-    // 2. Corrupt `policy.cache` on startup (`protection-floor.md §4` row 4): must spool corrupt report AND
-    // hold Defender to the floor until a valid policy arrives.
+    // Service restart with Defender drifted back and hostile server withholding `policy.set`: must keep enforcing.
+    let mut restarted = pc.restarted();
+    let mut backend_restarted = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend_restarted.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+    }
+    restarted.driver.inner = restarted.driver.inner.with_defender_backend(backend_restarted);
+    assert!(restarted.agent.trust().is_floor_engaged(), "PF-3: floor_engaged must persist across restart");
+    restarted.session(vec![]);
+    restarted.agent.tick_policy_offline(&mut restarted.driver);
+    assert!(restarted.agent.enforced_count() >= 1, "PF-3: floor-only must persist across restart with withheld policy");
+    let snap_restarted = restarted.driver.defender_backend().expect("backend").observe_defender();
+    assert_eq!(snap_restarted.preferences.expect("prefs").disable_realtime_monitoring, Some(false));
+
+    // 2. Corrupt `policy.cache` on startup (`protection-floor.md §4` row 4, `DF-55`) even on a fresh
+    // `trust.cache` with no `floor_engaged.cache`: must spool corrupt report, durably engage floor,
+    // enforce Defender floor, AND continue enforcing across a subsequent restart after corrupt cache erasure.
     let mut inner2 = make_driver();
     inner2.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
-    TrustRecord::joining(a, None, Some(inner2.clock.unix_ms()), inner2.clock.now_ms())
+    TrustRecord::joining(a.clone(), None, Some(inner2.clock.unix_ms()), inner2.clock.now_ms())
         .write(inner2.storage(), inner2.rng(), inner2.clock.now_ms())
         .expect("writes trust.cache");
     inner2.storage.overwrite_raw(POLICY_CACHE_PATH, b"{corrupt".to_vec());
@@ -1361,23 +1647,433 @@ fn pf_3_tm_19_tm_60_floor_only_enforces_on_startup_corrupt_cache_restart_and_wit
 
     let mut pc2 = Pc::start(inner2);
     assert!(pc2.agent.store().policy().is_none());
+    assert!(pc2.agent.trust().is_floor_engaged(), "DF-55/PF-3: corrupt policy.cache must engage floor");
+    assert!(pc2.driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_some());
     pc2.agent.tick_policy_offline(&mut pc2.driver);
     pc2.agent.tick_policy_offline(&mut pc2.driver);
+    assert!(
+        pc2.agent.store().policy_store().queued_reports().iter().any(|r| r.policy_sha256.is_none()),
+        "DF-55: corrupt policy.cache must spool empty-policy report"
+    );
+    assert!(pc2.driver.inner.storage.raw_file(POLICY_CACHE_PATH).is_none(), "corrupt policy.cache erased");
     assert!(pc2.agent.enforced_count() >= 1, "PF-3: corrupt policy.cache must fall back to floor-only enforcement");
     let snap2 = pc2.driver.defender_backend().expect("backend").observe_defender();
     assert_eq!(snap2.preferences.expect("prefs").disable_realtime_monitoring, Some(false));
 
-    // 3. Service restart after refusing a weak policy while offline (`TM-19`): floor-only must persist across restart.
-    let mut restarted = pc.restarted();
-    let mut backend3 = SimulatedDefenderBackend::default_win11();
-    if let Ok(prefs) = &mut backend3.snapshot.preferences {
+    // Subsequent restart after corrupt cache was already erased: floor must remain engaged and enforce.
+    let mut pc2_after = pc2.restarted();
+    let mut backend2_after = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend2_after.snapshot.preferences {
         prefs.disable_realtime_monitoring = Some(true);
     }
-    restarted.driver.inner = restarted.driver.inner.with_defender_backend(backend3);
+    pc2_after.driver.inner = pc2_after.driver.inner.with_defender_backend(backend2_after);
+    pc2_after.agent.tick_policy_offline(&mut pc2_after.driver);
+    assert!(pc2_after.agent.enforced_count() >= 1, "PF-3: floor must stay engaged after corrupt cache erasure");
+    let snap2_after = pc2_after.driver.defender_backend().expect("backend").observe_defender();
+    assert_eq!(snap2_after.preferences.expect("prefs").disable_realtime_monitoring, Some(false));
+
+    // 3. Accepted `enforce` policy (exact built-in `Floor::start()`) -> deleted `policy.cache` AND
+    // `local_reset_identity` (`§4` row 8, `SR-028`) -> floor stays engaged and enforces with withheld `policy.set`.
+    let mut inner3 = make_driver();
+    inner3.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    TrustRecord::joining(a, None, Some(inner3.clock.unix_ms()), inner3.clock.now_ms())
+        .write(inner3.storage(), inner3.rng(), inner3.clock.now_ms())
+        .expect("writes trust.cache");
+    inner3 = inner3.with_defender_backend(SimulatedDefenderBackend::default_win11());
+    let mut pc3 = Pc::start(inner3);
+    let builtin_enforce = defender_doc(DefenderPolicyDocument::default());
+    pc3.session(vec![policy_frame(1, &builtin_enforce, None)]);
+    assert!(pc3.policy_acks()[0].accepted);
+    assert!(pc3.agent.trust().is_floor_engaged());
+    assert!(pc3.driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_some());
+
+    // 3a. Deleted `policy.cache` + restart with withheld `policy.set`: Defender floor still enforces.
+    let _ = pc3.driver.inner.storage.remove_file(POLICY_CACHE_PATH);
+    let mut pc3_deleted = pc3.restarted();
+    let mut backend3a = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend3a.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+    }
+    pc3_deleted.driver.inner = pc3_deleted.driver.inner.with_defender_backend(backend3a);
+    pc3_deleted.session(vec![]);
+    pc3_deleted.agent.tick_policy_offline(&mut pc3_deleted.driver);
+    assert!(pc3_deleted.agent.enforced_count() >= 1);
+    assert_eq!(
+        pc3_deleted
+            .driver
+            .defender_backend()
+            .expect("backend")
+            .observe_defender()
+            .preferences
+            .expect("prefs")
+            .disable_realtime_monitoring,
+        Some(false)
+    );
+
+    // 3b. `local_reset_identity` wipes identity + policy cache while preserving trust + floor_engaged (`§4` row 8).
+    pc3_deleted.agent.local_reset_identity(&mut pc3_deleted.driver).expect("local_reset_identity");
+    assert!(pc3_deleted.agent.store().policy().is_none());
+    assert!(pc3_deleted.agent.trust().is_floor_engaged());
+    let mut pc3_reset = pc3_deleted.restarted();
+    let mut backend3b = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend3b.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+    }
+    pc3_reset.driver.inner = pc3_reset.driver.inner.with_defender_backend(backend3b);
+    pc3_reset.agent.tick_policy_offline(&mut pc3_reset.driver);
+    assert!(pc3_reset.agent.enforced_count() >= 1, "§4 row 8: local_reset_identity keeps floor engaged");
+    assert_eq!(
+        pc3_reset
+            .driver
+            .defender_backend()
+            .expect("backend")
+            .observe_defender()
+            .preferences
+            .expect("prefs")
+            .disable_realtime_monitoring,
+        Some(false)
+    );
+}
+
+#[test]
+fn si_56_pf_3_format_3_compat_leave_resets_floor_engaged_and_corrupt_marker_fails_closed() {
+    use ownrmm_policy::floor::{Floor, Values};
+    use ownrmm_proto::intent::Ledger;
+
+    // 1. Existing format-3 `trust.cache` (written by pre-fix agent, no `floor_engaged.cache`) with `Floor::start`:
+    // deserializes cleanly with `floor_engaged == false`, format remains 3, `update::needs` stays `(true, true)`.
+    let inner = make_driver();
+    let a = anchor(1);
+    inner.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    let start_stored = StoredTrust {
+        anchor: Some(a.clone()),
+        key_list: None,
+        change_serial: 0,
+        floor_ms: 0,
+        ledger: Ledger::default(),
+        protection_floor: Some(Floor::start(crate::trust::FLOOR_FAMILIES).to_stored()),
+        exceptions_list: None,
+        newest_exceptions: None,
+        removal_in_progress: None,
+    };
+    let sealed =
+        crate::store::seal_record("trust", &start_stored.to_bytes().expect("encode"), 3 * 1024 * 1024).expect("seal");
+    inner.storage.overwrite_raw(TRUST_RECORD_PATH, sealed);
+    assert_eq!(read_raw_trust_format(inner.storage()), 3);
+    assert!(inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_none());
+    let rec = TrustRecord::read(inner.storage(), 0).expect("read").expect("some");
+    assert!(!rec.floor_engaged(), "pre-fix format-3 Floor::start without marker must start un-engaged");
+    let needs = update::needs(&inner);
+    assert!(needs.mode && needs.floor);
+
+    // 2. Existing format-3 `trust.cache` with a RAISED floor (`pua_protection = block`, no `floor_engaged.cache`):
+    // proves a policy was accepted earlier, so deserializes with `floor_engaged == true`.
+    let raised_doc = defender_doc(DefenderPolicyDocument {
+        pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+        ..Default::default()
+    });
+    let (raised_floor, _) = Floor::joined(crate::trust::FLOOR_FAMILIES, &Values::of(&raised_doc));
+    let raised_stored = StoredTrust { protection_floor: Some(raised_floor.to_stored()), ..start_stored.clone() };
+    let sealed_raised =
+        crate::store::seal_record("trust", &raised_stored.to_bytes().expect("encode"), 3 * 1024 * 1024).expect("seal");
+    inner.storage.overwrite_raw(TRUST_RECORD_PATH, sealed_raised);
+    let rec_raised = TrustRecord::read(inner.storage(), 0).expect("read").expect("some");
+    assert!(rec_raised.floor_engaged(), "raised format-3 floor without sidecar must treat floor as engaged");
+
+    // 3. Corrupt `floor_engaged.cache` on disk with `Floor::start` fails closed (`floor_engaged == true`).
+    let sealed_start =
+        crate::store::seal_record("trust", &start_stored.to_bytes().expect("encode"), 3 * 1024 * 1024).expect("seal");
+    inner.storage.overwrite_raw(TRUST_RECORD_PATH, sealed_start);
+    inner.storage.overwrite_raw(FLOOR_ENGAGED_PATH, b"corrupt-marker".to_vec());
+    let rec_corrupt = TrustRecord::read(inner.storage(), 0).expect("read").expect("some");
+    assert!(rec_corrupt.floor_engaged(), "corrupt floor_engaged.cache must fail closed to engaged");
+
+    // 4. `TrustRecord::left` / local leave drops floor and removes `floor_engaged.cache`; re-joining with no
+    // policy starts un-engaged (`floor_engaged == false`), while joining with a held policy engages it.
+    let time = crate::clock::ServerTimeEstimator::new();
+    let driver = RefusalSpyDriver::new(inner);
+    let mut keeper = TrustKeeper::open(&driver, Phase::NoUpdate);
+    assert!(keeper.is_floor_engaged());
+    let leave_req = LocalTrustRequest {
+        request_id: Id::from_bytes([0x77; 16]),
+        action: LocalTrustAction::Leave,
+        clock_confirmed: true,
+    };
+    assert_eq!(keeper.local_with_policy(&leave_req, false, &driver, &time, None), LocalTrustOutcome::Done);
+    assert!(!keeper.is_floor_engaged());
+    assert!(driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_none(), "leave must remove floor_engaged.cache");
+
+    // Re-join with NO held policy -> un-engaged.
+    let join_req = LocalTrustRequest {
+        request_id: Id::from_bytes([0x78; 16]),
+        action: LocalTrustAction::Join(a.clone()),
+        clock_confirmed: true,
+    };
+    assert_eq!(keeper.local_with_policy(&join_req, false, &driver, &time, None), LocalTrustOutcome::Done);
+    assert!(!keeper.is_floor_engaged(), "re-join without held policy must start un-engaged");
+    assert!(driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_none());
+
+    // Leave again and join WITH a held policy -> engaged durably.
+    assert_eq!(keeper.local_with_policy(&leave_req, false, &driver, &time, None), LocalTrustOutcome::Done);
+    let builtin_doc = defender_doc(DefenderPolicyDocument::default());
+    assert_eq!(keeper.local_with_policy(&join_req, false, &driver, &time, Some(&builtin_doc)), LocalTrustOutcome::Done);
+    assert!(keeper.is_floor_engaged(), "join with held policy must engage floor");
+    assert!(driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_some());
+    assert_eq!(read_raw_trust_format(driver.storage()), 3);
+
+    // `started_anew_with_policy` preserves `old.floor_engaged`.
+    let anew_req = LocalTrustRequest {
+        request_id: Id::from_bytes([0x79; 16]),
+        action: LocalTrustAction::NewRecord(a),
+        clock_confirmed: true,
+    };
+    assert_eq!(keeper.local_with_policy(&anew_req, false, &driver, &time, None), LocalTrustOutcome::Done);
+    assert!(keeper.is_floor_engaged(), "new-record must preserve prior floor_engaged");
+    assert!(driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_some());
+}
+
+#[test]
+fn df_64_si_57_trust_write_failure_on_signed_observe_never_engages_enforce_floor() {
+    let mut inner = make_driver();
+    let a = anchor(1);
+    inner.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    TrustRecord::joining(a, None, Some(inner.clock.unix_ms()), inner.clock.now_ms())
+        .write(inner.storage(), inner.rng(), inner.clock.now_ms())
+        .expect("writes trust.cache");
+    inner.clock.advance_both_ms(21 * MINUTE);
+
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+        prefs.enable_network_protection = Some(0);
+    }
+    inner = inner.with_defender_backend(backend);
+
+    let mut pc = Pc::start(inner);
+    let now = pc.wall();
+    let observe_doc = defender_doc(DefenderPolicyDocument {
+        enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+        ..Default::default()
+    });
+    let observe_ex = tenant_exceptions(
+        ALICE,
+        now,
+        30 * DAY,
+        vec![Exception {
+            family: DEFENDER_FAMILY.to_owned(),
+            setting: "enforcement_mode".to_owned(),
+            value: Value::Str("observe".to_owned()),
+            until_ms: None,
+        }],
+    );
+    pc.session(vec![
+        key_list(1, 1, now, 30 * DAY, &[ALICE]),
+        ServerFrame::TrustExceptions(Box::new(TrustExceptions { exceptions_list: observe_ex })),
+    ]);
+
+    // Inject transient write failure on `trust.cache` while accepting the valid signed `observe` policy:
+    // must NOT write `floor_engaged.cache`, must NOT engage `Floor::start()` (`enforce`), and must make 0 writes.
+    pc.driver
+        .inner
+        .storage
+        .inject_fault(FaultRule::once(TRUST_RECORD_PATH, WriteFault::CreateTemp(StorageError::NoSpace)));
+    pc.session(vec![policy_frame(1, &observe_doc, None)]);
+    assert_eq!(pc.policy_acks()[0].check.as_deref(), Some("not_stored"));
+    assert!(!pc.agent.trust().is_floor_engaged(), "DF-64/SI-57: NotStored on valid observe must not engage enforce");
+    assert!(pc.driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_none(), "must not strand floor_engaged.cache");
+
+    pc.agent.tick_policy_offline(&mut pc.driver);
+    let restarted = pc.restarted();
+    assert!(!restarted.agent.trust().is_floor_engaged(), "restarted PC must not engage enforce after NotStored");
+    let b = restarted.driver.inner.defender_backend.as_ref().expect("backend");
+    assert!(b.recorded_writes.is_empty(), "must make 0 writes after NotStored on observe: {:?}", b.recorded_writes);
+    assert_eq!(b.snapshot.preferences.as_ref().expect("prefs").disable_realtime_monitoring, Some(true));
+}
+
+#[test]
+fn pf_17_pf_3_floor_only_preserves_signed_defender_lowerings_and_exclusions() {
+    let mut inner = make_driver();
+    let a = anchor(1);
+    inner.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    TrustRecord::joining(a, None, Some(inner.clock.unix_ms()), inner.clock.now_ms())
+        .write(inner.storage(), inner.rng(), inner.clock.now_ms())
+        .expect("writes trust.cache");
+    inner.clock.advance_both_ms(21 * MINUTE);
+
+    let asr_rule1_guid = "56a863a9-875e-4185-98a7-b882c64b5ce5";
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(false);
+        prefs.pua_protection = Some(0); // off
+        prefs.exclusion_paths = Some(vec!["C:\\ClinicApp".to_owned()]);
+        prefs.asr_rule_ids = Some(vec![asr_rule1_guid.to_owned()]);
+        prefs.asr_rule_actions = Some(vec![2]); // audit
+    }
+    inner = inner.with_defender_backend(backend);
+
+    let mut pc = Pc::start(inner);
+    let now = pc.wall();
+    let clinic_doc = defender_doc(DefenderPolicyDocument {
+        pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Off)),
+        asr_rules: BTreeMap::from([(
+            Id::parse(asr_rule1_guid).expect("guid"),
+            ScalarOverride::unlocked(AsrRuleMode::Audit),
+        )]),
+        exclusion_paths: Some(SetOverride::unlocked(["C:\\ClinicApp"])),
+        remove_unlisted_exclusions: Some(ScalarOverride::unlocked(Toggle::On)),
+        ..Default::default()
+    });
+    let clinic_ex = tenant_exceptions(
+        ALICE,
+        now,
+        30 * DAY,
+        vec![
+            Exception {
+                family: DEFENDER_FAMILY.to_owned(),
+                setting: "pua_protection".to_owned(),
+                value: Value::Str("off".to_owned()),
+                until_ms: None,
+            },
+            Exception {
+                family: DEFENDER_FAMILY.to_owned(),
+                setting: format!("asr_rules.{asr_rule1_guid}"),
+                value: Value::Str("audit".to_owned()),
+                until_ms: None,
+            },
+            Exception {
+                family: DEFENDER_FAMILY.to_owned(),
+                setting: "exclusion_paths".to_owned(),
+                value: Value::Str("C:\\ClinicApp".to_owned()),
+                until_ms: None,
+            },
+        ],
+    );
+
+    pc.session(vec![
+        key_list(1, 1, now, 30 * DAY, &[ALICE]),
+        ServerFrame::TrustExceptions(Box::new(TrustExceptions { exceptions_list: clinic_ex })),
+        policy_frame(1, &clinic_doc, None),
+    ]);
+    assert!(pc.policy_acks()[0].accepted);
+    pc.agent.tick_policy_offline(&mut pc.driver);
+
+    // Delete `policy.cache` and drift `realtime_protection` off, then restart under `FloorOnly`:
+    // `realtime_protection` must be repaired back ON, while signed `pua_protection = off`, `asr_rule1 = audit`,
+    // and `C:\ClinicApp` exclusion MUST be preserved (`PF-17`, `§4` row 4).
+    let _ = pc.driver.inner.storage.remove_file(POLICY_CACHE_PATH);
+    let mut restarted = pc.restarted();
+    if let Ok(prefs) = &mut restarted.driver.inner.defender_backend.as_mut().expect("backend").snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+    }
     restarted.agent.tick_policy_offline(&mut restarted.driver);
-    assert!(restarted.agent.enforced_count() >= 1, "PF-3: floor-only must persist across restart");
-    let snap3 = restarted.driver.defender_backend().expect("backend").observe_defender();
-    assert_eq!(snap3.preferences.expect("prefs").disable_realtime_monitoring, Some(false));
+    assert!(restarted.agent.enforced_count() >= 1);
+
+    let prefs = restarted.driver.defender_backend().expect("backend").observe_defender().preferences.expect("prefs");
+    assert_eq!(prefs.disable_realtime_monitoring, Some(false), "drifted realtime protection must be repaired");
+    assert_eq!(prefs.pua_protection, Some(0), "PF-17: signed pua_protection = off must stay off under FloorOnly");
+    let asr1_action =
+        prefs.asr_rule_ids.as_deref().zip(prefs.asr_rule_actions.as_deref()).and_then(|(ids, actions)| {
+            ids.iter().position(|id| id.eq_ignore_ascii_case(asr_rule1_guid)).and_then(|i| actions.get(i).copied())
+        });
+    assert_eq!(asr1_action, Some(2), "PF-17: signed ASR rule audit must stay audit under FloorOnly");
+    assert_eq!(
+        prefs.exclusion_paths.as_deref(),
+        Some(&["C:\\ClinicApp".to_owned()][..]),
+        "PF-17: signed clinic exclusion must NOT be removed under FloorOnly"
+    );
+}
+
+#[test]
+fn up_19_pf_9_probation_never_writes_floor_engaged_sidecar_and_engages_after_exit() {
+    // 1. Existing format-3 PC with `policy.cache` starting in `Phase::Probation`: `TrustKeeper::tick` and
+    // `engage_floor` must NOT write `floor_engaged.cache` during probation (`UP-19`), and must write it once
+    // probation exits.
+    let inner = make_driver();
+    let a = anchor(1);
+    inner.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    TrustRecord::joining(a.clone(), None, Some(inner.clock.unix_ms()), inner.clock.now_ms())
+        .write(inner.storage(), inner.rng(), inner.clock.now_ms())
+        .expect("writes format 3 trust.cache");
+    // Seed a valid cached policy so startup engages in memory during probation.
+    let builtin = defender_doc(DefenderPolicyDocument::default());
+    let builtin_bytes = builtin.encode_canonical().expect("encode");
+    let verified = crate::store::validate_policy_set(
+        &PolicySet {
+            version: 1,
+            sha256: Sha256Hex::of(&builtin_bytes),
+            document: Bytes(builtin_bytes),
+            statement: None,
+        },
+        Some(&Id::from_bytes(DEVICE)),
+        &inner.policy_schemas(),
+        ownrmm_proto::limits::POLICY_BYTES,
+    )
+    .expect("valid policy");
+    let mut store = crate::store::AgentStore::open(
+        inner.storage(),
+        &inner.policy_schemas(),
+        crate::store::SpoolLimits::DEFAULT,
+        inner.rng(),
+    )
+    .expect("store")
+    .0;
+    store.save_policy(inner.storage(), verified, inner.rng()).expect("save policy");
+    *inner.update_phase.lock().expect("phase") = Phase::Probation;
+
+    let mut pc = Pc::start(inner);
+    assert!(pc.agent.trust().is_floor_engaged(), "in-memory floor_engaged active during probation");
+    assert!(pc.driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_none(), "UP-19: no sidecar write on probation");
+    // Advance past hourly `TrustKeeper::tick`: still must NOT write `floor_engaged.cache` during probation.
+    pc.driver.inner.clock.advance_both_ms(2 * HOUR);
+    pc.agent.wait_offline(&mut pc.driver, 100);
+    assert!(
+        pc.driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_none(),
+        "UP-19: TrustKeeper::tick must not write floor_engaged.cache during probation"
+    );
+    // Exiting probation persists the deferred `floor_engaged.cache` sidecar.
+    *pc.driver.inner.update_phase.lock().expect("phase") = Phase::NoUpdate;
+    pc.driver.inner.update_wake = true;
+    pc.agent.wait_offline(&mut pc.driver, 100);
+    assert!(
+        pc.driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_some(),
+        "deferred floor_engaged.cache must persist once probation ends"
+    );
+
+    // 2. Format 1/2 PC with corrupt `policy.cache` starting in `Phase::Probation`: `CorruptCache` erases the
+    // corrupt file during probation, and once probation exits the PC must STILL upgrade to format 3 and engage
+    // the floor durably (`PF-3`, `PF-9`, `DF-55`).
+    let mut inner2 = make_driver();
+    inner2.set_trust_text(&TrustText::Line(a.to_string())).expect("trust text");
+    TrustRecord::joining(a, None, Some(inner2.clock.unix_ms()), inner2.clock.now_ms())
+        .without_floor()
+        .write(inner2.storage(), inner2.rng(), inner2.clock.now_ms())
+        .expect("writes format 1 trust.cache");
+    inner2.storage.overwrite_raw(POLICY_CACHE_PATH, b"{corrupt".to_vec());
+    let mut backend2 = SimulatedDefenderBackend::default_win11();
+    if let Ok(prefs) = &mut backend2.snapshot.preferences {
+        prefs.disable_realtime_monitoring = Some(true);
+    }
+    inner2 = inner2.with_defender_backend(backend2);
+    *inner2.update_phase.lock().expect("phase") = Phase::Probation;
+
+    let mut pc2 = Pc::start(inner2);
+    assert_eq!(read_raw_trust_format(pc2.driver.storage()), 1, "format 1 preserved on probation");
+    assert!(pc2.driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_none());
+    // Settle corrupt cache during probation: erases corrupt `policy.cache` while still on probation.
+    pc2.agent.tick_policy_offline(&mut pc2.driver);
+    assert!(pc2.driver.inner.storage.raw_file(POLICY_CACHE_PATH).is_none(), "corrupt policy.cache erased");
+    assert!(pc2.driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_none(), "still no sidecar during probation");
+
+    // Exit probation: next offline wait ticks updates -> upgrades to format 3 AND persists floor_engaged!
+    *pc2.driver.inner.update_phase.lock().expect("phase") = Phase::NoUpdate;
+    pc2.driver.inner.update_wake = true;
+    pc2.agent.wait_offline(&mut pc2.driver, 100);
+    assert_eq!(read_raw_trust_format(pc2.driver.storage()), 3, "upgraded to format 3 after probation");
+    assert!(pc2.agent.trust().is_floor_engaged(), "pending corrupt-cache engagement must complete after probation");
+    assert!(pc2.driver.inner.storage.raw_file(FLOOR_ENGAGED_PATH).is_some(), "sidecar persisted after probation");
+    pc2.agent.tick_policy_offline(&mut pc2.driver);
+    let snap2 = pc2.driver.defender_backend().expect("backend").observe_defender();
+    assert_eq!(snap2.preferences.expect("prefs").disable_realtime_monitoring, Some(false));
 }
 
 #[test]

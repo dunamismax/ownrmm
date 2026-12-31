@@ -1024,6 +1024,11 @@ pub struct AgentLoop<H = JobEngine> {
     pending_remote_uninstall: Option<PendingRemoteUninstall>,
     /// Set at startup when `trust.cache` holds `removal_in_progress` so the removal resumes immediately (`PF-23.2`).
     removal_resume_pending: Option<Id>,
+    /// Set when startup (or runtime) observed a held policy or corrupt `policy.cache` before a protection floor
+    /// could be durably engaged (for example during probation on a format 1/2 record or while `trust.cache` was
+    /// transiently unreadable), so engagement completes as soon as probation ends or `trust.cache` recovers
+    /// (`PF-3`, `PF-9`, `DF-55`, `SI-57` item 4).
+    pending_floor_engagement: bool,
     trust: TrustKeeper,
     updates: UpdateEngine,
     held: HeldFrames,
@@ -1168,6 +1173,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let mut trust = TrustKeeper::open(driver, updates.phase());
         // `PF-9`, `PF-20`: upgrade an existing format 1/2 record to format 3 once not on probation.
         let _ = trust.ensure_floor(driver, store.policy().map(|p| &p.compiled));
+        // `PF-3`, `DF-55`: a PC that holds a verified policy or detected a corrupt `policy.cache` on startup
+        // durably engages its protection floor so subsequent restarts/erasure still hold Defender to the floor.
+        let mut pending_floor_engagement = store.policy().is_some() || report.policy_corrupt;
+        if pending_floor_engagement && trust.floor().is_some() {
+            trust.engage_floor(driver);
+            if !updates.phase().on_probation() && trust.is_floor_engaged() {
+                pending_floor_engagement = false;
+            }
+        } else if trust.allows_unsigned() {
+            pending_floor_engagement = false;
+        }
         let removal_resume_pending = trust.resume_removal_in_progress();
         let mut pending_orphan_withdrawals = BTreeSet::new();
         if report.journal_id_regenerated {
@@ -1197,7 +1213,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             config.enforce_interval_ms,
             report.policy_corrupt,
         );
-        policy_engine.set_floor_active(trust.floor().is_some());
+        policy_engine.set_floor_active(trust.is_floor_engaged());
         let patch_engine = PatchEngine::open(driver);
         let restart = RestartEngine::open(patch_engine.restart_notes(), driver.mono_clock().now_ms());
         // `WU-31`: an install of an earlier process may still run, and no script starts beside it.
@@ -1221,6 +1237,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             restart,
             pending_remote_uninstall: None,
             removal_resume_pending,
+            pending_floor_engagement,
             trust,
             updates,
             held: HeldFrames::default(),
@@ -1420,9 +1437,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         if changed {
             let phase = self.updates.phase();
             self.trust.set_phase(phase);
-            if !phase.on_probation() {
-                let _ = self.trust.ensure_floor(driver, self.store.policy().map(|p| &p.compiled));
-            }
+            self.reconcile_floor_engagement(driver);
             self.backoff.set_on_probation(phase.on_probation());
         }
         self.hold_starts();
@@ -1471,7 +1486,34 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.trust.tick(driver);
         if self.trust.changes() != changes {
             self.follow_trust(driver);
+        } else if self.pending_floor_engagement
+            || (!self.updates.phase().on_probation() && !self.trust.allows_unsigned() && self.trust.floor().is_none())
+        {
+            self.reconcile_floor_engagement(driver);
         }
+    }
+
+    /// Reconciles deferred format 1/2 -> 3 floor initialization and durable `floor_engaged` persistence across
+    /// probation exit, transient `trust.cache` unreadability (`SI-57` item 4), and transient storage failures.
+    fn reconcile_floor_engagement(&mut self, driver: &mut dyn AgentDriver) {
+        if !self.updates.phase().on_probation() && self.trust.floor().is_none() {
+            let _ = self.trust.ensure_floor(driver, self.store.policy().map(|p| &p.compiled));
+        }
+        if self.store.policy().is_some() || self.policy_engine.is_corrupt_cache_report_pending() {
+            self.pending_floor_engagement = true;
+        }
+        if self.trust.allows_unsigned() {
+            // Leaving signed-script mode clears any deferred engagement from before leaving (`§4` row 9).
+            self.pending_floor_engagement = false;
+        } else if self.pending_floor_engagement && self.trust.floor().is_some() {
+            self.trust.engage_floor(driver);
+            if !self.updates.phase().on_probation() && self.trust.is_floor_engaged() {
+                self.pending_floor_engagement = false;
+            }
+        } else if self.trust.is_floor_engaged() && !self.updates.phase().on_probation() {
+            self.trust.engage_floor(driver);
+        }
+        self.policy_engine.set_floor_active(self.trust.is_floor_engaged());
     }
 
     /// Retries withdrawing any orphan `params.bin` files that were transiently unreadable when the
@@ -1526,7 +1568,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
     /// Lets the rest of the agent go by what the PC trusts now (`SI-60`, `SI-62`, `SI-117`, `PF-3`).
     fn follow_trust(&mut self, driver: &mut dyn AgentDriver) {
-        self.policy_engine.set_floor_active(self.trust.floor().is_some());
+        self.reconcile_floor_engagement(driver);
         if !self.pending_orphan_withdrawals.is_empty() {
             self.next_orphan_withdrawal_mono_ms = 0;
         }
@@ -1717,7 +1759,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     /// Executes one local policy enforcement tick (offline) without opening a network channel (`P2.4b`).
     pub fn tick_policy_offline(&mut self, driver: &mut dyn AgentDriver) {
         let floor_ctx = self.trust.floor_and_clocks(driver, &self.time_estimator);
-        self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, false, floor_ctx);
+        let floor_engaged = self.trust.is_floor_engaged();
+        self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, false, floor_ctx, floor_engaged);
     }
 
     #[cfg(test)]
@@ -1728,7 +1771,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     #[cfg(test)]
     pub(crate) fn tick_policy_online_for_test(&mut self, driver: &mut dyn AgentDriver) {
         let floor_ctx = self.trust.floor_and_clocks(driver, &self.time_estimator);
-        self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, true, floor_ctx);
+        let floor_engaged = self.trust.is_floor_engaged();
+        self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, true, floor_ctx, floor_engaged);
     }
 
     /// Triggers an immediate inventory collection pass across all seven sections, updating `inventory.cache`
@@ -1773,7 +1817,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         driver.processes().kill_all();
         // What a cycle has written belongs to the old identity, and so does what it says of it (`RT-51`).
         self.finish_policy_cycle(driver);
-        // Before the identity goes: a cut between the two must not leave the outcome to the next one (`UP-3`).
+        // Before the identity goes: a cut between the two must not leave the outcome to the next one (`UP-3`),
+        // and any deferred/dirty `floor_engaged.cache` marker must be flushed before `policy.cache` is erased.
+        self.reconcile_floor_engagement(driver);
         self.updates.on_new_identity(driver);
         if let Some(policy_cache) = driver.policy_cache() {
             self.store.local_reset_identity_with_custody(
@@ -1793,7 +1839,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             self.config.inventory_full_refresh_interval_ms,
         );
         self.policy_engine.reset(mono_now);
-        self.policy_engine.set_floor_active(self.trust.floor().is_some());
+        self.policy_engine.set_floor_active(self.trust.is_floor_engaged());
         self.event_log_engine.reset();
         self.remote_access_engine.reset();
         self.backup_engine.reset();
@@ -2012,7 +2058,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
     fn maybe_enforce_policy(&mut self, driver: &mut dyn AgentDriver, online: bool) {
         let floor_ctx = self.trust.floor_and_clocks(driver, &self.time_estimator);
-        self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, online, floor_ctx);
+        let floor_engaged = self.trust.is_floor_engaged();
+        self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, online, floor_ctx, floor_engaged);
     }
 
     /// Sends what is seen of remote access, when it is time (`PR-188`).
@@ -2233,7 +2280,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         self.config.inventory_full_refresh_interval_ms,
                     );
                     self.policy_engine.reset(mono_now);
-                    self.policy_engine.set_floor_active(self.trust.floor().is_some());
+                    self.policy_engine.set_floor_active(self.trust.is_floor_engaged());
                     self.event_log_engine.reset();
                     self.remote_access_engine.reset();
                     self.backup_engine.reset();
@@ -3758,12 +3805,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                             )
                         });
                         let floor_accepted = match floor_res {
-                            Ok(accepted) => accepted,
+                            Ok(accepted) => {
+                                self.policy_engine.set_floor_active(self.trust.is_floor_engaged());
+                                accepted
+                            }
                             Err(refusal) => {
                                 if !refusal.weakened_settings.is_empty() || refusal.weakened_count > 0 {
                                     driver.log_policy_refusal(&refusal.weakened_settings, refusal.weakened_count);
                                 }
-                                if self.store.policy().is_none() {
+                                if self.store.policy().is_none() && self.trust.is_floor_engaged() {
                                     // `PF-3`: fresh enrollment refusing a policy holds Defender to its floor.
                                     self.policy_engine.on_floor_refused_without_policy(frame_mono_ms);
                                 }

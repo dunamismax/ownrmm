@@ -9,15 +9,20 @@ use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::thread;
 use std::time::Duration;
 
-use ownrmm_policy::floor::Floor;
+use ownrmm_policy::floor::{Floor, Setting, SettingName, Values};
 use ownrmm_policy::{DefenderRunningMode, DeviceProfile};
 use ownrmm_proto::channel::{AgentFrame, Capability, ErrorFrame, Framed, OsInfo};
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::error::DecodeError;
 use ownrmm_proto::intent::Clocks;
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, FRAME_BYTES_TO_SERVER};
-use ownrmm_proto::policy::{DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, PolicyValue, ServerPrimaryAntivirus};
+use ownrmm_proto::policy::{
+    ASR_RULES, AsrRuleMode, CloudBlockLevel, CompiledDefenderSettings, DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY,
+    DEFENDER_SCHEMA_V1_0, EnforcementMode, MergedScalar, MergedSet, PolicyValue, ProtectionMode, ProvenanceSource,
+    SampleSubmission, ServerPrimaryAntivirus, SetMember, Toggle,
+};
 use ownrmm_proto::policy_report::{PolicyReport, PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason};
 
 use crate::agent::ChannelSession;
@@ -735,7 +740,10 @@ impl Asked {
             Question::FloorOnly(floor_only) => {
                 let (floor, clocks, state) = &mut **floor_only;
                 let ctx = DefenderObservationContext { max_frame_bytes: FRAME_BYTES_TO_SERVER, ..base };
-                let desired = floor.floor_only_defender(clocks);
+                // `DF-64`, `PF-3`, `PF-17`: build desired Defender settings directly from `floor.now(clocks)` so
+                // every active signed exception (including `enforcement_mode = observe`, scalar lowerings, and
+                // permanent or live timed exclusions) is honored while holding Defender to its floor.
+                let desired = floor_only_defender_settings(floor, clocks);
                 let drift_interval_ms = match desired.drift_interval_minutes.value {
                     PolicyValue::Known(m) => m.saturating_mul(60_000).max(60_000),
                     PolicyValue::Unknown(_) => DEFAULT_DRIFT_INTERVAL_MS,
@@ -982,8 +990,12 @@ impl PolicyEnforcementEngine {
     }
 
     /// Updates whether the PC currently holds an active protection floor (`PF-3`, `TM-19`, `TM-60`).
+    /// When disabled (for example after leaving signed-script mode), stands down any in-flight `FloorOnly` cycle.
     pub fn set_floor_active(&mut self, active: bool) {
         self.floor_only_active = active;
+        if !active && self.asking.as_ref().is_some_and(|asking| asking.what == What::FloorOnly) {
+            self.stand_down();
+        }
     }
 
     /// Marks that a policy was refused by the protection floor while holding no cached policy, so Defender is held to
@@ -1100,6 +1112,7 @@ impl PolicyEnforcementEngine {
         time_estimator: &ServerTimeEstimator,
         online: bool,
         floor_ctx: Option<(Floor, Clocks)>,
+        floor_engaged: bool,
     ) {
         // Check Windows Security Center provider-change notification (`DF-47`, `DF-50`). Beside a running cycle it asks for
         // another one.
@@ -1128,18 +1141,20 @@ impl PolicyEnforcementEngine {
             }
         }
 
-        // Enforce verified policy if one is held (`PR-93`: no policy -> enforce nothing, except `PF-3` floor-only
-        // whenever a durable protection floor is active in `trust.cache`, including across restarts, corrupt/missing
-        // `policy.cache`, re-enrollment, or a hostile server withholding `policy.set`).
+        // Enforce verified policy if one is held (`PR-93`: a PC that holds no policy and was sent nothing changes
+        // nothing; `PF-3` floor-only applies only once the protection floor has been engaged via refusal, prior
+        // accepted/joined policy, or corrupt `policy.cache`).
         let Some(policy) = store.policy().cloned() else {
-            if let Some((floor, clocks)) = floor_ctx {
+            if (floor_engaged || self.corrupt_cache_report_pending)
+                && let Some((floor, clocks)) = floor_ctx
+            {
                 self.floor_only_active = true;
                 let due =
                     self.pending_immediate_rerun || self.next_cycle_mono_ms.is_none_or(|deadline| mono_now >= deadline);
                 if due {
                     if !self.startup_grace_done {
                         let grace_end = self.agent_start_mono_ms.saturating_add(self.startup_grace_ms);
-                        if mono_now >= grace_end {
+                        if mono_now >= grace_end || floor_defender_is_observe(&floor, &clocks) {
                             self.startup_grace_done = true;
                         } else {
                             if mono_now < self.startup_grace_next_poll_mono_ms {
@@ -1363,7 +1378,7 @@ impl PolicyEnforcementEngine {
                 }
             }
             (Question::FloorOnly(floor_only), Said::Cycle(outcome)) => {
-                let (_floor, _clocks, state) = *floor_only;
+                let (floor, clocks, state) = *floor_only;
                 Self::remember(driver, store, state);
                 let was_active =
                     outcome.and_then(Result::ok).map_or(self.last_observed_active.unwrap_or(true), |out| {
@@ -1371,8 +1386,9 @@ impl PolicyEnforcementEngine {
                         self.last_observed_active = Some(active);
                         active
                     });
+                let drift_interval_ms = floor_drift_interval_ms(&floor, &clocks);
                 self.enforced_count = self.enforced_count.saturating_add(1);
-                self.schedule_next(driver, asked.began_mono_ms, DEFAULT_DRIFT_INTERVAL_MS, was_active);
+                self.schedule_next(driver, asked.began_mono_ms, drift_interval_ms, was_active);
             }
             // Each question has its own answer (`Asked::ask`).
             _ => {}
@@ -1811,6 +1827,159 @@ impl PolicyEnforcementEngine {
             }
         }
     }
+}
+
+fn floor_defender_is_observe(floor: &Floor, clocks: &Clocks) -> bool {
+    matches!(
+        floor.now(clocks).get(&SettingName::new(DEFENDER_FAMILY, "enforcement_mode")),
+        Some(Setting::One { value: Value::Str(mode), .. }) if mode == EnforcementMode::Observe.as_str()
+    )
+}
+
+fn floor_drift_interval_ms(floor: &Floor, clocks: &Clocks) -> u64 {
+    match floor.now(clocks).get(&SettingName::new(DEFENDER_FAMILY, "drift_interval_minutes")) {
+        Some(Setting::One { value: Value::Int(m), .. }) if *m > 0 => {
+            u64::try_from(*m).unwrap_or(30).saturating_mul(60_000).max(60_000)
+        }
+        _ => DEFAULT_DRIFT_INTERVAL_MS,
+    }
+}
+
+fn floor_only_defender_settings(floor: &Floor, clocks: &Clocks) -> CompiledDefenderSettings {
+    let floor_now = floor.now(clocks);
+    let mut desired = floor.floor_only_defender(clocks);
+
+    apply_floor_only_scalar("realtime_protection", &mut desired.realtime_protection, &floor_now, parse_toggle);
+    apply_floor_only_scalar("behavior_monitoring", &mut desired.behavior_monitoring, &floor_now, parse_toggle);
+    apply_floor_only_scalar("ioav_protection", &mut desired.ioav_protection, &floor_now, parse_toggle);
+    apply_floor_only_scalar("script_scanning", &mut desired.script_scanning, &floor_now, parse_toggle);
+    apply_floor_only_scalar("network_protection", &mut desired.network_protection, &floor_now, parse_protection_mode);
+    apply_floor_only_scalar("pua_protection", &mut desired.pua_protection, &floor_now, parse_protection_mode);
+    apply_floor_only_scalar("cloud_protection", &mut desired.cloud_protection, &floor_now, parse_toggle);
+    apply_floor_only_scalar("block_at_first_sight", &mut desired.block_at_first_sight, &floor_now, parse_toggle);
+    apply_floor_only_scalar("sample_submission", &mut desired.sample_submission, &floor_now, parse_sample_submission);
+    apply_floor_only_scalar("cloud_block_level", &mut desired.cloud_block_level, &floor_now, parse_cloud_block_level);
+    apply_floor_only_scalar("cloud_extended_timeout_s", &mut desired.cloud_extended_timeout_s, &floor_now, parse_u64);
+    for (guid, merged) in &mut desired.asr_rules {
+        apply_floor_only_scalar(&format!("asr_rules.{guid}"), merged, &floor_now, parse_asr_rule_mode);
+    }
+    apply_floor_only_list("exclusion_paths", &mut desired.exclusion_paths, &floor_now);
+    apply_floor_only_list("exclusion_extensions", &mut desired.exclusion_extensions, &floor_now);
+    apply_floor_only_list("exclusion_processes", &mut desired.exclusion_processes, &floor_now);
+    apply_floor_only_list("exclusion_ip_addresses", &mut desired.exclusion_ip_addresses, &floor_now);
+    apply_floor_only_list("asr_exclusions", &mut desired.asr_exclusions, &floor_now);
+    desired.asr_rule_exclusions.clear();
+    for rule in ASR_RULES {
+        let setting = format!("asr_rule_exclusions.{}", rule.guid);
+        let name = SettingName::new(DEFENDER_FAMILY, &setting);
+        if let Some(Setting::List(allowed)) = floor_now.get(&name)
+            && !allowed.is_empty()
+            && let Ok(guid) = Id::parse(rule.guid)
+        {
+            let mut set = MergedSet::default();
+            apply_floor_only_list(&setting, &mut set, &floor_now);
+            desired.asr_rule_exclusions.insert(guid, set);
+        }
+    }
+    apply_floor_only_scalar(
+        "remove_unlisted_exclusions",
+        &mut desired.remove_unlisted_exclusions,
+        &floor_now,
+        parse_toggle,
+    );
+    apply_floor_only_scalar(
+        "server_primary_antivirus",
+        &mut desired.server_primary_antivirus,
+        &floor_now,
+        parse_server_primary_av,
+    );
+    apply_floor_only_scalar("enforcement_mode", &mut desired.enforcement_mode, &floor_now, parse_enforcement_mode);
+    apply_floor_only_scalar(
+        "expect_tamper_protection",
+        &mut desired.expect_tamper_protection,
+        &floor_now,
+        parse_toggle,
+    );
+    apply_floor_only_scalar("signature_max_age_hours", &mut desired.signature_max_age_hours, &floor_now, parse_u64);
+    apply_floor_only_scalar("drift_interval_minutes", &mut desired.drift_interval_minutes, &floor_now, parse_u64);
+
+    desired
+}
+
+fn apply_floor_only_scalar<T>(
+    setting: &str,
+    merged: &mut MergedScalar<PolicyValue<T>>,
+    floor_now: &Values,
+    parse: fn(&Value) -> Option<T>,
+) {
+    let name = SettingName::new(DEFENDER_FAMILY, setting);
+    let Some(Setting::One { value, operator_set }) = floor_now.get(&name) else {
+        return;
+    };
+    if let Some(known) = parse(value) {
+        merged.value = PolicyValue::Known(known);
+        merged.lock = None;
+        merged.refused.clear();
+        merged.source = if *operator_set {
+            ProvenanceSource::global(Id::from_bytes([0; 16]), 1)
+        } else {
+            ProvenanceSource::builtin(DEFENDER_BUILTIN_VERSION)
+        };
+    }
+}
+
+fn apply_floor_only_list(setting: &str, set: &mut MergedSet, floor_now: &Values) {
+    let name = SettingName::new(DEFENDER_FAMILY, setting);
+    let Some(Setting::List(allowed)) = floor_now.get(&name) else {
+        return;
+    };
+    let source = ProvenanceSource::global(Id::from_bytes([0; 16]), 1);
+    set.members =
+        allowed.iter().map(|member| SetMember { value: member.clone(), sources: vec![source.clone()] }).collect();
+    set.lock = None;
+    set.refused.clear();
+}
+
+fn parse_str_enum<T>(value: &Value, parse: fn(&str) -> Result<T, DecodeError>) -> Option<T> {
+    match value {
+        Value::Str(text) => parse(text).ok(),
+        _ => None,
+    }
+}
+
+fn parse_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Int(number) => u64::try_from(*number).ok(),
+        _ => None,
+    }
+}
+
+fn parse_toggle(value: &Value) -> Option<Toggle> {
+    parse_str_enum(value, Toggle::parse)
+}
+
+fn parse_protection_mode(value: &Value) -> Option<ProtectionMode> {
+    parse_str_enum(value, ProtectionMode::parse)
+}
+
+fn parse_sample_submission(value: &Value) -> Option<SampleSubmission> {
+    parse_str_enum(value, SampleSubmission::parse)
+}
+
+fn parse_cloud_block_level(value: &Value) -> Option<CloudBlockLevel> {
+    parse_str_enum(value, CloudBlockLevel::parse)
+}
+
+fn parse_asr_rule_mode(value: &Value) -> Option<AsrRuleMode> {
+    parse_str_enum(value, AsrRuleMode::parse)
+}
+
+fn parse_server_primary_av(value: &Value) -> Option<ServerPrimaryAntivirus> {
+    parse_str_enum(value, ServerPrimaryAntivirus::parse)
+}
+
+fn parse_enforcement_mode(value: &Value) -> Option<EnforcementMode> {
+    parse_str_enum(value, EnforcementMode::parse)
 }
 
 fn current_utc_and_source(

@@ -7,6 +7,8 @@
 //! It is also the only place that gives a [`Leave`] to create a script's process (`SI-70`): for a script that an operator
 //! signed and that is in the ledger, or on a PC that is not in the mode.
 
+use std::collections::BTreeMap;
+
 use ownrmm_policy::floor::{Floor, SettingName, Values, format_setting_names};
 use ownrmm_proto::encoding::{FixedBytes, Id};
 use ownrmm_proto::intent::ledger::MARK_AHEAD_MS;
@@ -17,7 +19,7 @@ use ownrmm_proto::intent::{
     TrustReport, TrustReportFrame, TrustState, Withdrawal, WithdrawnRule, check_pc_exceptions, check_removal,
     check_script, check_start, check_tenant_exceptions, check_trust_change, check_withdrawal,
 };
-use ownrmm_proto::json::MAX_INT;
+use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::policy::{CompiledPolicyDocument, DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY};
 use ownrmm_proto::sign::{Envelope, PublicKey};
 use ownrmm_proto::update::Phase;
@@ -28,9 +30,15 @@ use crate::store::{StoreError, open_record, seal_record, write_atomic};
 
 /// The record's file in the state folder (`SI-56`).
 pub const TRUST_RECORD_PATH: &str = "trust.cache";
+/// Sealed sidecar marker in the protected state folder recording that the protection floor has been engaged
+/// (via joining with a held policy, accepting a policy, refusing a policy, or detecting a corrupt `policy.cache`)
+/// without altering `trust.cache` format 1/2/3 (`PF-3`, `PR-93`, `SI-56`, `UP-19`).
+pub const FLOOR_ENGAGED_PATH: &str = "floor_engaged.cache";
 /// The largest file: a record of [`TRUST_RECORD_BYTES`], which the seal writes as base64url.
 const MAX_FILE_BYTES: usize = 3 * 1024 * 1024;
 const KIND_TRUST: &str = "trust";
+const KIND_FLOOR_ENGAGED: &str = "floor_engaged.v1";
+const MAX_FLOOR_ENGAGED_BYTES: usize = 1024;
 /// How often the signed floor is saved while nothing else changes (`SI-24`).
 const SAVE_FLOOR_MS: u64 = 60 * 60 * 1000;
 /// How soon a save that failed is tried again.
@@ -70,6 +78,9 @@ pub struct TrustRecord {
     exceptions_list: Option<Envelope>,
     newest_exceptions: Option<NewestList>,
     removal_in_progress: Option<Id>,
+    /// True once this PC has held, accepted, or refused a policy (or detected a corrupt `policy.cache`)
+    /// while in signed-script mode (`PF-3`, `PR-93`, `TM-19`, `TM-60`).
+    floor_engaged: bool,
 }
 
 impl TrustRecord {
@@ -93,6 +104,7 @@ impl TrustRecord {
         mono_ms: u64,
         held_policy: Option<&CompiledPolicyDocument>,
     ) -> (Self, Vec<SettingName>) {
+        let prior_engaged = before.as_ref().is_some_and(|old| old.floor_engaged);
         let mut record = before.unwrap_or(Self {
             anchor: None,
             key_list: None,
@@ -103,6 +115,7 @@ impl TrustRecord {
             exceptions_list: None,
             newest_exceptions: None,
             removal_in_progress: None,
+            floor_engaged: false,
         });
         record.anchor = Some(anchor);
         if let Some(wall_ms) = mark_wall_ms {
@@ -113,6 +126,7 @@ impl TrustRecord {
             None => (Floor::start(FLOOR_FAMILIES), Vec::new()),
         };
         record.protection_floor = Some(protection_floor);
+        record.floor_engaged = prior_engaged || held_policy.is_some();
         (record, weaker)
     }
 
@@ -134,18 +148,22 @@ impl TrustRecord {
         mono_ms: u64,
         held_policy: Option<&CompiledPolicyDocument>,
     ) -> (Self, Vec<SettingName>) {
-        let (key_list, change_serial, ledger, old_floor, exceptions_list, newest_exceptions) =
-            before.map_or((None, 0, Ledger::default(), None, None, None), |old| {
+        let (key_list, change_serial, ledger, old_floor, old_engaged, exceptions_list, newest_exceptions) = before
+            .map_or((None, 0, Ledger::default(), None, false, None, None), |old| {
                 let same_root = old.anchor.as_ref().is_some_and(|held| same_trust(held, &anchor));
                 (
                     old.key_list,
                     if same_root { old.change_serial } else { 0 },
                     old.ledger,
                     old.protection_floor,
+                    old.floor_engaged,
                     if same_root { old.exceptions_list } else { None },
                     if same_root { old.newest_exceptions } else { None },
                 )
             });
+        let floor_engaged = old_engaged
+            || held_policy.is_some()
+            || old_floor.as_ref().is_some_and(|floor| *floor != Floor::start(FLOOR_FAMILIES));
         let (protection_floor, weaker) = match old_floor {
             Some(floor) => (floor, Vec::new()),
             None => match held_policy {
@@ -164,6 +182,7 @@ impl TrustRecord {
                 exceptions_list,
                 newest_exceptions,
                 removal_in_progress: None,
+                floor_engaged,
             },
             weaker,
         )
@@ -179,6 +198,7 @@ impl TrustRecord {
             exceptions_list: None,
             newest_exceptions: None,
             removal_in_progress: None,
+            floor_engaged: false,
             ..self
         }
     }
@@ -187,6 +207,12 @@ impl TrustRecord {
     #[must_use]
     pub const fn protection_floor(&self) -> Option<&Floor> {
         self.protection_floor.as_ref()
+    }
+
+    /// Whether the protection floor has been durably engaged (`PF-3`, `PR-93`, `TM-19`, `TM-60`).
+    #[must_use]
+    pub const fn floor_engaged(&self) -> bool {
+        self.anchor.is_some() && self.protection_floor.is_some() && self.floor_engaged
     }
 
     /// The stored tenant exceptions list envelope, if any (`PF-13`).
@@ -215,6 +241,7 @@ impl TrustRecord {
         self.exceptions_list = None;
         self.newest_exceptions = None;
         self.removal_in_progress = None;
+        self.floor_engaged = false;
         self
     }
 
@@ -286,6 +313,13 @@ impl TrustRecord {
         let stored = StoredTrust::from_bytes(&inner).map_err(|_| StoreError::Corrupt)?;
         let protection_floor =
             stored.protection_floor.as_ref().map(Floor::from_stored).transpose().map_err(|_| StoreError::Corrupt)?;
+        let floor_engaged = if stored.anchor.is_some()
+            && let Some(floor) = &protection_floor
+        {
+            read_floor_engaged(storage) || *floor != Floor::start(FLOOR_FAMILIES)
+        } else {
+            false
+        };
         Ok(Some(Self {
             anchor: stored.anchor,
             key_list: stored.key_list,
@@ -296,15 +330,35 @@ impl TrustRecord {
             exceptions_list: stored.exceptions_list,
             newest_exceptions: stored.newest_exceptions,
             removal_in_progress: stored.removal_in_progress,
+            floor_engaged,
         }))
     }
 
     /// Writes the record whole, or leaves the old one (`SI-9`, `SI-56`).
     ///
+    /// Writes `trust.cache` strictly before updating `floor_engaged.cache` so a crash or write failure on
+    /// `trust.cache` never pairs a new `floor_engaged.cache` marker with an older un-updated `Floor::start()`
+    /// (`DF-64`, `SI-57` item 5).
+    ///
     /// # Errors
     ///
     /// A [`StoreError`]. Nobody may act on this record then.
     pub fn write(&self, storage: &dyn Storage, rng: &dyn RandomSource, mono_ms: u64) -> Result<(), StoreError> {
+        self.write_trust_only(storage, rng, mono_ms)?;
+        if self.floor_engaged() {
+            if !has_valid_floor_engaged(storage) {
+                write_floor_engaged(storage, rng)?;
+            }
+        } else {
+            clear_floor_engaged(storage);
+        }
+        Ok(())
+    }
+
+    /// Writes `trust.cache` alone without touching `floor_engaged.cache` so [`TrustKeeper`] can honor
+    /// `UP-19` probation (zero sidecar writes while on probation) and keep in-memory trust synchronized with
+    /// `trust.cache` even if updating the sidecar fails transiently.
+    fn write_trust_only(&self, storage: &dyn Storage, rng: &dyn RandomSource, mono_ms: u64) -> Result<(), StoreError> {
         let stored = StoredTrust {
             anchor: self.anchor.clone(),
             key_list: self.key_list.clone(),
@@ -517,6 +571,9 @@ pub struct TrustKeeper {
     /// What this agent is beside an update. While that is open no rule runs and none is taken back (`SI-82`, item 4), and as
     /// long as the predecessor can come back nothing is stored that the server sends (`UP-19`).
     phase: Phase,
+    /// True when `floor_engaged` became true in memory while probation or a transient storage failure prevented
+    /// persisting `floor_engaged.cache`; retried on subsequent ticks and probation exit.
+    floor_engaged_dirty: bool,
 }
 
 impl TrustKeeper {
@@ -527,9 +584,15 @@ impl TrustKeeper {
         let text = driver.trust_text();
         let trust = Trust::read(driver.storage(), &text, mono_ms);
         match &trust {
-            Trust::Out(Some(_)) if matches!(text, TrustText::Line(_)) => clear_text(driver),
+            Trust::Out(Some(_)) => {
+                clear_floor_engaged(driver.storage());
+                if matches!(text, TrustText::Line(_)) {
+                    clear_text(driver);
+                }
+            }
+            Trust::Out(None) => clear_floor_engaged(driver.storage()),
             Trust::Unreadable(_) => driver.log().record(LogEvent::TrustUnreadable),
-            Trust::Out(_) | Trust::In(_) => {}
+            Trust::In(_) => {}
         }
         let wait_ms = if matches!(trust, Trust::Unreadable(_)) { READ_AGAIN_MS } else { SAVE_FLOOR_MS };
         let mut keeper = Self {
@@ -540,6 +603,7 @@ impl TrustKeeper {
             next_save_ms: mono_ms.saturating_add(wait_ms),
             said: false,
             phase,
+            floor_engaged_dirty: false,
         };
         keeper.keys = keeper.read_keys();
         keeper.say(driver);
@@ -557,6 +621,47 @@ impl TrustKeeper {
     #[must_use]
     pub fn floor(&self) -> Option<&Floor> {
         self.trust.record().and_then(TrustRecord::protection_floor)
+    }
+
+    /// Whether the protection floor is engaged and must hold Defender to the floor even without a cached policy
+    /// (`PF-3`, `PR-93`, `TM-19`, `TM-60`).
+    #[must_use]
+    pub fn is_floor_engaged(&self) -> bool {
+        matches!(&self.trust, Trust::In(record) if record.floor_engaged())
+    }
+
+    /// Durably marks the protection floor as engaged (after joining with a policy, accepting a policy, refusing
+    /// a policy, or detecting a corrupt `policy.cache`) so Defender stays held to the floor across restarts even
+    /// when no `policy.cache` is held (`PF-3`, `DF-55`, `TM-19`, `TM-60`).
+    ///
+    /// Does nothing outside signed-script mode, when unreadable, or before a protection floor exists (`PF-9`).
+    /// While an agent update is on probation (`UP-19`), updates in-memory state immediately and defers the
+    /// sidecar write until probation ends.
+    pub fn engage_floor(&mut self, driver: &dyn AgentDriver) {
+        let Trust::In(record) = &mut self.trust else {
+            return;
+        };
+        if record.protection_floor.is_none() {
+            return;
+        }
+        record.floor_engaged = true;
+        if self.phase.on_probation() {
+            self.floor_engaged_dirty = true;
+            return;
+        }
+        if has_valid_floor_engaged(driver.storage()) {
+            self.floor_engaged_dirty = false;
+            return;
+        }
+        match write_floor_engaged(driver.storage(), driver.rng()) {
+            Ok(()) => self.floor_engaged_dirty = false,
+            Err(error) => {
+                self.floor_engaged_dirty = true;
+                let retry_at = driver.mono_clock().now_ms().saturating_add(SAVE_AGAIN_MS);
+                self.next_save_ms = self.next_save_ms.min(retry_at);
+                log_failure(driver, error);
+            }
+        }
     }
 
     /// The active protection floor and current three clocks for enforcing Defender or Windows Update (`PF-5`, `PF-16`).
@@ -595,6 +700,7 @@ impl TrustKeeper {
             None => (Floor::start(FLOOR_FAMILIES), Vec::new()),
         };
         next.protection_floor = Some(floor);
+        next.floor_engaged = held_policy.is_some();
         self.keep(driver, next)?;
         self.weaker_than_start = weaker;
         Ok(())
@@ -771,17 +877,50 @@ impl TrustKeeper {
     }
 
     /// [`Self::keep`] for a change of the ledger and the floor alone: the anchor and the list stay what they are.
+    ///
+    /// Writes `trust.cache` first and updates `floor_engaged.cache` strictly afterward (and never while on
+    /// probation per `UP-19`), so a failed `trust.cache` write never strands an engaged sidecar over an older
+    /// `Floor::start()` (`DF-64`, `SI-57` item 5), and a transient sidecar failure never desynchronizes
+    /// in-memory trust from an already-committed `trust.cache`.
     fn store(&mut self, driver: &dyn AgentDriver, record: TrustRecord) -> Result<(), TrustRefusal> {
         let mono_ms = driver.mono_clock().now_ms();
-        if let Err(error) = record.write(driver.storage(), driver.rng(), mono_ms) {
+        if let Err(error) = record.write_trust_only(driver.storage(), driver.rng(), mono_ms) {
             log_failure(driver, error);
             return Err(TrustRefusal::NotStored);
         }
         self.next_save_ms = mono_ms.saturating_add(SAVE_FLOOR_MS);
         let in_mode = record.anchor.is_some();
+        let engaged = record.floor_engaged();
         let record = Box::new(record);
         self.trust = if in_mode { Trust::In(record) } else { Trust::Out(Some(record)) };
+        self.sync_floor_engaged_sidecar(driver, engaged);
         Ok(())
+    }
+
+    fn sync_floor_engaged_sidecar(&mut self, driver: &dyn AgentDriver, engaged: bool) {
+        if !engaged {
+            self.floor_engaged_dirty = false;
+            clear_floor_engaged(driver.storage());
+            return;
+        }
+        if self.phase.on_probation() {
+            // `UP-19`, `PF-9`: never write `floor_engaged.cache` while an agent update is on probation.
+            self.floor_engaged_dirty = true;
+            return;
+        }
+        if has_valid_floor_engaged(driver.storage()) {
+            self.floor_engaged_dirty = false;
+            return;
+        }
+        match write_floor_engaged(driver.storage(), driver.rng()) {
+            Ok(()) => self.floor_engaged_dirty = false,
+            Err(error) => {
+                self.floor_engaged_dirty = true;
+                let retry_at = driver.mono_clock().now_ms().saturating_add(SAVE_AGAIN_MS);
+                self.next_save_ms = self.next_save_ms.min(retry_at);
+                log_failure(driver, error);
+            }
+        }
     }
 
     fn read_keys(&self) -> Option<KeyList> {
@@ -882,6 +1021,9 @@ impl TrustKeeper {
                 None => (Floor::start(FLOOR_FAMILIES), Vec::new()),
             };
             next.protection_floor = Some(floor);
+            if held_policy.is_some() {
+                next.floor_engaged = true;
+            }
             self.weaker_than_start = weaker;
         }
         next.floor.accept(list.signed_ms, mono_ms);
@@ -929,18 +1071,25 @@ impl TrustKeeper {
         }
         let mono_ms = driver.mono_clock().now_ms();
         let clocks = Self::clocks(record, driver, time);
-        let pc = Self::pc(record, self.keys.as_ref(), own, clocks).map_err(|refusal| FloorRefusal {
-            weakened_settings: Vec::new(),
-            weakened_count: 0,
-            check: Some(refusal.reason().to_owned()),
-            detail: None,
-        })?;
+        let pc = match Self::pc(record, self.keys.as_ref(), own, clocks) {
+            Ok(pc) => pc,
+            Err(refusal) => {
+                self.engage_floor_on_refusal(driver, had_floor);
+                return Err(FloorRefusal {
+                    weakened_settings: Vec::new(),
+                    weakened_count: 0,
+                    check: Some(refusal.reason().to_owned()),
+                    detail: None,
+                });
+            }
+        };
         let pc = Pc { on_probation: self.phase.on_probation(), ..pc };
 
         let unused = match statement {
             Some(env) => match check_pc_exceptions(env, &pc) {
                 Ok(unused) => Some(unused),
                 Err(refusal) => {
+                    self.engage_floor_on_refusal(driver, had_floor);
                     return Err(FloorRefusal {
                         weakened_settings: Vec::new(),
                         weakened_count: 0,
@@ -970,34 +1119,63 @@ impl TrustKeeper {
             }
         };
         let values = Values::of(document);
-        let commit = floor.judge_for_commit(&values, &tenant_items, unused, &clocks).map_err(|too_weak| {
-            let (names, _) = format_setting_names(&too_weak.settings);
-            let total = u32::try_from(too_weak.count).unwrap_or(u32::MAX);
-            FloorRefusal { weakened_settings: names, weakened_count: total, check: None, detail: None }
-        })?;
+        let commit = match floor.judge_for_commit(&values, &tenant_items, unused, &clocks) {
+            Ok(commit) => commit,
+            Err(too_weak) => {
+                let (names, _) = format_setting_names(&too_weak.settings);
+                let total = u32::try_from(too_weak.count).unwrap_or(u32::MAX);
+                self.engage_floor_on_refusal(driver, had_floor);
+                return Err(FloorRefusal {
+                    weakened_settings: names,
+                    weakened_count: total,
+                    check: None,
+                    detail: None,
+                });
+            }
+        };
 
         let mut next = record.as_ref().clone();
-        let committed = commit.commit(&mut next.ledger).map_err(|refusal| FloorRefusal {
-            weakened_settings: Vec::new(),
-            weakened_count: 0,
-            check: Some(refusal.reason().to_owned()),
-            detail: refusal.detail().map(str::to_owned),
-        })?;
+        let committed = match commit.commit(&mut next.ledger) {
+            Ok(committed) => committed,
+            Err(refusal) => {
+                self.engage_floor_on_refusal(driver, had_floor);
+                return Err(FloorRefusal {
+                    weakened_settings: Vec::new(),
+                    weakened_count: 0,
+                    check: Some(refusal.reason().to_owned()),
+                    detail: refusal.detail().map(str::to_owned),
+                });
+            }
+        };
         if let Some(signed_ms) = stmt_signed_ms {
             next.floor.accept(signed_ms, mono_ms);
             next.ledger.forget_ended(next.floor.at(mono_ms));
         }
         next.protection_floor = Some(committed.floor.clone());
+        next.floor_engaged = true;
         if next != **record {
             let res = if had_floor { self.store(driver, next) } else { self.keep(driver, next) };
-            res.map_err(|refusal| FloorRefusal {
-                weakened_settings: Vec::new(),
-                weakened_count: 0,
-                check: Some(refusal.reason().to_owned()),
-                detail: None,
-            })?;
+            if let Err(refusal) = res {
+                // `DF-64`, `SI-57` item 5: the policy passed `judge_for_commit` and only storage failed;
+                // do NOT engage the pre-commit `Floor::start()` (`enforce`) over a valid signed `observe` policy.
+                return Err(FloorRefusal {
+                    weakened_settings: Vec::new(),
+                    weakened_count: 0,
+                    check: Some(refusal.reason().to_owned()),
+                    detail: None,
+                });
+            }
+        } else if self.floor_engaged_dirty {
+            self.engage_floor(driver);
         }
         Ok(Some(FloorAccepted { floor: committed.floor, raised: committed.raised, missing: committed.missing }))
+    }
+
+    fn engage_floor_on_refusal(&mut self, driver: &dyn AgentDriver, had_floor: bool) {
+        if !had_floor && !self.phase.on_probation() {
+            let _ = self.ensure_floor(driver, None);
+        }
+        self.engage_floor(driver);
     }
 
     /// Judges a withdrawal (`SI-21`) and writes it to the ledger. The caller ends the job it names.
@@ -1181,6 +1359,9 @@ impl TrustKeeper {
         }
         let trust = Trust::read(driver.storage(), &driver.trust_text(), driver.mono_clock().now_ms());
         if trust != self.trust {
+            if matches!(trust, Trust::Out(_)) {
+                clear_floor_engaged(driver.storage());
+            }
             self.trust = trust;
             self.keys = self.read_keys();
             self.changes = self.changes.saturating_add(1);
@@ -1254,6 +1435,9 @@ impl TrustKeeper {
             let _ = driver.set_trust_text(&old_text);
             // What is on the disk decides, and not what was meant.
             self.trust = Trust::read(driver.storage(), &driver.trust_text(), mono_ms);
+            if matches!(self.trust, Trust::Out(_)) {
+                clear_floor_engaged(driver.storage());
+            }
             self.keys = self.read_keys();
             self.changes = self.changes.saturating_add(1);
             self.say(driver);
@@ -1284,6 +1468,7 @@ impl TrustKeeper {
                     exceptions_list: None,
                     newest_exceptions: None,
                     removal_in_progress: None,
+                    floor_engaged: false,
                 }
             }
         };
@@ -1314,14 +1499,56 @@ impl TrustKeeper {
         };
         // `SI-27`, `SI-82`: a full record makes room by itself. What is forgotten here and not written is forgotten again.
         record.ledger.forget_ended(record.floor.at(mono_ms));
-        self.next_save_ms = match record.write(driver.storage(), driver.rng(), mono_ms) {
-            Ok(()) => mono_ms.saturating_add(SAVE_FLOOR_MS),
+        let engaged = record.floor_engaged();
+        let trust_written = record.write_trust_only(driver.storage(), driver.rng(), mono_ms);
+        match trust_written {
+            Ok(()) => {
+                self.next_save_ms = mono_ms.saturating_add(SAVE_FLOOR_MS);
+                self.sync_floor_engaged_sidecar(driver, engaged);
+            }
             Err(error) => {
                 log_failure(driver, error);
-                mono_ms.saturating_add(SAVE_AGAIN_MS)
+                self.next_save_ms = mono_ms.saturating_add(SAVE_AGAIN_MS);
             }
-        };
+        }
     }
+}
+
+fn read_floor_engaged(storage: &dyn Storage) -> bool {
+    match storage.read_file(FLOOR_ENGAGED_PATH, MAX_FLOOR_ENGAGED_BYTES) {
+        Err(StorageError::NotFound) => false,
+        // Fail closed: the sidecar marker exists only once the floor was engaged, so a valid or damaged
+        // marker keeps Defender held to the floor (`PF-3`, `TM-19`).
+        Ok(_) | Err(_) => true,
+    }
+}
+
+fn has_valid_floor_engaged(storage: &dyn Storage) -> bool {
+    let Ok(raw) = storage.read_file(FLOOR_ENGAGED_PATH, MAX_FLOOR_ENGAGED_BYTES) else {
+        return false;
+    };
+    let Ok(inner) = open_record(KIND_FLOOR_ENGAGED, &raw, MAX_FLOOR_ENGAGED_BYTES, MAX_FLOOR_ENGAGED_BYTES) else {
+        return false;
+    };
+    let Ok(Value::Object(map)) = json::parse(&inner, MAX_FLOOR_ENGAGED_BYTES) else {
+        return false;
+    };
+    map.len() == 2
+        && map.get("schema_version") == Some(&Value::Int(1))
+        && map.get("engaged") == Some(&Value::Bool(true))
+}
+
+fn write_floor_engaged(storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), StoreError> {
+    let mut map = BTreeMap::new();
+    map.insert("engaged".to_owned(), Value::Bool(true));
+    map.insert("schema_version".to_owned(), Value::Int(1));
+    let inner = json::to_canonical(&Value::Object(map));
+    let sealed = seal_record(KIND_FLOOR_ENGAGED, &inner, MAX_FLOOR_ENGAGED_BYTES)?;
+    write_atomic(storage, FLOOR_ENGAGED_PATH, &sealed, rng)
+}
+
+fn clear_floor_engaged(storage: &dyn Storage) {
+    let _ = storage.remove_file(FLOOR_ENGAGED_PATH);
 }
 
 /// The time up to which a PC that joins at `wall_ms` refuses what is signed.

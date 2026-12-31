@@ -3016,7 +3016,7 @@ mod tests {
 
         use crate::os::msi_setup::{CONFIG_FILE_NAME, PROOF_FILE_NAME, REMOVAL_MARK, clear_state_three_pass};
         use crate::os::trust_local::format_policy_refusal_event;
-        use ownrmm_agent_core::trust::TRUST_RECORD_PATH;
+        use ownrmm_agent_core::trust::{FLOOR_ENGAGED_PATH, TRUST_RECORD_PATH};
         use ownrmm_proto::intent::{PROTECTION_FLOOR_FEATURE, SIGNED_MODE_FEATURE};
         use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 
@@ -3066,6 +3066,7 @@ mod tests {
                 PROOF_FILE_NAME,
                 CONFIG_FILE_NAME,
                 TRUST_RECORD_PATH,
+                FLOOR_ENGAGED_PATH,
                 "policy.cache",
                 "other.bin",
             ])
@@ -3084,7 +3085,10 @@ mod tests {
         assert_eq!(res, Ok(()));
         let cfg_pos = deleted_order.iter().position(|n| *n == CONFIG_FILE_NAME).expect("config.json deleted");
         let trust_pos = deleted_order.iter().position(|n| *n == TRUST_RECORD_PATH).expect("trust.cache deleted");
+        let engaged_pos =
+            deleted_order.iter().position(|n| *n == FLOOR_ENGAGED_PATH).expect("floor_engaged.cache deleted");
         assert!(cfg_pos < trust_pos, "config.json must be deleted before trust.cache: {deleted_order:?}");
+        assert!(cfg_pos < engaged_pos, "config.json must be deleted before floor_engaged.cache: {deleted_order:?}");
         assert_eq!(files, BTreeSet::from([REMOVAL_MARK, PROOF_FILE_NAME]));
 
         // Failure on pass 2 leaves trust.cache, removal.pending, and folder.id intact.
@@ -3101,6 +3105,7 @@ mod tests {
         assert_eq!(failed, Err("config_in_use"));
         assert_eq!(pass, 2, "must stop after pass 2 failure");
         assert!(files.contains(TRUST_RECORD_PATH), "trust.cache must survive pass 2 failure: {files:?}");
+        assert!(files.contains(FLOOR_ENGAGED_PATH), "floor_engaged.cache must survive pass 2 failure: {files:?}");
         assert!(files.contains(CONFIG_FILE_NAME), "config.json remains on pass 2 failure: {files:?}");
         assert!(files.contains(REMOVAL_MARK) && files.contains(PROOF_FILE_NAME));
     }
