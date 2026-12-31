@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Tracks W and O · Verified public navigation (`P5.5`) and closed Phase 5.**
+
+- A fresh evaluator found all five paths from home. The advisory list was empty. Private reporting and ordinary issue creation led to sign-in. Nothing was submitted.
+- The site at `5d66f7e` matched the isolated build. All 68 requests during ordinary navigation stayed on site. The server, console and CLI remain recorded separately at `092f3d9`.
+- Firefox showed matching public signer lines on both mirrors. Chromium received unrelated content from Codeberg despite HTTP 200. Confirm the content on both mirrors before trusting a signer. Stop if either copy is unavailable or differs.
+- Keep the cold misses, scheduled retrieval check and separate `P1.10` walkthrough visible. `P6.5b` still requires re-auditing changes since `P6.2` and repeating the hostile-server proof on the release candidate.
+- At the next site update, revise the home page’s reminder to verify the guides with a fresh reader. This check changed no public pages.
+
 **2026-12-31 · Tracks W and O · Published the five guides (`P5.5a`).**
 
 - Both mirrors and CI run `52995638960` matched the independently reviewed `5d66f7e`. The isolated host build and candidate checks passed. The locked switch left the server, console and CLI at `092f3d9` and required no proxy reload.
