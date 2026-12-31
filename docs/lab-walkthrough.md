@@ -7,7 +7,7 @@
 This guide walks a fresh evaluator (`P1.10`) or fresh cold session (`P1.10b`) from clean disposable Windows lab VMs to:
 
 1. Fetching and verifying the CI static-CRT Windows agent binary (`+crt-static`, `R-2`).
-2. Creating a synthetic tenant, site, and short-lived enrollment token in the console.
+2. Selecting the approved synthetic tenant and creating a site and short-lived enrollment token in the console.
 3. Reproducing and diagnosing a deliberately mismatched TLS 1.3 hostname (`TM-8`, `PR-3`, `PR-109`).
 4. Installing and enrolling the Windows agent from its installer package (`install-agent.ps1`) and verifying all 7 inventory sections plus capabilities in the console.
 5. Running a harmless, read-only PowerShell diagnostic script in Session 0 as `NT AUTHORITY\SYSTEM`, watching live output stream in the browser, and verifying the result after reopening the console.
@@ -15,7 +15,7 @@ This guide walks a fresh evaluator (`P1.10`) or fresh cold session (`P1.10b`) fr
 7. Cleanly removing the agent (`msiexec /x`), checking for zero leftovers and zero Microsoft Defender detections (`R-3`), and resetting every lab VM back to its clean checkpoint.
 8. **Optional for 1.0.** For somebody who did not build the signing tool: making a tenant's keys, signing a script and seeing its result with the [signing guide](signing.md), with a clock (`R-17`).
 
-Every command, flag, console route, UI label, and error code below matches the current repository sources (`scripts/lab-windows.sh`, `scripts/pe-imports.sh`, `installer/windows/msi/`, `crates/ownrmm-agent/`, `crates/ownrmm-agent-core/src/tls.rs`, `crates/ownrmm-cli/src/main.rs`, and `web/src/routes/`).
+The [latest attempt](community-priorities.md#windows-lab-walkthrough-findings) stopped before installation. The current walkthrough still needs a fresh run.
 
 ---
 
@@ -24,10 +24,12 @@ Every command, flag, console route, UI label, and error code below matches the c
 Before starting, confirm you have:
 
 - **Operator workstation** (macOS or Linux) with `git`, `gh` (authenticated to GitHub for downloading CI artifacts), `ssh`, `scp`, `perl`, and `shasum` or `sha256sum`, running from the root of the OwnRMM repository checkout.
-- **Browser** on the operator network (Tailscale / private network if `<operator-host>` is tailnet-only) with a valid operator account (passkey, or email + password + TOTP authenticator app; or a one-time setup token from a `super_admin` to activate your account at `https://<operator-host>/setup`).
+- **Browser** on the operator network with a verified lab-only sign-in. Never use the owner's account. Confirm access to a pre-existing synthetic tenant approved for this isolated exercise. Steps 4 and 5 require **Unsigned scripts allowed** on **Overview**. In this mode the server can run arbitrary code on the VM. New tenants default to **Signed scripts**. If that is the active mode or you cannot confirm the approved lab setup, stop. Keep the default and leave existing protections in place. The [signing exercise](#step-8--sign-a-script-and-time-it-r-17) is separate.
 - **At least one clean disposable Windows lab VM** (Windows 10 `1809`+, Windows 11, or Windows Server 2019+, x64 per `D-26`) with:
   - Win32-OpenSSH configured for non-interactive key auth (`ssh -o BatchMode=yes`) as a member of `BUILTIN\Administrators`.
   - A known-clean Hyper-V checkpoint taken with Microsoft Defender Real-Time Protection enabled and no prior OwnRMM installation.
+  - Verified access to the Windows desktop for `P1.10`. Confirm the intended interactive lab session is available before resetting anything. Stop on an unexpected session or evidence hold. Exclude the held Datto VM.
+  - Existing approval for the scripts, MSI, agent and diagnostic under the lab's controls. Stop on any block. Never change policy or try a refused operation another way.
   - Outbound HTTPS (TCP `443`) access to `<agent-host>` and public DNS.
 - **Privately supplied inputs** (kept out of Git and shell history; substitute your private values for every `<placeholder>` below):
 
@@ -112,7 +114,7 @@ PACKAGE_DIR="artifacts/lab-builds/run-<run-id>/ownrmm-agent-msi-x86_64-pc-window
 PACKAGE_SHA256="$(shasum -a 256 "$PACKAGE_DIR/ownrmm-agent-x64.msi" | cut -c1-64)"
 ```
 
-Compare the printed sums with the lines `SHA-256 …` in the log of that CI run, step **Build the installer package and check it** ([why](deploying.md#check-the-package-first)).
+Compare the printed sums with the lines `SHA-256 …` in the log of that CI run, step **Build the installer package and check it**. A CI sum alone cannot establish provenance. [Verify the files independently](deploying.md#check-the-package-first) before use.
 
 Create a clean staging directory on the VM and copy `ownrmm-agent.exe` (for Step 3), the package and its scripts using `./scripts/lab-windows.sh push` (which uses legacy `scp -O` for Windows 10/11/Server 2019 Win32-OpenSSH compatibility and requires forward slashes with no spaces in `<remote-path>`):
 
@@ -125,6 +127,26 @@ for FILE in ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1; do
   ./scripts/lab-windows.sh push <vm-ssh-alias> "$PACKAGE_DIR/$FILE" "C:/Temp/ownrmm-lab/$FILE"
 done
 ```
+
+### 1.5 Check the existing policy before creating a token
+
+Choose one approved install path. For Step 4B, open the elevated Windows PowerShell 5.1 window on the clean desktop and run this read-only check there. For Step 4A, run it in the same SSH account and context that will install the package.
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -Command "Get-ExecutionPolicy -List; Get-ExecutionPolicy"
+```
+
+The [last line gives the effective policy](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-executionpolicy?view=powershell-5.1). Stop here under `Restricted` or `AllSigned` with these unsigned scripts. Other results alone do not prove permission. Check that both staged scripts, the MSI and the agent are permitted by the existing controls, including any origin restrictions on the files. If permission is uncertain, stop and record the prerequisite that failed. Do not issue a token or switch install paths after a refusal.
+
+Only after confirming permission, run the installer script without arguments in the selected context. Supply no token.
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -File C:\Temp\ownrmm-lab\install-agent.ps1
+$LASTEXITCODE
+Test-Path -LiteralPath C:\ProgramData\OwnRMM -ErrorAction Stop
+```
+
+Require `NOT INSTALLED: -ServerHost is a host name in lower case, without https:// and without a port.`, exit `1` and `False` for the state directory. This proves only that the script reached argument validation without leaving state. Stop on any other result.
 
 Confirm the binary runs on the clean VM without any VC++ redistributable installed (`probe` builds a TLS 1.3 ClientHello in memory and sends no network traffic):
 
@@ -152,9 +174,7 @@ aws-lc-rs: made a TLS 1.3 ClientHello of <bytes> bytes
    - Completing `/setup` does **not** sign you in automatically. Click **Continue to sign in**; if you chose TOTP, wait for the next 30-second authenticator code before signing in because each 6-digit code is accepted once.
 2. Open `https://<operator-host>/` in your browser and sign in:
    - Click **Sign in with passkey**, or enter **Email address**, **Password**, and **Authenticator code** and click **Sign in with password**.
-3. On **Overview** (`/`), select or create your synthetic tenant:
-   - **If you are `super_admin`:** under **Create tenant**, enter a synthetic tenant name (for example, `Lab Walkthrough`) in **Tenant name** and click **Create tenant**. Confirm the new tenant is selected in the top-bar **Active tenant** selector (or click **Select** in the **All tenants** table).
-   - **If you are a scoped `tenant_admin` on a pre-provisioned synthetic tenant:** **Create tenant** and **All tenants** are not shown; simply confirm your synthetic tenant appears selected in the top-bar **Active tenant** selector.
+3. On **Overview** (`/`), confirm **Active tenant** is the designated synthetic tenant and its badges read **Active** and **Unsigned scripts allowed**. Stop before creating the site or token on any mismatch. Do not create a substitute tenant or change the mode.
 4. Navigate to **Sites & tokens** (`/sites`):
    - Under **Sites**, enter a synthetic site name (for example, `Lab Site`) in **New site name** and click **Create site**.
    - Under **Enrollment tokens**:
@@ -175,7 +195,13 @@ aws-lc-rs: made a TLS 1.3 ClientHello of <bytes> bytes
      # Verify length is exactly 60 bytes without printing contents:
      wc -c < "$TOKEN_FILE"
      ```
-   - **If installing directly on the VM in an interactive elevated PowerShell window (Step 4B):** skip creating `$TOKEN_FILE` and paste the token at `install-agent.ps1`'s masked prompt.
+   - **For the desktop (Step 4B):** paste the token only at the installer's masked prompt. For the Step 4.1 check, save just the last 16 characters to a private local file on the operator workstation before dismissing the panel. Use a private clipboard with history and synchronization off. On macOS:
+     ```sh
+     TOKEN_FILE="$(mktemp "${TMPDIR:-/tmp}/ownrmm-lab-suffix.XXXXXX")" &&
+       pbpaste | tr -d '\r\n' | tail -c 16 > "$TOKEN_FILE" &&
+       test "$(wc -c < "$TOKEN_FILE")" -eq 16
+     ```
+     On Linux use `wl-paste -n` or `xclip -o -selection clipboard` in place of `pbpaste`. If private handling or the length check fails, stop and revoke the unused token.
    - Click **Dismiss** on the one-time token box in the console once staged.
 
 ---
@@ -259,31 +285,31 @@ Within ~1 second (and exiting cleanly after `--duration-s 5`), `ownrmm-agent.exe
 ## Step 4 — Install the Package, Enrollment & First Inventory
 
 > [!TIP]
-> **Record start time now** (UTC timestamp or stopwatch) so you can measure **elapsed time to first inventory** for the walkthrough findings template below.
+> **Record start time now** (UTC timestamp or stopwatch) so you can measure **elapsed time to first inventory**. Confirm the VM still passes Step 1.1's `check-clean`. Use only the path selected in Step 1.5.
 
-### 4A. Automated install over SSH (recommended for `P1.10b`)
+### 4A. Automated install over SSH (`P1.10b`)
 
 Pipe the `0600` local token file over SSH into `install-agent.ps1`, which takes one line from standard input. The token never appears in any command-line argument, environment variable, registry key, or log file (`PR-8`, `PR-133`, `TM-39`, `PK-33`):
 
 ```sh
 date -u +"install_start=%Y-%m-%dT%H:%M:%SZ"
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- <vm-ssh-alias> \
-  "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Temp\\ownrmm-lab\\install-agent.ps1 -Package C:\\Temp\\ownrmm-lab\\ownrmm-agent-x64.msi -Sha256 $PACKAGE_SHA256 -ServerHost <agent-host> -AllowUnsignedScripts" \
+  "powershell.exe -NoProfile -NonInteractive -File C:\\Temp\\ownrmm-lab\\install-agent.ps1 -Package C:\\Temp\\ownrmm-lab\\ownrmm-agent-x64.msi -Sha256 $PACKAGE_SHA256 -ServerHost <agent-host> -AllowUnsignedScripts" \
   < "$TOKEN_FILE"
 ```
 
-### 4B. Interactive install directly on the VM (optional alternative for `P1.10`)
+### 4B. Interactive install directly on the VM (`P1.10`)
 
 In an elevated Windows PowerShell 5.1 prompt on the lab VM, with the sum from Step 1.4:
 
 ```powershell
 Set-Location C:\Temp\ownrmm-lab
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <the package's SHA-256> -ServerHost <agent-host> -AllowUnsignedScripts
+powershell.exe -NoProfile -File .\install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <the package's SHA-256> -ServerHost <agent-host> -AllowUnsignedScripts
 ```
 
 Paste the enrollment token at the masked `Enrollment token:` prompt.
 
-### 4.1 Verify install output, custody, token erasure, and zero leaks
+### 4.1 Check install output, token removal and possible leaks
 
 The script checks the package's SHA-256, writes the protected input and runs Windows Installer. The package installs `ownrmm-agent.exe` into `C:\Program Files\OwnRMM`, writes the protected state folder, and registers and starts the `OwnRMMAgent` `LocalSystem` service. Expected output, with exit code `0`:
 
@@ -295,17 +321,30 @@ Windows Installer answered 0.
 INSTALLED: the server has accepted this PC.
 ```
 
-Any other ending says what is wrong ([the guide](deploying.md#what-the-script-answers)).
+Check the exit immediately (`$?` after SSH or `$LASTEXITCODE` in PowerShell). **Stop unless this install exited 0 and reported acceptance with no cleanup warning.** On a failure, interruption or unknown outcome, preserve evidence, reconcile the [script result](deploying.md#what-the-script-answers) and check for residual input. Do not retry or count previous log entries or an existing console record as success.
 
-Wait ~5–10 seconds for initial enrollment and inventory upload, then inspect the VM's service log and verify that `enroll.token` has been overwritten and deleted (`False`) and `agent.log` shows `enrolled`, `channel_authenticated`, and `inventory_delivered` events:
+Wait 5–10 seconds for inventory upload. On this freshly installed VM, check for a running service, absence of both token files and ordered events after the latest service start. Output only the checks, never the log lines.
 
 ```sh
 PS_SCRIPT=$(cat <<'PS1'
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
-Write-Output ("enroll_token_exists=" + (Test-Path -LiteralPath 'C:\ProgramData\OwnRMM\enroll.token'))
-Write-Output ("service_status=" + (Get-Service -Name OwnRMMAgent).Status)
-Get-Content -LiteralPath 'C:\ProgramData\OwnRMM\logs\agent.log' -Tail 20
+$state = 'C:\ProgramData\OwnRMM'
+if ((Get-Service -Name OwnRMMAgent).Status -ne 'Running') { throw 'Service not running' }
+if ((Test-Path "$state\enroll.token") -or (Test-Path "$state\enroll.input")) { throw 'Token file remains' }
+$started = $enrolled = $authenticated = $inventory = $false
+foreach ($record in (Get-Content -LiteralPath "$state\logs\agent.log" -Tail 200)) {
+  if ($record -cnotmatch '^\{"ts_ms":[0-9]{1,16},"event":"([a-z_]{1,40})"(?:,.*)?\}$') { continue }
+  switch -CaseSensitive ($Matches[1]) {
+    'store_loaded' { $started = $true; $enrolled = $authenticated = $inventory = $false }
+    'enrolled' { $enrolled = $started }
+    'channel_authenticated' { $authenticated = $enrolled }
+    'inventory_delivered' { $inventory = $authenticated }
+    'enrollment_refused' { throw 'Enrollment refused' }
+  }
+}
+Write-Output "enrolled=$enrolled channel_authenticated=$authenticated inventory_delivered=$inventory"
+if (-not $inventory) { throw 'Incomplete startup evidence' }
 PS1
 )
 ENCODED="$(printf '%s' "$PS_SCRIPT" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
@@ -313,20 +352,27 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- <vm-ssh-alias> \
   "powershell.exe -NoProfile -NonInteractive -EncodedCommand $ENCODED"
 ```
 
-Verify **zero** leaks of the enrollment token's secret suffix across `C:\ProgramData\OwnRMM`, live process command lines, and Windows Event Logs (passes the last 16 characters of `$TOKEN_FILE` via stdin so the token never touches argv or terminal output):
+Require three `True` values and exit 0. If the startup evidence is incomplete or the service restarted, record the check as unverified. Check the readable state files outside the key directory, visible process command lines and the last 15 minutes of three event logs. Pass the suffix from Step 2 through standard input. Keep it out of arguments, cmdlet parameters and output.
 
 ```sh
 PS_SCRIPT=$(cat <<'PS1'
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 $needle = [Console]::In.ReadLine().Trim()
-if ($needle.Length -lt 8) { throw 'Expected token suffix on stdin' }
-$fileHits = @(Get-ChildItem -LiteralPath 'C:\ProgramData\OwnRMM' -Recurse -File -Force -ErrorAction SilentlyContinue |
-  Where-Object { $_.FullName -notlike '*\keys\*' } |
-  Select-String -SimpleMatch -Pattern $needle -ErrorAction SilentlyContinue).Count
+if ($needle.Length -ne 16) { throw 'Expected token suffix on stdin' }
+$fileHits = 0
+Get-ChildItem -LiteralPath 'C:\ProgramData\OwnRMM' -Force |
+  Where-Object { $_.Name -ne 'keys' } | ForEach-Object {
+    if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Force }
+    else { $_ }
+  } | ForEach-Object {
+    foreach ($line in [System.IO.File]::ReadLines($_.FullName)) {
+      if ($line.Contains($needle)) { $fileHits++; break }
+    }
+  }
 $procHits = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($needle) }).Count
-$evtHits = @(Get-WinEvent -ListLog Application,System,Security -ErrorAction SilentlyContinue | ForEach-Object {
-  Get-WinEvent -FilterHashtable @{ LogName = $_.LogName; StartTime = (Get-Date).AddMinutes(-15) } -ErrorAction SilentlyContinue
+$evtHits = @(Get-WinEvent -ListLog Application,System,Security | ForEach-Object {
+  Get-WinEvent -FilterHashtable @{ LogName = $_.LogName; StartTime = (Get-Date).AddMinutes(-15) }
 } | Where-Object { $_.Message -and $_.Message.Contains($needle) }).Count
 Write-Output ("file_hits=$fileHits proc_hits=$procHits event_hits=$evtHits")
 PS1
@@ -343,7 +389,7 @@ file_hits=0 proc_hits=0 event_hits=0
 ```
 
 > [!NOTE]
-> `ownrmm-agent.exe` itself contains the constant prefix `ownrmm-enroll-v1.` for format validation; searching for the random suffix verifies that the issued secret never persisted anywhere.
+> Zero counts cover only the text read in this check. Unavailable command lines, unreadable files or event messages and failed queries remain unverified. On a hit, stop, preserve evidence privately and revoke the token. Never paste matching content into a report.
 
 ### 4.2 Verify all 7 inventory sections & capabilities in the console
 
@@ -424,7 +470,6 @@ file_hits=0 proc_hits=0 event_hits=0
 
 | Action | What to verify in `Actor` / `Target` / `Detail` |
 | --- | --- |
-| `tenant.create` | `Target` names the synthetic tenant; `Detail` shows `name` |
 | `site.create` | `Target` names the new site; `Detail` shows `{"name":"Lab Site"}` |
 | `enrollment_token.create` | `Target` names the token (`enrollment_token · <uuid>`); `Detail` shows `expires_ms`, `max_uses`, and `site_id` (never the token plaintext) |
 | `device.enroll` | `Detail` shows `enrollment_token_id` matching the created token, `site_id`, `os_family: "windows"`, `arch`, `agent_version` |
@@ -474,7 +519,7 @@ PS1
 )
 ENCODED="$(printf '%s' "$PS_SCRIPT" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- <vm-ssh-alias> \
-  "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $ENCODED"
+  "powershell.exe -NoProfile -NonInteractive -EncodedCommand $ENCODED"
 ```
 
 Expected output:
@@ -498,13 +543,13 @@ Restore every VM touched during the walkthrough and confirm `check-clean` passes
 
 ### 7.3 Remove local temporary token file & downloaded scratch artifacts
 
-On your operator workstation, delete the local `0600` token file (if you created one in Step 2):
+On your operator workstation, delete the private token or suffix file from Step 2:
 
 ```sh
 rm -f "${TOKEN_FILE:-}"
 ```
 
-*(Optional)* In the console **Sites & tokens** (`/sites`), revoke the enrollment token if any unused uses remain; if you want to retire the synthetic walkthrough tenant completely, `super_admin` can click **Archive tenant** on **Overview** (`/`).
+In the console **Sites & tokens** (`/sites`), revoke the enrollment token if any unused uses remain. Leave the pre-existing tenant in place.
 
 ---
 

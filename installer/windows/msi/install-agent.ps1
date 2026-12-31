@@ -6,6 +6,10 @@
     another management tool on many (PK-33 to PK-37).
 
 .DESCRIPTION
+    Before supplying a token, verify this script, write-input.ps1 and the MSI against the independently authenticated
+    release list. Confirm that existing policy permits both scripts, the package and the agent. Stop on a block or
+    uncertainty. Do not change policy or retry refused content another way.
+
     Checks the package's SHA-256, writes the protected input with write-input.ps1, which lies beside this script, and runs
     Windows Installer. The same command works on every PC: one that is enrolled keeps its identity, and one whose token had
     run out is repaired with the new one. It does not move a PC to another server. It works in 32-bit Windows PowerShell too, and as LocalSystem.
@@ -21,7 +25,7 @@
     The package, for this PC's processor.
 
 .PARAMETER Sha256
-    The SHA-256 that the package has to have. Take it from where the package was built, not from beside the package.
+    The SHA-256 of this package from the verified release list.
 
 .PARAMETER ServerHost
     The server's agent host name, in lower case, without https:// and without a port.
@@ -33,7 +37,7 @@
     The name of the environment variable with the token, for a job.
 
 .EXAMPLE
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <64 characters> -ServerHost agent.example.com -TrustLine ownrmm-trust-v1.<the rest of the line>
+    powershell.exe -NoProfile -File .\install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <64 characters> -ServerHost agent.example.com -TrustLine ownrmm-trust-v1.<the rest of the line>
 #>
 param(
     [string]$Package, [string]$Sha256, [string]$ServerHost,

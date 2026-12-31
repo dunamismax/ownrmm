@@ -302,7 +302,7 @@ Set-Content -LiteralPath "$Work\wait.ps1" -Value "Set-Content '$Work\waiting' 1;
 function New-Variant([string]$Path, [int]$At, [string]$What) {
     $copy = "$Work\$([Guid]::NewGuid().ToString('N')).msi"
     Copy-Item -LiteralPath $Path -Destination $copy
-    $line = if ($What -eq 'wait') { "[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$Work\wait.ps1""" } else { '[System64Folder]cmd.exe /c exit 9' }
+    $line = if ($What -eq 'wait') { "[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -File ""$Work\wait.ps1""" } else { '[System64Folder]cmd.exe /c exit 9' }
     $db = New-Object OwnRMMSetup.Database $copy, 1
     try {
         $db.Run('INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (?, ?, ?, ?)', @('Test', (34 + 1024 + 2048), 'TARGETDIR', $line))
@@ -787,6 +787,16 @@ function Test-Refused([string]$Line, [int]$Event, [string]$When = 'refused') {
 # ---- Cases ----
 
 $cases = [ordered]@{
+    'install-script-without-arguments' = {
+        # PK-39, PK-46. Use only a runner where the scripts are permitted.
+        # A generic exit 1 from a loader refusal would not prove argument validation.
+        $scriptText = [System.IO.File]::ReadAllText("$PSScriptRoot\install-agent.ps1")
+        if ($scriptText -match '-ExecutionPolicy') { throw 'The installer must respect PowerShell policy.' }
+        Want (Invoke-ToolJob '' '') 1 'parameterless script'
+        Want ($script:said.Trim() -ceq 'NOT INSTALLED: -ServerHost is a host name in lower case, without https:// and without a port.') $true 'missing -ServerHost'
+        Want (Test-Path -LiteralPath $fixed) $false 'no enrollment input'
+        Test-Gone 'parameterless script'
+    }
     'refuse-no-server' = { Write-Fixed; Test-Refused '' 117; Want (Test-Path $fixed) $true 'the input stays' }
     'refuse-no-input' = { Test-Refused "SERVERHOST=$serverHost" 113; Test-Gone 'without an input' }
     'refuse-bad-server' = { Write-Fixed; Test-Refused 'SERVERHOST=https://agent.example.com' 118; Want (Get-Left) 'enroll.input' 'what is left' }
@@ -818,7 +828,7 @@ $cases = [ordered]@{
         $script:note = "the user made $(if (Test-Path $state) { (Get-Acl -LiteralPath $state).Sddl } else { 'nothing, so an administrator stood in' })"
         if (-not (Test-Path $state)) { New-Folder $state; Set-Content "$state\theirs" 'x' }
         $ErrorActionPreference = 'Continue'
-        New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\write-input.ps1" -AllowUnsignedScripts 2>&1 | Out-Null
+        New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "$PSScriptRoot\write-input.ps1" -AllowUnsignedScripts 2>&1 | Out-Null
         Want ($LASTEXITCODE -eq 0) $false 'write-input.ps1'; Want (Test-Path $fixed) $false 'no token was written there'
         New-Folder "$Work\in"; Write-File "$Work\in\token.txt" (New-Token)
         Test-Refused "SERVERHOST=$serverHost ENROLLFILE=""$Work\in\token.txt""" 112
@@ -855,7 +865,7 @@ $cases = [ordered]@{
         # The helper makes the folder and the file, and refuses to run twice.
         $token = New-Token
         $helper = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-        $token | & $helper -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\write-input.ps1" -AllowUnsignedScripts | Out-Null
+        $token | & $helper -NoProfile -File "$PSScriptRoot\write-input.ps1" -AllowUnsignedScripts | Out-Null
         Want $LASTEXITCODE 0 'write-input.ps1'; Want ([System.IO.File]::ReadAllText($fixed)) (New-Input $token) 'the input'
         # The last three are ignored: the place is fixed, and nothing restarts the PC.
         Want (Invoke-Msi "/i ""$first"" /qn SERVERHOST=$serverHost INSTALLDIR=C:\other TARGETDIR=C:\other REBOOT=Force") 0 'the installation'
@@ -1043,7 +1053,7 @@ $cases = [ordered]@{
         $scripts = "$oldScripts\install.ps1"
         $token = New-Token
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
-        $token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
+        $token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'the script'; $before = Get-Settings
         Want (Invoke-Msi "/i ""$second"" /qn SERVERHOST=$serverHost") 0 'the package'
         Test-Agent $two 'taken over'; Want (Get-Settings) $before 'the settings'
@@ -1054,7 +1064,7 @@ $cases = [ordered]@{
         New-State; Write-File "$state\removal.pending" ''
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
         $ErrorActionPreference = 'Continue'
-        $said = @(New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" 2>&1 | ForEach-Object { "$_" })
+        $said = @(New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" 2>&1 | ForEach-Object { "$_" })
         Want ($LASTEXITCODE -eq 0) $false 'the script'; Want ($said -join ' ' -replace '\s+', ' ' -match 'uninstall\.ps1') $true 'it says what to do'
         Want ([bool](Get-Service OwnRMMAgent -ErrorAction SilentlyContinue)) $false 'service'
         Want (Get-Left) 'removal.pending' 'what is in the folder'
@@ -1102,9 +1112,9 @@ $cases = [ordered]@{
     'join-at-the-first-install' = {
         # The PC enrolls in signed-script mode (PK-24). It makes its key now, so there is no mark.
         $helper = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; $token = New-Token; $ErrorActionPreference = 'Continue'
-        $token | & $helper -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\write-input.ps1" 2>&1 | Out-Null
+        $token | & $helper -NoProfile -File "$PSScriptRoot\write-input.ps1" 2>&1 | Out-Null
         Want ($LASTEXITCODE -eq 0) $false 'write-input.ps1 without a choice'; Want (Test-Path $state) $false 'it wrote nothing'
-        $token | & $helper -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\write-input.ps1" -TrustLine $trust | Out-Null
+        $token | & $helper -NoProfile -File "$PSScriptRoot\write-input.ps1" -TrustLine $trust | Out-Null
         Want ([System.IO.File]::ReadAllText($fixed)) (New-Input $token $trust) 'the input'
         Want (Invoke-Msi "/i ""$first"" /qn SERVERHOST=$serverHost") 0 'the installation'; Test-Agent $one 'installed'
         Want (Test-Path $fixed) $false 'the input is gone'
@@ -1147,9 +1157,9 @@ $cases = [ordered]@{
         $scripts = "$oldScripts\install.ps1"
         $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; $ErrorActionPreference = 'Continue'
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
-        New-Token | & $shell -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AgentExe "$old\ownrmm-agent.exe" 2>&1 | Out-Null
+        New-Token | & $shell -NoProfile -File $scripts -Origin $serverHost -TokenStdin -AgentExe "$old\ownrmm-agent.exe" 2>&1 | Out-Null
         Want ($LASTEXITCODE -eq 0) $false 'the script without a choice'; Test-Nothing 'without a choice'
-        New-Token | & $shell -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -TrustLine $trust -AgentExe "$old\ownrmm-agent.exe" | Out-Null
+        New-Token | & $shell -NoProfile -File $scripts -Origin $serverHost -TokenStdin -TrustLine $trust -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'the script'; Want ((Get-Trust)[0]) 'This PC is in signed-script mode.' 'the PC'
         $kept = (Get-FileHash $record).Hash
         Want (Invoke-Msi "/i ""$second"" /qn SERVERHOST=$serverHost") 0 'the package'; Test-Agent $two 'taken over'
@@ -1385,7 +1395,7 @@ $cases = [ordered]@{
         # program for the restart. A second try that is taken back must leave that alone.
         $where = $oldScripts; $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
-        New-Token | & $shell -NoProfile -ExecutionPolicy Bypass -File "$where\install.ps1" -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
+        New-Token | & $shell -NoProfile -File "$where\install.ps1" -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'the script'; $before = Get-Settings
         foreach ($seconds in 300, 0) {
             Undo-Held (Start-Setup (New-Variant $second 6450 'wait') '' $false) $seconds
@@ -1512,7 +1522,7 @@ $cases = [ordered]@{
     'package-older-than-the-agent-of-the-scripts' = {
         $scripts = "$oldScripts\install.ps1"
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $second $old) "$old\ownrmm-agent.exe" -Force
-        New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
+        New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'the script'; Write-Kept $two.Version; $before = Get-Settings
         Want (Invoke-Msi "/i ""$first"" /qn") 1603 'the older package'; Test-Event 125
         Wait-Until { (Get-Service OwnRMMAgent).Status -eq 'Running' } 30 'the agent'; Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $two.Image 'the program'
@@ -1591,7 +1601,7 @@ $cases = [ordered]@{
         foreach ($name in 'install.ps1', 'uninstall.ps1') {
             $script = "$oldScripts\$name"
             $more = $(if ($name -eq 'install.ps1') { @('-Origin', $serverHost, '-TokenStdin', '-AllowUnsignedScripts', '-AgentExe', "$Work\other.bin") } else { @() })
-            $said = @(New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $script @more 2>&1 | ForEach-Object { "$_" }) -join ' ' -replace '\s+', ' '
+            $said = @(New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File $script @more 2>&1 | ForEach-Object { "$_" }) -join ' ' -replace '\s+', ' '
             Want ($LASTEXITCODE -eq 0) $false $name; Want ($said -match 'not over') $true "$name says why ($said)"
         }
         $said = @(& $exe uninstall --skip-report 2>&1 | ForEach-Object { "$_" }) -join ' '; Want ($LASTEXITCODE -eq 0) $false 'the command'; Want ($said -match 'not over') $true "the command says why ($said)"
@@ -1660,7 +1670,7 @@ $cases = [ordered]@{
         $where = $oldScripts
         $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; $ErrorActionPreference = 'Continue'
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
-        New-Token | & $shell -NoProfile -ExecutionPolicy Bypass -File "$where\install.ps1" -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
+        New-Token | & $shell -NoProfile -File "$where\install.ps1" -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'install.ps1'; Want ([bool](Get-Item -LiteralPath $folders -ErrorAction SilentlyContinue)) $true 'the record'
         # What a job leaves that was cut off: a script that only SYSTEM can open, a link, and a second name of a file that
         # is somewhere else. That file keeps its list, by which an administrator may only read it.
@@ -1669,12 +1679,12 @@ $cases = [ordered]@{
         $null = New-Item -ItemType Junction -Path "$state\jobs\one\link" -Target "$Work\elsewhere"
         $null = New-Item -ItemType HardLink -Path "$state\jobs\one\second-name" -Target $keep
         icacls $keep /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:R' | Out-Null; $list = (Get-Acl -LiteralPath $keep).Sddl
-        & $shell -NoProfile -ExecutionPolicy Bypass -File "$where\uninstall.ps1" -SkipReport | Out-Null
+        & $shell -NoProfile -File "$where\uninstall.ps1" -SkipReport | Out-Null
         Want $LASTEXITCODE 0 'uninstall.ps1'; Test-Gone 'removed by the script'
         Want (@(Get-ChildItem $env:ProgramData -Filter 'OwnRMM*' -Force).Count) 0 'nothing under another name'
         Want (Get-Acl -LiteralPath $keep).Sddl $list 'what the links name'; [System.IO.File]::Delete($keep); Remove-Item "$Work\elsewhere" -Recurse -Force
         New-Folder $state; Set-Content "$state\theirs" 'x'
-        & $shell -NoProfile -ExecutionPolicy Bypass -File "$where\uninstall.ps1" -SkipReport 2>&1 | Out-Null
+        & $shell -NoProfile -File "$where\uninstall.ps1" -SkipReport 2>&1 | Out-Null
         Want ($LASTEXITCODE -eq 0) $false 'a folder of somebody else'; Want ((Get-ChildItem $state -Force).Name -join ' ') 'theirs' 'what is in it'
         Remove-Item $old -Recurse -Force
     }
@@ -1683,7 +1693,7 @@ $cases = [ordered]@{
         # name for the program at the end says that all of it is gone.
         $scripts = "$oldScripts\install.ps1"
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
-        New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
+        New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'the script'
         Stop-Agent; sc.exe delete OwnRMMAgent | Out-Null
         $clean = {
@@ -1764,7 +1774,7 @@ function Get-Reasons {
 }
 # As Group Policy runs it: LocalSystem, in session 0, without a console.
 function Invoke-StartupScript([string]$TokenFile) {
-    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""try { & '$PSScriptRoot\write-input.ps1' -AllowUnsignedScripts -TokenFile '$TokenFile' } catch { exit 1 }"""
+    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -Command ""try { & '$PSScriptRoot\write-input.ps1' -AllowUnsignedScripts -TokenFile '$TokenFile' } catch { exit 1 }"""
     $null = Register-ScheduledTask -TaskName 'OwnRMM lifecycle' -Action $a -User 'S-1-5-18' -RunLevel Highest -Force -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
     Start-ScheduledTask 'OwnRMM lifecycle'
     Start-Sleep -Milliseconds 300
@@ -1777,7 +1787,7 @@ function Invoke-StartupScript([string]$TokenFile) {
 function Start-ToolJob([string]$Arguments, [string]$Token) {
     $shell = @("$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe", "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" | Where-Object { Test-Path $_ })[0]
     Write-File "$Work\job.token" $Token
-    [System.IO.File]::WriteAllText("$Work\job.bat", "@echo off`r`nset /p OWNRMM_LIFECYCLE_TOKEN=<""$Work\job.token""`r`n""$shell"" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$PSScriptRoot\install-agent.ps1"" $Arguments > ""$Work\job.txt"" 2>&1`r`nexit /b %ERRORLEVEL%`r`n")
+    [System.IO.File]::WriteAllText("$Work\job.bat", "@echo off`r`nset /p OWNRMM_LIFECYCLE_TOKEN=<""$Work\job.token""`r`n""$shell"" -NoProfile -NonInteractive -File ""$PSScriptRoot\install-agent.ps1"" $Arguments > ""$Work\job.txt"" 2>&1`r`nexit /b %ERRORLEVEL%`r`n")
     $a = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument "/c ""$Work\job.bat"""
     $null = Register-ScheduledTask -TaskName 'OwnRMM lifecycle' -Action $a -User 'S-1-5-18' -RunLevel Highest -Force -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
     Start-ScheduledTask 'OwnRMM lifecycle'; Start-Sleep -Milliseconds 300
@@ -1839,6 +1849,7 @@ try {
         Write-Output ("{0} {1,-30} {2,4:n0} s{3}" -f $(if ($script:wrong.Count) { 'FAIL' } else { 'ok  ' }), $name, $clock.Elapsed.TotalSeconds, $(if ($script:note) { "  ($($script:note))" }))
         foreach ($w in $script:wrong) { Write-Output "       $w" }
         if ($script:wrong.Count) { Write-Output "       the agent's events: $($script:told -join ' | ')" }
+        if ($script:wrong.Count -and $name -eq 'install-script-without-arguments') { break }
     }
 } finally { Remove-LocalUser -Name 'ownrmm-lifecycle' }
 $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'

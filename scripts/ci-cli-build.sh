@@ -28,7 +28,7 @@ notices="target/$target/release/ownrmm-cli.THIRD-PARTY-NOTICES.txt"
 cargo fetch --locked
 # Compiled from nothing: the cache may hold objects of an older compiler (UP-43).
 rm -rf "target/$target/release" target/release
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/agent-build.ps1 -Package ownrmm-cli -Target "$target"
+powershell.exe -NoProfile -File scripts/agent-build.ps1 -Package ownrmm-cli -Target "$target"
 [[ -f "$exe" ]] || fail "the build left no $exe"
 [[ -s "$notices" ]] || fail "the build left no $notices"
 

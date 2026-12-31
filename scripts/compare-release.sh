@@ -28,7 +28,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 REPO="${OWNRMM_RELEASE_REPO:-dunamismax/ownrmm}"
-FILES=(ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1 make-transform.ps1 Msi.cs ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt)
+agent_files=(ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt)
+msi_files=(ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1 make-transform.ps1 Msi.cs)
+cli_files=(ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt)
+FILES=("${agent_files[@]}" "${msi_files[@]}" "${cli_files[@]}")
 
 fail() {
   echo "ERROR: $*" >&2
@@ -76,6 +79,15 @@ git cat-file -e "$heads^{commit}" 2> /dev/null || fail "this checkout does not h
 git merge-base --is-ancestor "$commit" "$heads" || fail "$commit is not on main"
 echo "The source: $commit, on main at $hosts hosts, which agree."
 
+# PK-46. Use the same declaration as CI's upgrade fixture, at the reviewed
+# revision even if the checkout has moved on. Refuse a changed format.
+source_version="$(git show "$commit:crates/ownrmm-agent/src/main.rs" |
+  sed -En '/const[[:space:]]+AGENT_VERSION[[:space:]]*:/ {
+    s/^const AGENT_VERSION: Version = Version::new\(([0-9]+), ([0-9]+), ([0-9]+)\);$/\1.\2.\3/
+    p
+  }')"
+[[ "$source_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "expected one agent version in the reviewed commit"
+
 out="artifacts/release-$commit"
 [[ ! -e "$out" ]] || fail "$out is there already: move it away"
 mkdir -p "$out/own" "$out/ci"
@@ -95,8 +107,31 @@ for one in $runs; do
   if [[ "$all" == yes ]]; then run="$one"; break; fi
 done
 [[ -n "$run" ]] || fail "no run of this commit has all the files. It did not build them, or they are older than 7 days. If this is the newest commit, $again"
-download() { gh run download "$run" --repo "$REPO" --name "$1" --dir "$out/ci" || fail "CI run $run does not give $1"; }
-for name in "${artifacts[@]}"; do download "$name"; done
+# Keep downloads separate until checked. One archive must never supply a
+# missing file from another. Match the spelling even on case-insensitive disks.
+download() {
+  local artifact="$1" dir="$out/download" entry file
+  shift
+  mkdir "$dir"
+  gh run download "$run" --repo "$REPO" --name "$artifact" --dir "$dir" || fail "CI run $run does not give $artifact"
+  shopt -s dotglob nullglob
+  for entry in "$dir"/*; do
+    for file in "$@"; do
+      if [[ "$entry" == "$dir/$file" ]]; then
+        [[ -f "$entry" && ! -L "$entry" && -s "$entry" ]] || fail "$file is missing or not a regular file in CI"
+        mv "$entry" "$out/ci/$file"
+        continue 2
+      fi
+    done
+    fail "unexpected CI file in $artifact"
+  done
+  shopt -u dotglob nullglob
+  for file in "$@"; do [[ -f "$out/ci/$file" ]] || fail "$file is missing from $artifact"; done
+  rmdir "$dir"
+}
+download "${artifacts[0]}" "${agent_files[@]}"
+download "${artifacts[1]}" "${msi_files[@]}"
+download "${artifacts[2]}" "${cli_files[@]}"
 echo "CI's files: run $run."
 
 # The PC gets the source from this checkout, not from the hosts.
@@ -111,9 +146,12 @@ on_pc "if (Test-Path -LiteralPath \"\$HOME\\$there\") { throw 'That folder is th
   || fail "$pc cannot begin"
 scp -q -O "$out/source.tar.gz" "$pc:$there/source.tar.gz"
 echo "Building the same source on $pc. That takes about 10 minutes."
-on_pc "Set-Location \"\$HOME\\$there\"; tar.exe -xzf source.tar.gz -C source; if (\$LASTEXITCODE) { throw 'The source cannot be unpacked.' }; powershell -NoProfile -ExecutionPolicy Bypass -File source\\scripts\\build-release.ps1 -Out \"\$HOME\\$there\\out\"; if (\$LASTEXITCODE) { throw 'The build failed.' }" \
+on_pc "Set-Location \"\$HOME\\$there\"; tar.exe -xzf source.tar.gz -C source; if (\$LASTEXITCODE) { throw 'The source cannot be unpacked.' }; powershell -NoProfile -File source\\scripts\\build-release.ps1 -Out \"\$HOME\\$there\\out\"; if (\$LASTEXITCODE) { throw 'The build failed.' }" \
   > "$out/build.log" 2>&1 || { tail -n 20 "$out/build.log" >&2; fail "the build on $pc failed"; }
-for file in "${FILES[@]}"; do scp -q -O "$pc:$there/out/$file" "$out/own/$file"; done
+for file in "${FILES[@]}"; do
+  scp -q -O "$pc:$there/out/$file" "$out/own/$file" || fail "cannot retrieve $file from $pc"
+done
+[[ "$(grep -c '^release file ' "$out/build.log")" == "${#FILES[@]}" ]] || fail "unexpected independent build inventory"
 
 different=no
 for file in "${FILES[@]}"; do
@@ -136,8 +174,9 @@ version="$(sed -n 's/^release version //p' "$out/build.log")"
 said="$(sed -n 's/^release trusted release keys: //p' "$out/build.log")"
 echo "Version: $version. Release keys in the program: ${said:-not said}."
 [[ -n "$version" && -n "$said" ]] || fail "the program does not say its version and its keys"
-[[ "$version" != *$'\n'* && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the program's version is not a single X.Y.Z line"
-[[ "$said" != *$'\n'* ]] || fail "the program reported multiple trusted release key lines"
+[[ "$(grep -c '^release version ' "$out/build.log")" == 1 && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the program's version is not a single X.Y.Z line"
+[[ "$version" == "$source_version" ]] || fail "the program's version differs from the reviewed commit"
+[[ "$(grep -c '^release trusted release keys: ' "$out/build.log")" == 1 ]] || fail "the program reported multiple trusted release key lines"
 [[ "$different" == no ]] || fail "CI's files are not what the source gives. $out/build.log has the sums of the tools, and CI's log has them too"
 ./scripts/agent-trusts-no-dev-key.sh "$out/own/ownrmm-agent.exe" || fail "the program is for a lab"
 ./scripts/check-binary-hygiene.sh --program agent "$out/own/ownrmm-agent.exe" || fail "ownrmm-agent.exe failed binary hygiene scan"
@@ -151,7 +190,9 @@ if [[ "$rehearsal" == yes ]]; then
   exit 0
 fi
 wanted="$(tr ',' '\n' <<< "$keys" | sort)"
-found="$(tr ' ' '\n' <<< "$said" | grep -E '^[0-9a-f]{16}$' | sort || true)"
+[[ "$said" =~ ^[1-3](\ [0-9a-f]{16}){1,3}$ && "${said%% *}" == "$(wc -l <<< "$wanted" | tr -d ' ')" ]] \
+  || fail "the program does not trust exactly the keys of your paper"
+found="$(tr ' ' '\n' <<< "${said#* }" | sort)"
 [[ "$found" == "$wanted" ]] || fail "the program does not trust exactly the keys of your paper"
 # The list as 'release sign-files' will show it (UP-42): the names in the order
 # of their small letters. Its one sum stands for every file.

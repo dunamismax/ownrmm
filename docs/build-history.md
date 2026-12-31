@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track O · Standing coordinator direction and launcher approval (Q-315, Q-316).**
+
+- The owner approved the native MSI launcher. This supersedes the proposal status below. Begin the `P4.4d` specification and Q-87 reading, then packaging, native proof and Datto verification. Both original criteria remain open.
+- [Coordinator instructions](coordinator.md) cover fresh workers, independent verification, safe resumption and exact owner handoffs. Continue unrelated work when one action needs the owner.
+- A fresh reader flagged overlapping track reservations, reader capacity and uncertain job retries. Reserve tracks by numbered session, count checkout readers and reconcile pending submissions before acting.
+- The Datto diagnostic is complete. Protect its evidence and confirm each test at private token entry. No new job, deployment, production action or release occurred. `P6.4b` stays blocked.
+
 **2026-12-31 · Track O · Datto policy refusal before MSI (`P4.4d`).**
 
 - [§48](windows-lab-matrix.md#48-datto-rmm-policy-check) records one credential-free diagnostic. Both installation runs and the disclosure checks remain open. No production work is authorized.

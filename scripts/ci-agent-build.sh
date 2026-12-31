@@ -78,7 +78,7 @@ fi
 # On Windows the script builds that whoever compares CI's build with their own
 # runs as well (docs/release-signing.md). It takes one exact compiler.
 if [[ "$fixture" == no && "$host" == *-windows-* && "$target" == *-windows-* ]]; then
-  build=(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/agent-build.ps1 -Target "$target")
+  build=(powershell.exe -NoProfile -File scripts/agent-build.ps1 -Target "$target")
   # What ships is compiled from nothing. The cache may hold objects of an older
   # compiler, and nothing would say so (UP-43).
   rm -rf "$out" "$target_dir/release"

@@ -351,7 +351,7 @@ function Start-Case($Case, [string]$Log) {
         'powershell' {
             $script = "Write-Output -InputObject 'Enrolling with {marker}'`r`n`$p = Start-Process -FilePath '$msiexec' -ArgumentList '/i ""$msi"" /qn /norestart /l*vx ""$Log"" TOKEN={marker}' -Wait -PassThru`r`nexit `$p.ExitCode"
             [OwnRMMProof.Run]::WriteScript($name, "$Work\source\$name\deploy.ps1", $script)
-            return [OwnRMMProof.Run]::Start($name, $powershell, "-NoProfile -ExecutionPolicy Bypass -File ""$Work\source\$name\deploy.ps1""")
+            return [OwnRMMProof.Run]::Start($name, $powershell, "-NoProfile -File ""$Work\source\$name\deploy.ps1""")
         }
         # Another management tool's job: LocalSystem starts the installation.
         'system' { return Start-Task $name $msiexec $install (New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -RunLevel Highest) }
@@ -426,7 +426,7 @@ foreach ($case in $cases) {
         $log = "$Work\logs\$name.log"
         if ($case.how -eq 'piped') {
             $writer = $(if ($case.kind -eq 'product') { "-File ""$PSScriptRoot\..\msi\write-input.ps1"" -AllowUnsignedScripts" } else { "-File ""$PSScriptRoot\write-input.ps1"" -Path ""$inputFile""" })
-            $code = [OwnRMMProof.Run]::Pipe($name, $powershell, "-NoProfile -ExecutionPolicy Bypass $writer", $text)
+            $code = [OwnRMMProof.Run]::Pipe($name, $powershell, "-NoProfile $writer", $text)
             if ($code -ne 0) { throw "write-input.ps1 ended with $code." }
         } elseif ($case.kind -in 'reference', 'product' -or $case.removeFile -or $case.how -eq 'dialog') {
             # The real agent also wants to know whether the PC runs only signed scripts (PK-24). The helper above says it itself.

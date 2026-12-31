@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Offline: proves that compare-release.sh passes a release that is what the
-# source gives, and refuses each one that is not (TM-46). The hosts of the
+# source gives, and refuses each one that is not (TM-46, PK-39, PK-46). The hosts of the
 # source are two folders, and gh, ssh and scp are stand-ins.
 set -euo pipefail
 
@@ -11,6 +11,7 @@ trap 'rm -rf "$tmp"' EXIT
 export WORLD="$tmp/world" PATH="$tmp/bin:$PATH"
 mkdir -p "$tmp/bin" "$WORLD/ci" "$WORLD/pc" "$tmp/repo/scripts"
 A=1111111111111111 B=2222222222222222
+files=(ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1 make-transform.ps1 Msi.cs ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt)
 NOTICE="$(sed -n 's/^NOTICE="\(.*\)"$/\1/p' scripts/agent-trusts-no-dev-key.sh)"
 [[ -n "$NOTICE" ]]
 
@@ -35,12 +36,15 @@ done
 [[ "$name" == ownrmm-agent-x86_64-pc-windows-msvc-windows-latest ]] && files=(ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt)
 [[ "$name" == ownrmm-cli-* ]] && files=(ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt)
 for file in "${files[@]}"; do
+  # A successful download can still lack a required file.
+  [[ -e "$WORLD/ci/$file" || -L "$WORLD/ci/$file" ]] || continue
   if [[ -L "$WORLD/ci/$file" ]]; then
     cp -P "$WORLD/ci/$file" "$dir/$file"
   else
     cp "$WORLD/ci/$file" "$dir/$file"
   fi
 done
+if [[ "$name" == *-msi-* && -e "$WORLD/extra" ]]; then cp "$WORLD/extra" "$dir/.unexpected"; fi
 STUB
 cat > "$tmp/bin/ssh" << 'STUB'
 #!/usr/bin/env bash
@@ -57,14 +61,23 @@ cat > "$tmp/bin/scp" << 'STUB'
 from="${*: -2:1}" to="${*: -1}"
 [[ "$to" != *:* ]] || exit 0
 [[ ! -e "$WORLD/copy-fails" ]] || exit 3
-cp "$WORLD/pc/${from##*/}" "$to"
+cp "$WORLD/pc/${from##*/}" "$to" || exit 1
 if [[ -e "$WORLD/changes-on-the-way" ]]; then echo x >> "$to"; fi
 STUB
 chmod +x "$tmp/bin/"*
 
+for helper in scripts/{ci-agent-build,ci-cli-build,compare-release}.sh scripts/{agent-build,build-release}.ps1; do
+  if grep -iq -- '-ExecutionPolicy' "$helper"; then
+    echo "FAIL: $helper must respect PowerShell policy" >&2
+    exit 1
+  fi
+done
 cp scripts/compare-release.sh scripts/agent-trusts-no-dev-key.sh scripts/check-binary-hygiene.sh "$tmp/repo/scripts/"
 g() { git -C "$tmp/repo" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
 g init -q -b main
+main="$tmp/repo/crates/ownrmm-agent/src/main.rs"
+mkdir -p "$(dirname "$main")"
+echo 'const AGENT_VERSION: Version = Version::new(1, 4, 0);' > "$main"
 echo artifacts > "$tmp/repo/.gitignore"
 g add . && g commit -qm one
 for host in one two; do git clone -q --bare "$tmp/repo" "$tmp/$host.git"; done
@@ -72,11 +85,14 @@ g remote add origin "$tmp/one.git"
 g remote set-url --add --push origin "$tmp/one.git"
 g remote set-url --add --push origin "$tmp/two.git"
 commit="$(g rev-parse HEAD)"
+# Only the named commit counts, even with a different working copy.
+echo 'const AGENT_VERSION: Version = Version::new(2, 0, 0);' > "$main"
 
 fresh() {
+  local file
   rm -rf "$tmp/repo/artifacts" "$WORLD"
   mkdir -p "$WORLD/ci" "$WORLD/pc"
-  for file in ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1 make-transform.ps1 Msi.cs ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt; do
+  for file in "${files[@]}"; do
     echo "what the source gives for $file" | tee "$WORLD/ci/$file" > "$WORLD/pc/$file"
   done
   printf '41\n42\n' > "$WORLD/run"
@@ -121,7 +137,25 @@ refuses "is there already" --keys "$A,$B" "$commit" pc
 fresh
 passes "REHEARSAL" --rehearsal "$commit" pc
 
-for file in ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt ownrmm-agent-x64.msi install-agent.ps1 ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt; do
+# Command substitution drops trailing newlines, even from empty duplicate fields.
+fresh
+printf 'release version %s\n' '' >> "$WORLD/said"
+refuses "not a single X.Y.Z line" --keys "$A,$B" "$commit" pc
+fresh
+printf 'release trusted release keys: %s\n' '' >> "$WORLD/said"
+refuses "multiple trusted release key lines" --keys "$A,$B" "$commit" pc
+fresh
+printf 'release version 2.0.0\nrelease trusted release keys: 2 %s %s\n' "$A" "$B" > "$WORLD/said"
+refuses "version differs from the reviewed commit" --keys "$A,$B" "$commit" pc
+fresh
+echo "extra" > "$WORLD/extra"
+refuses "unexpected CI file" --keys "$A,$B" "$commit" pc
+fresh
+echo "extra" > "$WORLD/pc/unexpected"
+refuses "independent build inventory" --keys "$A,$B" "$commit" pc
+
+for file in "${files[@]}"; do
+  echo "Checking changed and missing copies of $file"
   fresh
   echo "one more line" >> "$WORLD/ci/$file"
   refuses "CI's files are not what the source gives" --keys "$A,$B" "$commit" pc
@@ -129,12 +163,18 @@ for file in ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt ownrmm-agent-x
   fresh
   echo "one more line" >> "$WORLD/ci/$file"
   refuses "CI's files are not what the source gives" --rehearsal "$commit" pc
+  fresh
+  rm "$WORLD/ci/$file"
+  refuses "$file is missing" --keys "$A,$B" "$commit" pc
+  fresh
+  rm "$WORLD/pc/$file"
+  refuses "cannot retrieve $file" --keys "$A,$B" "$commit" pc
 done
 fresh
 touch "$WORLD/changes-on-the-way"
 refuses "changed on its way" --keys "$A,$B" "$commit" pc
 
-for said in "0" "1 $A" "2 $A 3333333333333333" "3 $A $B 3333333333333333"; do
+for said in "0" "1 $A" "2 $A 3333333333333333" "3 $A $B 3333333333333333" "1 $A $B" "2 $A $B unknown"; do
   fresh
   printf 'release version 1.4.0\nrelease trusted release keys: %s\n' "$said" > "$WORLD/said"
   refuses "exactly the keys of your paper" --keys "$A,$B" "$commit" pc
@@ -198,6 +238,11 @@ later="$(g rev-parse HEAD)"
 refuses "is not on main" --keys "$A,$B" "$later" pc
 g push -q "$tmp/two.git" main
 refuses "different commits on main" --keys "$A,$B" "$commit" pc
+echo 'const AGENT_VERSION: Version = Version::new(1, 4, 0);' >> "$main"
+g add crates && g commit -qm ambiguous
+for host in one two; do g push -q "$tmp/$host.git" main; done
+fresh
+refuses "one agent version" --keys "$A,$B" "$(g rev-parse HEAD)" pc
 # One host alone, also when it is named twice.
 g remote set-url --delete --push origin "$tmp/two.git"
 refuses "pushes to 1 address" --keys "$A,$B" "$commit" pc
