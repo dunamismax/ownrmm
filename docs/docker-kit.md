@@ -1,6 +1,6 @@
 # Compose package and local proof
 
-This developer package covers P5.3a and P5.3b. Use a disposable local Docker engine and synthetic data. Public installation, timing and isolated recovery are later P5.3 steps. The [kit rules](spec/docker-kit.md) and [license ledger](../licenses/docker/manifest.md) describe the boundaries and inputs.
+For the one-command local installation, native systemd path and recovery instructions, start with [self-hosting](self-hosting.md). This page covers the developer checks for P5.3a–c. Use a disposable local Docker engine and synthetic data. The full isolated upgrade and recovery exercise remains P5.3. The [kit rules](spec/docker-kit.md) and [license ledger](../licenses/docker/manifest.md) describe the boundaries and inputs.
 
 ## Run the proof
 
@@ -11,13 +11,13 @@ From the repository root with Docker Engine, Compose, Bash, jq, OpenSSL 3 or lat
 ./scripts/test-docker-kit.sh --stack
 ```
 
-The first check reads the Compose model and rejects four broken variants. CI runs it in the ops job. The second builds the local images, creates a random project, binds HTTPS on an ephemeral host loopback port and uses two synthetic names. It requires the Compose `!override` tag. It never loads a local .env file. Its exit trap removes that project's containers, networks, volumes and locally built images. Pulled images and the builder cache are shared. A cold build needs registry access. No project account, external certificate issuance, machine enrollment or Windows VM is involved.
+The first check reads the Compose model and rejects five broken variants. It also runs eleven launcher refusal cases against stand-ins, including partial startup, failed live validation and failed shutdown. CI runs it in the ops job. The second builds the local images, creates a random project, binds HTTPS on an ephemeral host loopback port and uses two synthetic names. It requires the Compose `!override` tag. It never loads a local .env file. Its exit trap removes that project's containers, networks, volumes and locally built images. Pulled images and the builder cache are shared. A cold build needs registry access. No project account, external certificate issuance, machine enrollment or Windows VM is involved.
 
-The test trusts only the disposable Caddy root for these HTTPS requests. It checks the names and TLS 1.3. A sibling on each bridge connects to Caddy and tries both backend ports on that same address. A separate check inside the namespace proves both listeners are active and require distinct marks. The console headers are compared to the web build's own list. The enrollment test checks server and Caddy throttling separately, including an edge refusal on a different method.
+The stack test trusts only the disposable Caddy root for these HTTPS requests. It checks the names and TLS 1.3. A sibling on each bridge connects to Caddy and tries both backend ports on that same address. A separate check inside the namespace proves both listeners are active and require distinct marks. The console headers are compared to the web build's own list. The enrollment test checks server and Caddy throttling separately, including an edge refusal on a different method.
 
 ## Service boundaries
 
-The normal [Compose model](../deploy/docker/compose.yaml) publishes only Caddy on TCP 443. The [example](../deploy/docker/.env.example) has two local names and no credentials. Public names would require separate authorization, DNS and a public certificate acceptable to a release agent. The test CA never changes agent trust.
+The normal [Compose model](../deploy/docker/compose.yaml) publishes only Caddy on IPv4 loopback TCP 443. The [example](../deploy/docker/.env.example) has two local names and no credentials. Public names would require separate authorization, DNS and a public certificate acceptable to a release agent. The test CA never changes agent trust.
 
 | Service | Access |
 | --- | --- |
@@ -29,7 +29,7 @@ The normal [Compose model](../deploy/docker/compose.yaml) publishes only Caddy o
 
 ## Check a first start
 
-Run these commands in `deploy/docker/` on an isolated lab host with a local Docker socket. Use a new project and empty storage for this example. The two example names must resolve to IPv4 loopback on the administrator’s host. Do not expose this lab to the internet. The ordinary Compose file publishes TCP 443 on all interfaces. The test above uses its own loopback override.
+Run these commands in `deploy/docker/` on an isolated lab host with a local Docker socket. Use a new project and empty storage for this example. The two example names must resolve to IPv4 loopback on the administrator’s host. Do not expose this lab to the internet. The ordinary Compose file publishes TCP 443 only on IPv4 loopback. The proof uses its own ephemeral loopback override. These are the individual steps behind the local launcher. Use the same local administrator shell throughout. It must be able to bind port 443.
 
 ```sh
 cp -n .env.example .env
@@ -62,7 +62,7 @@ docker compose exec server app.sh bootstrap synthetic@example.test Synthetic
 
 Save the one-time password in a password manager and add the seed to an authenticator. Do not log, redirect or share this output. Use the password and current six-digit code together. An operator can also register a passkey that requires user verification. Repeating bootstrap refuses to create or replace an account.
 
-The stack proof pipes the one-time output directly to a disposable client. It checks repeat refusal and unchanged factors, password-only refusal, two-factor sign-in, the session cookie and a protected read. It checks passkey options, then distinguishes the server’s eleventh sign-in attempt from Caddy’s sixty-first request in the shared sign-in zone. No hardware authenticator is involved.
+The stack proof pipes the one-time output directly to an HTTP client. The separate [install timings](self-hosting.md#clean-install-times) use a real browser. It checks repeat refusal and unchanged factors, password-only refusal, two-factor sign-in, the session cookie and a protected read. It checks passkey options, then distinguishes the server’s eleventh sign-in attempt from Caddy’s sixty-first request in the shared sign-in zone. No hardware authenticator is involved.
 
 ## Stopping and recovery
 
@@ -78,3 +78,12 @@ For isolated database work start only the db service and keep the application an
 - [Caddy upstream headers](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#headers) and [global options](https://caddyserver.com/docs/caddyfile/options)
 - [PostgreSQL 18 initialization](https://www.postgresql.org/docs/18/app-initdb.html), [default privileges](https://www.postgresql.org/docs/18/sql-alterdefaultprivileges.html) and [dump options](https://www.postgresql.org/docs/18/app-pgdump.html)
 - [Compose one-off commands](https://docs.docker.com/reference/cli/docker/compose/run/), [Caddy configuration adaptation](https://caddyserver.com/docs/command-line#caddy-adapt), [OpenSSL verification](https://docs.openssl.org/3.5/man1/openssl-verify/) and [Python TLS contexts](https://docs.python.org/3/library/ssl.html#ssl.SSLContext)
+
+## Repeat the browser measurement
+
+Use fresh isolated Linux installations. Do not use production credentials. Install the test tools separately from the OwnRMM build caches. In a disposable test directory install Playwright at the version in `web/package.json` and its Chromium headless shell. Install NSS `certutil` and provide writable tmpfs at `/dev/shm`. Copy `deploy/docker/test-browser.mjs` and `web/scripts/lib/totp.js` into that directory as `test-browser.mjs` and `totp.mjs`. Use the same unprivileged test user and Playwright browser cache for each run.
+
+1. Check host load, no competing builds, synchronized clocks, no installed instance and a new browser profile. Confirm there are no engine images, volumes, containers or build cache for cold Compose. Start native cold without application build outputs, dependency caches or installed services. Record the prerequisites.
+2. In Bash use `set -euo pipefail`, `umask 077` and `ulimit -c 0`. Unset `DEBUG`, `PWDEBUG`, `NODE_OPTIONS`, `SSLKEYLOGFILE` and any tracing or recording options. Use a wall-time limit on the entire run. Start a monotonic timer **before** copying the example. Follow the applicable [installation](self-hosting.md), including the pulls, build, doctor or native checks and a separate sealing copy. Keep the browser launch inside the timing interval.
+3. Instead of showing the synthetic credentials, send the public local root and the bootstrap command's stdout, in that order, through one private pipe to `timeout 60 node /path/to/test-browser.mjs`. Use `exec -T` in Compose. Use exactly the example operator. Do not tee the pipe. The test creates a new browser-only NSS database on tmpfs, imports that public certificate, fills the form, checks Overview and requires the authenticated operator from a fresh same-origin request. Require success from both sides of the pipe. Stop timing when the check returns. On failure discard the sample and the disposable guest.
+4. For warm, repeat with new application storage, cluster, keys, account and browser, retaining only the same build and download caches. A restart of an initialized installation cannot count. Record both times, any misses and what was excluded. Dispose of the scratch guest and its private disk. Never clean another engine's caches.

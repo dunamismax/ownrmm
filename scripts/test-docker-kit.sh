@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TM-61..67, P5.3a/b. --check reads configuration only. --stack owns one disposable
+# TM-61..68, P5.3a–c. --check reads configuration only. --stack owns one disposable
 # Compose project and never uses a checkout .env or the host's HTTPS port.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,7 +16,7 @@ check_model() {
     .networks.database.internal and
     (.services | keys == ["caddy","db","migrate","provision","server"]) and
     (.services | [to_entries[] | select(.value.ports) | .key] == ["caddy"]) and
-    (.services.caddy.ports | length == 1 and .[0].target == 443) and
+    (.services.caddy.ports | length == 1 and .[0].target == 443 and .[0].host_ip == "127.0.0.1") and
     (.services.db.networks | keys == ["database"]) and
     (.services.db.volumes | map(.target) == ["/var/lib/postgresql"]) and
     (.services.provision.network_mode == "none") and
@@ -33,7 +33,7 @@ check_model() {
 model=$(compose config --format json)
 check_model <<< "$model" || fail 'unexpected Compose configuration'
 dc config --format json | check_model || fail 'unsafe proof configuration'
-for mutation in '.services.db.image = "postgres:18"' '.services.server.ports = [{}]' \
+for mutation in '.services.caddy.ports[0].host_ip = "0.0.0.0"' '.services.db.image = "postgres:18"' '.services.server.ports = [{}]' \
     '.services.server.network_mode = "host"' '.services.server.volumes += [{"target":"/migration"}]'; do
   if jq "$mutation" <<< "$model" | check_model; then fail 'accepted broken configuration'; fi
 done
@@ -44,7 +44,8 @@ grep -Fq "FROM $(jq -r '.services.db.image' <<< "$model") AS provision" "$kit/Do
 grep -Fq "FROM $node_image AS console" "$kit/Dockerfile"
 for text in caddy caddy-ratelimit postgresql; do test -s "licenses/docker/$text.txt"; done
 python3 -IB -c 'import runpy; runpy.run_path("deploy/docker/doctor.py")'
-echo 'PASS pinned inputs, service boundaries, notices and four rejected configurations'
+echo 'PASS pinned inputs, service boundaries, notices and five rejected configurations'
+"$kit/test-start.sh"
 case "${1:-}" in
   --check) exit 0 ;;
   --stack) ;;

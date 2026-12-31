@@ -71,7 +71,7 @@ classify() {
     # while it reads any other.
     rust-toolchain.toml) echo "rust server agent ops" ;;
     web/.node-version | web/package.json) echo "server web ops" ;;
-    # TM-61..67. The kit gate reads image pins, mounts, notices and the doctor.
+    # TM-61..70. Kit builds, service units, startup, doctor and local proofs.
     deploy/docker/* | licenses/docker/* | scripts/test-docker-kit.sh) echo ops ;;
     # The working manuals, wherever they sit, and the documents no job reads.
     AGENTS.md | */AGENTS.md | LICENSE | docs/* | licenses/*) echo prose ;;

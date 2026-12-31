@@ -1,0 +1,33 @@
+# TM-47, TM-48, TM-69. Dedicated Linux host, local example.
+[Unit]
+Description=OwnRMM local HTTPS and console
+After=ownrmm-server.service
+BindsTo=ownrmm-server.service
+
+[Service]
+User=ownrmm-edge
+Group=ownrmm-edge
+WorkingDirectory=/srv/www/ownrmm-server/current
+EnvironmentFile=/etc/web-apps/ownrmm/origins.env
+Environment=XDG_DATA_HOME=/var/lib/ownrmm-edge XDG_CONFIG_HOME=/var/lib/ownrmm-edge
+StateDirectory=ownrmm-edge
+StateDirectoryMode=0700
+ExecStart=/srv/www/ownrmm-server/current/caddy run --config /srv/www/ownrmm-server/current/Caddyfile
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitCORE=0
+MemoryMax=2G
+CPUQuota=200%
+TasksMax=256
+StandardOutput=null
+StandardError=null
