@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track P · Native installer contract (`P4.4d`, Q-315).**
+
+- [PK-39 to PK-46](spec/installer.md#4d-a-native-windows-job-for-the-same-msi) specify a LocalSystem-only command in the staged x64 agent. Both parent architectures must use the same MSI and protected input.
+- Addressed five high-priority and three medium-priority Q-87 findings. Checked 46 distinct rule IDs, eight proof rows, 16 inherited TM and PR references and five local links.
+- Next, implement session 2 and correct the script help. Check build, comparison and test commands for policy overrides before use. Keep signed `0.3.0` unchanged.
+- Windows proof, independent release comparison, owner signatures and both Datto jobs remain open. Verify protected staging and owner-private disclosure checks before dispatch. Preserve the VM and keep `P6.4b` blocked.
+
 **2026-12-31 · Track O · Standing coordinator direction and launcher approval (Q-315, Q-316).**
 
 - The owner approved the native MSI launcher. This supersedes the proposal status below. Begin the `P4.4d` specification and Q-87 reading, then packaging, native proof and Datto verification. Both original criteria remain open.

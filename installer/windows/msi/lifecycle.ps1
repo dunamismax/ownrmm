@@ -784,6 +784,47 @@ function Test-Refused([string]$Line, [int]$Event, [string]$When = 'refused') {
     Test-Nothing $When
 }
 
+# PK-39. Inspect the effective policy as the job account, in the same Windows
+# PowerShell. Even a permissive policy does not prove the loader allowed the file.
+function Get-ProbePolicy($Code, [string]$Text) {
+    if ($Code -ne 0) { return 'unknown' }
+    $value = $Text -replace '\r?\n\z', ''
+    foreach ($policy in 'Restricted', 'AllSigned', 'RemoteSigned', 'Unrestricted') {
+        if ([string]::Equals($value, $policy, [StringComparison]::Ordinal)) {
+            if ($policy -in 'RemoteSigned', 'Unrestricted') { return 'continue' }
+            return $policy
+        }
+    }
+    return 'unknown'
+}
+function Get-ProbeResult($Code, [string]$Text) {
+    if ($Text -match 'PSSecurityException') { return 'security refusal' }
+    if ($Code -ne 1) { return 'wrong exit' }
+    if (-not $Text) { return 'no output' }
+    $expected = 'NOT INSTALLED: -ServerHost is a host name in lower case, without https:// and without a port.'
+    if ([string]::Equals(($Text -replace '\r?\n\z', ''), $expected, [StringComparison]::Ordinal)) { return 'validated' }
+    return 'unexpected output'
+}
+
+# PK-39. Fixed labels only, even if a loader adds private text.
+function Test-ScriptProbe {
+    Want (Get-ProbePolicy 0 "RemoteSigned`r`n") 'continue' 'effective policy'
+    Want (Get-ProbePolicy 0 'Restricted') 'Restricted' 'client refusal'
+    Want (Get-ProbePolicy 0 'AllSigned') 'AllSigned' 'unsigned script refusal'
+    Want (Get-ProbePolicy 1 'RemoteSigned') 'unknown' 'failed policy check'
+    Want (Get-ProbePolicy 0 "RemoteSigned`nprivate") 'unknown' 'ambiguous policy'
+    foreach ($bad in "Remote`0Signed", "RemoteSigned`n`n", "RemoteSigned`r") {
+        Want (Get-ProbePolicy 0 $bad) 'unknown' 'malformed policy'
+    }
+    $expected = 'NOT INSTALLED: -ServerHost is a host name in lower case, without https:// and without a port.'
+    Want (Get-ProbeResult 1 "$expected`r`n") 'validated' 'exact message'
+    Want (Get-ProbeResult 0 $expected) 'wrong exit' 'wrong exit'
+    Want (Get-ProbeResult 1 'private: PSSecurityException') 'security refusal' 'blocked loader'
+    Want (Get-ProbeResult 1 '') 'no output' 'missing output'
+    Want (Get-ProbeResult 1 "$expected`nprivate") 'unexpected output' 'extra output'
+    Want (Get-ProbeResult 1 ($expected.ToLowerInvariant())) 'unexpected output' 'wrong case'
+}
+
 # ---- Cases ----
 
 $cases = [ordered]@{
@@ -792,8 +833,18 @@ $cases = [ordered]@{
         # A generic exit 1 from a loader refusal would not prove argument validation.
         $scriptText = [System.IO.File]::ReadAllText("$PSScriptRoot\install-agent.ps1")
         if ($scriptText -match '-ExecutionPolicy') { throw 'The installer must respect PowerShell policy.' }
-        Want (Invoke-ToolJob '' '') 1 'parameterless script'
-        Want ($script:said.Trim() -ceq 'NOT INSTALLED: -ServerHost is a host name in lower case, without https:// and without a port.') $true 'missing -ServerHost'
+        Test-ScriptProbe
+        if ($script:wrong.Count) { return }
+        $code = Invoke-ToolJob '' '' -PolicyOnly
+        $policy = Get-ProbePolicy $code $script:said
+        $script:note = "LocalSystem script policy: $policy"
+        Want $policy 'continue' 'LocalSystem script policy'
+        if (-not $script:wrong.Count) {
+            $code = Invoke-ToolJob '' ''
+            $result = Get-ProbeResult $code $script:said
+            $script:note = "missing -ServerHost: $result"
+            Want $result 'validated' 'missing -ServerHost'
+        }
         Want (Test-Path -LiteralPath $fixed) $false 'no enrollment input'
         Test-Gone 'parameterless script'
     }
@@ -1784,10 +1835,17 @@ function Invoke-StartupScript([string]$TokenFile) {
     return $code
 }
 # As another management tool runs install-agent.ps1: LocalSystem, session 0, no console, 32-bit where Windows has it.
-function Start-ToolJob([string]$Arguments, [string]$Token) {
+function Start-ToolJob([string]$Arguments, [string]$Token, [switch]$PolicyOnly) {
     $shell = @("$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe", "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" | Where-Object { Test-Path $_ })[0]
+    # The work directory grants Users read access. Protect both captures before redirection.
+    Write-File "$Work\job.txt" ''
+    $command = if ($PolicyOnly) {
+        '-Command Get-ExecutionPolicy -ErrorAction Stop'
+    } else {
+        "-File ""$PSScriptRoot\install-agent.ps1"" $Arguments"
+    }
     Write-File "$Work\job.token" $Token
-    [System.IO.File]::WriteAllText("$Work\job.bat", "@echo off`r`nset /p OWNRMM_LIFECYCLE_TOKEN=<""$Work\job.token""`r`n""$shell"" -NoProfile -NonInteractive -File ""$PSScriptRoot\install-agent.ps1"" $Arguments > ""$Work\job.txt"" 2>&1`r`nexit /b %ERRORLEVEL%`r`n")
+    [System.IO.File]::WriteAllText("$Work\job.bat", "@echo off`r`nset /p OWNRMM_LIFECYCLE_TOKEN=<""$Work\job.token""`r`n""$shell"" -NoProfile -NonInteractive $command > ""$Work\job.txt"" 2>&1`r`nexit /b %ERRORLEVEL%`r`n")
     $a = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument "/c ""$Work\job.bat"""
     $null = Register-ScheduledTask -TaskName 'OwnRMM lifecycle' -Action $a -User 'S-1-5-18' -RunLevel Highest -Force -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
     Start-ScheduledTask 'OwnRMM lifecycle'; Start-Sleep -Milliseconds 300
@@ -1795,11 +1853,12 @@ function Start-ToolJob([string]$Arguments, [string]$Token) {
 function Wait-ToolJob {
     Wait-Until { (Get-ScheduledTask 'OwnRMM lifecycle').State -eq 'Ready' } 120 'the job'
     $code = (Get-ScheduledTaskInfo 'OwnRMM lifecycle').LastTaskResult; Unregister-ScheduledTask 'OwnRMM lifecycle' -Confirm:$false
-    $script:said = [System.IO.File]::ReadAllText("$Work\job.txt"); Remove-Item "$Work\job.token", "$Work\job.bat" -Force
+    try { $script:said = [System.IO.File]::ReadAllText("$Work\job.txt") }
+    finally { Remove-Item -LiteralPath "$Work\job.txt", "$Work\job.token", "$Work\job.bat" -Force }
     Want ($script:said -match 'ownrmm-(enroll|trust)-v1\.') $false 'a token or a trust line in the output'
     return $code
 }
-function Invoke-ToolJob([string]$Arguments, [string]$Token) { Start-ToolJob $Arguments $Token; return Wait-ToolJob }
+function Invoke-ToolJob([string]$Arguments, [string]$Token, [switch]$PolicyOnly) { Start-ToolJob $Arguments $Token -PolicyOnly:$PolicyOnly; return Wait-ToolJob }
 function Invoke-AsUser([string]$Arguments) {
     $script:log++
     return [AsUser]::Run('ownrmm-lifecycle', $password, "$env:SystemRoot\System32\msiexec.exe $Arguments /l*v C:\Users\Public\ownrmm-lifecycle-$($script:log).log")
@@ -1834,22 +1893,29 @@ try {
         $script:case = $name; $script:log = 0; $script:wrong = New-Object System.Collections.Generic.List[string]; $script:note = $null
         $script:began = Get-LastEvent
         $clock = [System.Diagnostics.Stopwatch]::StartNew(); $ran++
+        $probe = $name -eq 'install-script-without-arguments'
         try { & $cases[$name] } catch { $script:wrong.Add("stopped: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage.Split("`n")[0])") }
-        $script:told = @(Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM'] and EventRecordID > $($script:began)]]" -Oldest -ErrorAction SilentlyContinue | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id) $($_.Properties[0].Value)" })
-        if ($script:wrong.Count -and (Test-Path -LiteralPath $program)) {
-            $leftItems = @(Get-ChildItem -LiteralPath $program -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', '
-            $leftSched = Get-Scheduled
-            $script:told += "program folder: [$leftItems]; scheduled: [$leftSched]"
+        if (-not $probe) {
+            $script:told = @(Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM'] and EventRecordID > $($script:began)]]" -Oldest -ErrorAction SilentlyContinue | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id) $($_.Properties[0].Value)" })
+            if ($script:wrong.Count -and (Test-Path -LiteralPath $program)) {
+                $leftItems = @(Get-ChildItem -LiteralPath $program -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', '
+                $leftSched = Get-Scheduled
+                $script:told += "program folder: [$leftItems]; scheduled: [$leftSched]"
+            }
+            if ($script:wrong.Count -and (Test-Path -LiteralPath $exe)) { try { $script:told += @(& $exe updates show 2>&1 | ForEach-Object { "$_" }) } catch { $null = $_ } }
         }
-        if ($script:wrong.Count -and (Test-Path -LiteralPath $exe)) { try { $script:told += @(& $exe updates show 2>&1 | ForEach-Object { "$_" }) } catch { $null = $_ } }
         try { Clear-Machine; Test-Gone 'cleared' } catch { $script:wrong.Add("clearing: $($_.Exception.Message)") }
         # A virus scanner that had the program open leaves a file that goes at the next restart. One case fails for it, not all.
         if (-not (Get-Products)) { Remove-Item -LiteralPath $program -Recurse -Force -ErrorAction SilentlyContinue }
         if ($script:wrong.Count) { $failed++ }
         Write-Output ("{0} {1,-30} {2,4:n0} s{3}" -f $(if ($script:wrong.Count) { 'FAIL' } else { 'ok  ' }), $name, $clock.Elapsed.TotalSeconds, $(if ($script:note) { "  ($($script:note))" }))
+        # A blocked probe can include loader diagnostics, paths and event data. Only emit its fixed label.
+        if ($probe) {
+            if ($script:wrong.Count) { break }
+            continue
+        }
         foreach ($w in $script:wrong) { Write-Output "       $w" }
         if ($script:wrong.Count) { Write-Output "       the agent's events: $($script:told -join ' | ')" }
-        if ($script:wrong.Count -and $name -eq 'install-script-without-arguments') { break }
     }
 } finally { Remove-LocalUser -Name 'ownrmm-lifecycle' }
 $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
