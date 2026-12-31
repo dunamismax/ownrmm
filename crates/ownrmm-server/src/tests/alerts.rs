@@ -40,6 +40,12 @@ use crate::entropy::new_id;
 use crate::monitor_worker::{MonitorCommitResult, MonitorEvalRequest, MonitorEventActor, evaluate_and_commit_monitor};
 use crate::serve::start_candidate;
 
+// MT-131: Stage 1 delivery can also wait on app.alerts. Identify the specific monitor lock
+// in ownrmm-db/src/alerts.rs so fan-out can neither satisfy the wait nor hide it.
+const UPDATE_LOCKS_ALERT: &str = "WHERE tenant_id = $1 AND id = $2 AND state <> 'resolved'";
+const RESOLVE_LOCKS_ALERT: &str = "SELECT kind, state, last_event_seq, delivery_watermark_seq";
+const SITE_OFFLINE_LOCKS_ALERT: &str = "detail->>'offline_device_count'";
+
 fn error_code(reply: &client::Reply) -> String {
     let err: ownrmm_proto::api::ApiError = serde_json::from_slice(&reply.body).expect("ApiError");
     err.error
@@ -812,7 +818,7 @@ fn al_9_mt_95_mt_131_real_socket_concurrent_acknowledge_vs_recovery_both_interle
             .await
         });
 
-        until_waiting_at(&world.db, "app.alerts").await;
+        until_waiting_at(&world.db, RESOLVE_LOCKS_ALERT).await;
         *world.state().0.commit_hook.lock().expect("hook lock") = None;
         let _ = release_tx.send(());
 
@@ -3534,6 +3540,7 @@ fn al_1_al_8_al_9_mt_131_concurrent_ack_vs_stale_monitor_sweep_update_active() {
         let Some(owned) = World::start_with_pool(roomy_bounds(), 6).await else { return };
         let world = &owned;
         world.wall().stop();
+        world.state().0.delivery.set_paused(true);
 
         let admin = world.operator("stale-ack-sa", true).await;
         let tech = world.operator("stale-ack-tech", false).await;
@@ -3579,6 +3586,14 @@ fn al_1_al_8_al_9_mt_131_concurrent_ack_vs_stale_monitor_sweep_update_active() {
             other => panic!("expected opened alert, got {other:?}"),
         };
 
+        // Stage 1 can claim the opening before the ACK but reach its alert lock after it.
+        let state = world.state().clone();
+        let due = cross_tenant::due_alert_delivery(&state.0.db, 1).await.expect("claim opening");
+        assert_eq!(due.len(), 1);
+        let claim = due.into_iter().next().expect("one claim");
+        assert_eq!(claim.tenant, tenant);
+        assert_eq!(claim.id, alert_id);
+
         let entered = Arc::new(Notify::new());
         let (release_tx, release_rx) = oneshot::channel::<()>();
         let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
@@ -3609,16 +3624,36 @@ fn al_1_al_8_al_9_mt_131_concurrent_ack_vs_stale_monitor_sweep_update_active() {
         let ack_task = tokio::spawn(async move { client::send(op_addr, &ack_req).await });
         tokio::time::timeout(PATIENCE, entered.notified()).await.expect("ack entered commit hook");
 
+        // Reproduce both waits on the same row. Fan-out alone must not release the ACK.
+        let fanout = tokio::spawn(async move {
+            let scope = TenantScope::for_claimed(&claim).expect("fan-out scope");
+            let mut tx = scope.begin(&state.0.db).await.expect("fan-out transaction");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let bounds = &state.0.bounds;
+            tx.fanout_alert_deliveries(
+                &claim.id,
+                state.0.wall.now_ms(),
+                bounds.delivery_max_attempts,
+                bounds.delivery_queue_per_tenant,
+            )
+            .await
+            .expect("fan-out");
+            tx.commit().await.expect("fan-out commit");
+        });
+        until_waiting_at(&world.db, "a.delivery_watermark_seq,").await;
+        assert_eq!(ownrmm_db::testing::waiting_at(&world.db, UPDATE_LOCKS_ALERT).await, 0);
+
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let state_c = world.state().clone();
         let sweep_task = tokio::spawn(async move { run_stale_monitor_sweep_once(&state_c.0, &stop_rx).await });
 
-        until_waiting_at(&world.db, "app.alerts").await;
+        until_waiting_at(&world.db, UPDATE_LOCKS_ALERT).await;
         *world.state().0.commit_hook.lock().expect("hook lock") = None;
         let _ = release_tx.send(());
 
         let ack_reply = ack_task.await.expect("ack join");
         let sweep_report = sweep_task.await.expect("sweep join").expect("sweep ok");
+        fanout.await.expect("fan-out join");
         assert_eq!(ack_reply.status, 200, "ack won: {}", ack_reply.text());
         assert_eq!(sweep_report.errors, 0, "stale_marked UpdateActive must not collide with concurrent ACK");
         assert_eq!(sweep_report.marked_stale, 1);
@@ -3794,7 +3829,7 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_heartbeat_queue_and_fresh_update
             .await
         });
 
-        until_waiting_at(&world.db, "app.alerts").await;
+        until_waiting_at(&world.db, UPDATE_LOCKS_ALERT).await;
         *world.state().0.commit_hook.lock().expect("hook lock") = None;
         let _ = release_tx.send(());
 
@@ -3869,7 +3904,7 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_heartbeat_queue_and_fresh_update
         let ingester_c = ingester.clone();
         let flush_task = tokio::spawn(async move { ingester_c.flush_once(&state_b).await });
 
-        until_waiting_at(&world.db, "app.alerts").await;
+        until_waiting_at(&world.db, UPDATE_LOCKS_ALERT).await;
         *world.state().0.commit_hook.lock().expect("hook lock") = None;
         let _ = release_b_tx.send(());
 
@@ -3984,7 +4019,7 @@ fn al_1_al_9_al_17_mt_131_concurrent_ack_vs_site_offline_update_active() {
         let state_c = world.state().clone();
         let sweep_task = tokio::spawn(async move { run_site_offline_sweep_once(&state_c.0, &stop_rx).await });
 
-        until_waiting_at(&world.db, "app.alerts").await;
+        until_waiting_at(&world.db, SITE_OFFLINE_LOCKS_ALERT).await;
         *world.state().0.commit_hook.lock().expect("hook lock") = None;
         let _ = release_tx.send(());
 
@@ -4121,7 +4156,7 @@ fn al_1_al_4_al_9_mt_131_concurrent_ack_vs_resolve_returns_persisted_event_ids()
             .await
         });
 
-        until_waiting_at(&world.db, "app.alerts").await;
+        until_waiting_at(&world.db, RESOLVE_LOCKS_ALERT).await;
         *world.state().0.commit_hook.lock().expect("hook lock") = None;
         let _ = release_tx.send(());
 

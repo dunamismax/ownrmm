@@ -19,7 +19,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | **Live site** | `ownrmm-server` `092f3d9` (migrations `0001`–`0052`), console, `ownrmm-cli`, staged `deploy/check-ownrmm-health.sh`, and `THIRD-PARTY-NOTICES.txt` (`275,776` B, SHA-256 `41e9d24c...`) run live on `ubuntu-vm` behind Caddy (`epoch: 24`, `NRestarts=0`, `systemd-analyze security` `3.2 OK`, split origins `4341`/`4342` plus loopback-only `/metrics` on `127.0.0.1:4343`, `SR-039` Caddy fragment applied via `caddy-apply`, `audit verify` `3 chains, 0 broken`, `sealing status` / `sealing verify --min-rows 1` `2 rows, 0 failures`, `check-ownrmm-health.sh` `OK: healthz=ok;metrics=ok;disk=45%`, `host-alert` `checks=45 down=0 failed_units=0`, `ubuntu-vm-backup` `088ac63`/`81bc562` with `Q-17` off-host anchor, `Q-48` separation, and `bin/coverage` `0` gaps). [ownrmm.com](https://ownrmm.com) is live at `092f3d9` (`HTTP/2 200`, strict CSP, `0` `<script>` tags, `Q-139` review-scope disclosure live). The live server and CLI pass `agent-trusts-no-dev-key.sh` and `check-binary-hygiene.sh`, embed only production release public keys (`f70ebc75df3fd617`, `e234d5bfdb6bf3f7`), and index both owner-signed releases (`0.1.0` `fad3bf4a...` and `0.2.0` `adcdd064...`, `count: 2`, `0` running / `0` stopped rollouts). [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | `Q-313` authorizes one isolated change to the shared backup job for OwnRMM. Capture the permission inventory from the same snapshot, retain it with the dump and anchor digests, and verify retrieval. `Q-314` permits a one-time package-only refresh under the deploy lock after a separate review, with rollback retained. Installation and retrieval verification at the next scheduled backup are pending. Keep recovery closed without matching evidence. `ubuntu-vm-backup` (`088ac63`) covers `ownrmm-server`, archives `ownrmm.dump` and its synchronized `Q-17` off-host audit anchor (`ownrmm-anchor.json`) to off-site storage, and excludes `/var/lib/ownrmm-keys/sealing.env` (`Q-48`, `deploy/check-backup-separation.sh`, `bin/coverage` `0` gaps). `host-alert` checks every unit, site, disk, and `ownrmm-health` (`/srv/www/ownrmm-server/current/deploy/check-ownrmm-health.sh` over loopback `4342`/`4343`, disk, OwnRMM Caddy TLS certs, and backup freshness) each minute, alerting via ntfy and pinging Healthchecks.io (`checks=45 down=0 failed_units=0`). Any host address, DNS, Caddy, PostgreSQL, or other shared-service change remains an owner gate (`Q-7`). |
 | **`main`** | The live server, console and site remain at `092f3d9`. [CI run 52961550690](https://github.com/dunamismax/ownrmm/actions/runs/52961550690) passed on the exact agent `0.3.0` revision `58dac86`, with the Windows x64 CLI, MSI and agent binary available. [Offline comparison and signing](docs/release-signing.md) remain with the owner (`Q-311`). The live instance still indexes the two owner-signed releases `0.1.0` and `0.2.0`. |
-| **Last updated** | 2026-12-31. The [public site](site/src/routes/docs/) now builds the five guides from Markdown. All seven pages passed the local static checks and the Caddy rehearsal. The live site is unchanged. Both [cold installs](docs/self-hosting.md#clean-install-times) missed 60 seconds (`Q-312`). |
+| **Last updated** | 2026-12-31. The `P2.6c` alert tests now distinguish monitor and delivery lock waits. The local Rust gate passed with 3,111 tests and 14 ignored. The [public site](site/src/routes/docs/) passed local checks on all seven pages and still awaits deployment. Both [cold installs](docs/self-hosting.md#clean-install-times) missed 60 seconds (`Q-312`). |
 
 ## The 1.0 product
 
@@ -407,6 +407,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-31 · Track S · Fixed the `P2.6c` alert test synchronization.**
+
+- Reproduced both timeouts from [CI run 52980314164](https://github.com/dunamismax/ownrmm/actions/runs/52980314164) twice on PostgreSQL 18.7. The test expected one waiter on `app.alerts` while delivery fan-out and the stale sweep both waited behind the acknowledgement.
+- The [alert tests](crates/ownrmm-server/src/tests/alerts.rs) now identify the monitor's lock statement. The stale case checks that fan-out alone cannot release the acknowledgement and verifies all three persisted events after both workers finish. Production code and timeouts are unchanged.
+- Six concurrency tests passed ten consecutive rounds. All 30 alert tests and the local Rust gate passed (3,111 passed, 14 ignored). Verify the Linux server job on the landed revision.
+- The separate `P5.5a` site deployment and live checks remain next. The `Q-313` and `Q-314` backup work and retrieval check are still pending.
+
 **2026-12-31 · Tracks W and O · Generated the `P5.5a` documentation site.**
 
 - The [guide index](site/src/routes/docs/+page.svelte) and five prerendered guides use the Markdown sources from `a5b0d60`. The site ships no scripts and labels the console examples as synthetic.
@@ -420,10 +427,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The [release checks](docs/deploying.md#verify-a-signed-release) passed on synthetic material on Windows 11 Pro. The guest was restored, checked clean and powered off. The targeted `PR-98` guide test and offline `TM-46` comparison suite passed.
 - Next, build and test the five guides on the site. Keep `P5.5a` open through separate deployment and live verification, then complete the fresh evaluator check in `P5.5`.
 - `Q-313` now authorizes the separate backup integration change. Implementation and retrieval verification remain pending. A live off-site restore still needs separate approval.
-
-**2026-12-31 · Tracks O and S · Closed `P5.3d` and `P5.3` after independent verification at `2563086`.**
-
-- Independent checks at `351ac2a` passed 54 Compose checks and 42 shared cases. Each archive format matched all 4,017 effective privilege rows.
-- The [updated guide](docs/self-hosting.md#restore-under-quarantine) and [shared procedures](docs/restore-drill.md#load-and-compare-under-quarantine) passed the healthy fixture and refused the missing sequence grant before sanitation despite matching inventories.
-- Keep both cold misses (`Q-312`). Keep recovery closed without protected source evidence. Shared backup changes and a live drill still require separate approvals (`Q-313`).
-- Next is `P5.5a`. The Phase 5 re-audit and release-candidate hostile-server proof remain in `P6.5b` (`Q-311`).

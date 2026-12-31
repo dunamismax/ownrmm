@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Tracks O and S · Closed `P5.3d` and `P5.3` after independent verification at `2563086`.**
+
+- Independent checks at `351ac2a` passed 54 Compose checks and 42 shared cases. Each archive format matched all 4,017 effective privilege rows.
+- The [updated guide](self-hosting.md#restore-under-quarantine) and [shared procedures](restore-drill.md#load-and-compare-under-quarantine) passed the healthy fixture and refused the missing sequence grant before sanitation despite matching inventories.
+- Keep both cold misses (`Q-312`). Keep recovery closed without protected source evidence. Shared backup changes and a live drill still require separate approvals (`Q-313`).
+- Next is `P5.5a`. The Phase 5 re-audit and release-candidate hostile-server proof remain in `P6.5b` (`Q-311`).
+
 **2026-12-31 · Tracks O and S · Corrected the `P5.3d` recovery instructions on the `351ac2a` baseline.**
 
 - Require the protected source inventory with the exact dump and anchor digests. Compare permissions and probe new objects as the target migration login before maintenance or sanitation.
