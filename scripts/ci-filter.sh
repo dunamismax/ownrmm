@@ -77,10 +77,9 @@ classify() {
     .github/* | .gitattributes | .gitignore) echo everything ;;
     # Shared wire contract: reaches server, agent and console.
     crates/ownrmm-proto/*) echo "rust server agent web" ;;
-    # Pure policy crate: compiled and tested across Linux and Windows by the Rust
-    # gates (including ownrmm-agent-core/ownrmm-agent tests) and console-server,
-    # and cannot alter PE imports, CRT linkage, or MSI packaging.
-    crates/ownrmm-policy/*) echo "rust server" ;;
+    # Pure policy crate: compiled directly into ownrmm-agent.exe (via ownrmm-agent-core),
+    # as well as server and console-server, so agent-windows runs when policy changes (SR-040).
+    crates/ownrmm-policy/*) echo "rust server agent" ;;
     # Agent-only crates: do not trigger `console-server`.
     crates/ownrmm-agent/* | crates/ownrmm-agent-core/*) echo "rust agent" ;;
     # Server/CLI/DB crates and sqlx metadata: do not trigger Windows `agent-windows`.
@@ -102,6 +101,10 @@ classify() {
     scripts/agent-build.ps1 | scripts/third-party-notices.rs | scripts/third-party-notices.sh | scripts/test-third-party-notices.sh) echo "rust agent ops" ;;
     # A Rust test reads it as well.
     scripts/agent-trusts-no-dev-key.sh) echo "rust agent ops" ;;
+    # Binary hygiene scanner (TM-1 / SR-001): run by agent-windows, cli-windows (rust), and ops.
+    scripts/check-binary-hygiene.sh) echo "rust agent ops" ;;
+    # Caddy template: web/scripts/lib/security-headers.spec.ts checks header parity (TM-26, SR-040).
+    deploy/ownrmm-server.caddy.template) echo "web ops" ;;
     # Independent external health probe: tested in both the ops job and ownrmm-server's Rust integration suite.
     deploy/check-ownrmm-health.sh) echo "rust ops" ;;
     # Isolated staging load-test wrapper: tested in both the ops job and ownrmm-server's Rust calibration suite.

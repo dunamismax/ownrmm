@@ -2,7 +2,8 @@
 # Repeatable isolated off-host restore drill for OwnRMM (`P6.3c`, `MT-320`..`MT-323`,
 # `TM-33`, `TM-34`, `TM-53`, `Q-17`, `Q-48`, `Q-55`, `Q-56`).
 #
-# Runs strictly against fresh, disposable loopback-only PostgreSQL 18 clusters and
+# Runs strictly against fresh, disposable Unix-socket-only PostgreSQL 18 clusters
+# (`listen_addresses = ''`, SCRAM-SHA-256 auth, non-superuser `pg_restore`) and
 # mode-0700 temporary directories; never touches a live database, live state directory,
 # or production port, and never passes secrets on command-line arguments.
 #
@@ -444,36 +445,88 @@ resolve_binaries() {
 }
 
 start_pg_cluster() {
-  local name="$1" port="$2"
+  local name="$1" port="$2" super_pass="$3"
   local data_dir="$PG_CLUSTER_BASE/${name}-data"
   local sock_dir="$PG_CLUSTER_BASE/${name}-sock"
+  local pw_file="$PG_CLUSTER_BASE/${name}-super.pw"
   local init_log="$WORK/${name}-init.log"
   local log_file="$PG_CLUSTER_BASE/${name}.log"
   pg_run mkdir -p "$sock_dir"
   pg_run chmod 0700 "$sock_dir"
-  if ! pg_run initdb -D "$data_dir" -A trust -U postgres --encoding=UTF8 --locale=C > "$init_log" 2>&1; then
+  [[ "$(file_mode "$sock_dir")" == "700" ]] || die "scratch socket directory $sock_dir is not mode 0700"
+
+  # Pass the per-cluster superuser password via a mode-0600 temp file and delete it
+  # immediately after initdb so no secret enters argv or persists (`TM-48`, `SR-038`).
+  (umask 077 && printf '%s\n' "$super_pass" > "$pw_file")
+  if [[ "$PG_AS_ROOT" == true ]]; then
+    chown postgres:postgres "$pw_file"
+  fi
+  chmod 0600 "$pw_file"
+  if ! pg_run initdb -D "$data_dir" -A scram-sha-256 --pwfile="$pw_file" -U postgres --encoding=UTF8 --locale=C > "$init_log" 2>&1; then
+    rm -f "$pw_file"
     cat "$init_log" >&2 || true
     die "initdb failed for scratch cluster '$name'"
   fi
+  rm -f "$pw_file"
+
+  # Enforce Unix-socket-only SCRAM-SHA-256 authentication with zero trust entries and
+  # explicit rejection of every TCP host connection (`TM-48`, `SR-038`).
+  (
+    umask 077
+    cat > "$data_dir/pg_hba.conf" << 'HBA'
+local all postgres scram-sha-256
+local ownrmm ownrmm_web scram-sha-256
+local ownrmm ownrmm_migration scram-sha-256
+local all all reject
+host all all 0.0.0.0/0 reject
+host all all ::0/0 reject
+HBA
+  )
+  if [[ "$PG_AS_ROOT" == true ]]; then
+    chown postgres:postgres "$data_dir/pg_hba.conf"
+  fi
+  chmod 0600 "$data_dir/pg_hba.conf"
+  ! grep -Eq '^[[:space:]]*[^#].*[[:space:]]trust([[:space:]]|$)' "$data_dir/pg_hba.conf" \
+    || die "scratch pg_hba.conf must contain zero trust entries"
+
+  # Bind strictly to the mode-0700 Unix-domain socket directory: zero TCP loopback port (`TM-48`, `SR-038`).
+  cat >> "$data_dir/postgresql.conf" << EOF
+listen_addresses = ''
+unix_socket_directories = '$sock_dir'
+unix_socket_permissions = 0700
+port = $port
+EOF
+
   PG_DATA_DIRS+=("$data_dir")
-  if ! pg_run pg_ctl -D "$data_dir" -l "$log_file" \
-    -o "-k $sock_dir -h 127.0.0.1 -p $port -c listen_addresses=127.0.0.1" \
-    start > /dev/null; then
+  if ! pg_run pg_ctl -D "$data_dir" -l "$log_file" start > /dev/null; then
     cat "$log_file" >&2 || true
     die "pg_ctl failed to start scratch cluster '$name'"
   fi
+
+  local listen_val
+  listen_val="$(PGHOST="$sock_dir" PGPORT="$port" PGUSER=postgres PGPASSWORD="$super_pass" \
+    psql -d postgres -XAtc 'SHOW listen_addresses')"
+  [[ -z "$listen_val" ]] || die "scratch cluster '$name' unexpectedly bound listen_addresses='$listen_val'"
+}
+
+pg_socket_url() {
+  local user="$1" pass="$2" sock_dir="$3" port="$4" db="$5"
+  local enc_sock="${sock_dir//\//%2F}"
+  printf 'postgresql://%s:%s@%s:%s/%s' "$user" "$pass" "$enc_sock" "$port" "$db"
 }
 
 provision_ownrmm_db() {
-  local port="$1" web_pass="$2" mig_pass="$3"
+  local sock_dir="$1" port="$2" super_pass="$3" web_pass="$4" mig_pass="$5"
   sed \
     -e "s/{db}/ownrmm/g" \
     -e "s/{web_password}/$web_pass/g" \
     -e "s/{migration_password}/$mig_pass/g" \
     "$ROOT/crates/ownrmm-db/provision/cluster.sql" \
-    | psql -h 127.0.0.1 -p "$port" -U postgres -d postgres -v ON_ERROR_STOP=1 -q
+    | PGHOST="$sock_dir" PGPORT="$port" PGUSER=postgres PGPASSWORD="$super_pass" \
+      psql -d postgres -v ON_ERROR_STOP=1 -q
   sed -e "s/{db}/ownrmm/g" "$ROOT/crates/ownrmm-db/provision/database.sql" \
-    | psql -h 127.0.0.1 -p "$port" -U postgres -d ownrmm -v ON_ERROR_STOP=1 -q
+    | PGHOST="$sock_dir" PGPORT="$port" PGUSER=postgres PGPASSWORD="$super_pass" \
+      psql -d ownrmm -v ON_ERROR_STOP=1 -q
 }
 
 # Passes proxy header via a mode-0600 temp curl config file so neither secret enters argv
@@ -517,7 +570,8 @@ stop_pid() {
 }
 
 # Runs the isolated artifact restore drill (`MT-323.2`) into a fresh scratch PostgreSQL 18 cluster.
-# Sets DRILL_SCRATCH_PG_PORT, DRILL_WEB_URL, DRILL_MIG_URL, DRILL_STATE_DIR, and timing globals.
+# Sets DRILL_SCRATCH_PG_SOCK, DRILL_SCRATCH_PG_PORT, DRILL_SCRATCH_PG_SUPER_PASS,
+# DRILL_WEB_URL, DRILL_STATE_DIR, and timing globals.
 run_artifact_drill() {
   local dump_path="$1"
   local anchor_path="$2"
@@ -565,27 +619,30 @@ run_artifact_drill() {
 
   step "Artifact drill: start fresh isolated PostgreSQL 18 scratch cluster and provision ownrmm"
   phase_start_ms="$(now_mono_ms)"
-  local pg_port web_pass mig_pass
-  pg_port="$(free_port)"
+  local pg_port="5432" super_pass web_pass mig_pass sock_dir
+  sock_dir="$PG_CLUSTER_BASE/restore-sock"
+  super_pass="drill-super-$(openssl rand -hex 24)"
   web_pass="drill-web-$(openssl rand -hex 12)"
   mig_pass="drill-mig-$(openssl rand -hex 12)"
-  start_pg_cluster "restore" "$pg_port"
-  provision_ownrmm_db "$pg_port" "$web_pass" "$mig_pass"
+  start_pg_cluster "restore" "$pg_port" "$super_pass"
+  provision_ownrmm_db "$sock_dir" "$pg_port" "$super_pass" "$web_pass" "$mig_pass"
   local rto_cluster_ms="$(($(now_mono_ms) - phase_start_ms))"
 
-  local web_url="postgres://ownrmm_web:${web_pass}@127.0.0.1:${pg_port}/ownrmm"
-  local mig_url="postgres://ownrmm_migration:${mig_pass}@127.0.0.1:${pg_port}/ownrmm"
+  local web_url mig_url
+  web_url="$(pg_socket_url ownrmm_web "$web_pass" "$sock_dir" "$pg_port" ownrmm)"
+  mig_url="$(pg_socket_url ownrmm_migration "$mig_pass" "$sock_dir" "$pg_port" ownrmm)"
   local state_dir="$WORK/restore-state"
   mkdir -p "$state_dir"
   chmod 0700 "$state_dir"
 
-  step "Artifact drill: restore schema app from custom archive into scratch database"
+  step "Artifact drill: restore schema app from custom archive as non-superuser ownrmm_migration"
   phase_start_ms="$(now_mono_ms)"
   # provision_ownrmm_db already created empty schema `app` owned by ownrmm_owner with exact grants;
-  # `pg_restore --schema=app` skips `CREATE DATABASE` and `CREATE SCHEMA` TOC entries so both
-  # `ownrmm-cli backup snapshot` and `ubuntu-vm-backup` (`--create`) custom dumps restore cleanly.
-  PGHOST=127.0.0.1 PGPORT="$pg_port" PGUSER=postgres \
-    pg_restore --schema=app --no-comments --exit-on-error -d ownrmm "$dump_path"
+  # `pg_restore --schema=app --no-owner --role=ownrmm_owner` restores strictly as non-superuser
+  # `ownrmm_migration` (`SR-038`, `TM-34`, `TM-53`), skipping `CREATE DATABASE`/`CREATE SCHEMA`
+  # so both `ownrmm-cli backup snapshot` and `ubuntu-vm-backup` (`--create`) dumps restore cleanly.
+  PGHOST="$sock_dir" PGPORT="$pg_port" PGUSER=ownrmm_migration PGPASSWORD="$mig_pass" \
+    pg_restore --schema=app --no-owner --role=ownrmm_owner --no-comments --exit-on-error -d ownrmm "$dump_path"
   local rto_pg_restore_ms="$(($(now_mono_ms) - phase_start_ms))"
 
   step "Artifact drill: arm TM-53 quarantine and prove server refuses to bind listeners"
@@ -677,14 +734,17 @@ PY
   stop_pid "$cand_pid"
 
   # Export handles for caller (e.g. self-contained active verification & negative checks).
+  DRILL_SCRATCH_PG_SOCK="$sock_dir"
   DRILL_SCRATCH_PG_PORT="$pg_port"
+  DRILL_SCRATCH_PG_SUPER_PASS="$super_pass"
   DRILL_WEB_URL="$web_url"
   DRILL_STATE_DIR="$state_dir"
   DRILL_AGENT_MARK="$agent_mark"
   DRILL_OP_MARK="$op_mark"
 
   local pg_ver
-  pg_ver="$(psql -h 127.0.0.1 -p "$pg_port" -U postgres -d ownrmm -XAtc 'SHOW server_version')"
+  pg_ver="$(PGHOST="$sock_dir" PGPORT="$pg_port" PGUSER=ownrmm_migration PGPASSWORD="$mig_pass" \
+    psql -d ownrmm -XAtc 'SHOW server_version')"
 
   local summary
   summary="$(cat << EOF
@@ -731,14 +791,16 @@ fi
 # Self-contained synthetic drill mode (`MT-323.3`)
 # ==============================================================================
 step "Self-contained drill: start disposable source PostgreSQL 18 cluster"
-SRC_PG_PORT="$(free_port)"
+SRC_PG_SOCK="$PG_CLUSTER_BASE/source-sock"
+SRC_PG_PORT="5432"
+SRC_SUPER_PASS="src-super-$(openssl rand -hex 24)"
 SRC_WEB_PASS="src-web-$(openssl rand -hex 12)"
 SRC_MIG_PASS="src-mig-$(openssl rand -hex 12)"
-start_pg_cluster "source" "$SRC_PG_PORT"
-provision_ownrmm_db "$SRC_PG_PORT" "$SRC_WEB_PASS" "$SRC_MIG_PASS"
+start_pg_cluster "source" "$SRC_PG_PORT" "$SRC_SUPER_PASS"
+provision_ownrmm_db "$SRC_PG_SOCK" "$SRC_PG_PORT" "$SRC_SUPER_PASS" "$SRC_WEB_PASS" "$SRC_MIG_PASS"
 
-SRC_WEB_URL="postgres://ownrmm_web:${SRC_WEB_PASS}@127.0.0.1:${SRC_PG_PORT}/ownrmm"
-SRC_MIG_URL="postgres://ownrmm_migration:${SRC_MIG_PASS}@127.0.0.1:${SRC_PG_PORT}/ownrmm"
+SRC_WEB_URL="$(pg_socket_url ownrmm_web "$SRC_WEB_PASS" "$SRC_PG_SOCK" "$SRC_PG_PORT" ownrmm)"
+SRC_MIG_URL="$(pg_socket_url ownrmm_migration "$SRC_MIG_PASS" "$SRC_PG_SOCK" "$SRC_PG_PORT" ownrmm)"
 OWNRMM_MIGRATION_DATABASE_URL="$SRC_MIG_URL" "$SERVER_BIN" migrate > /dev/null 2>&1
 
 KEYS_DIR="$WORK/var-lib-ownrmm-keys"
@@ -810,7 +872,8 @@ SITE_A="$(printf '{"name":"Main Site"}' | api_post "/api/v1/tenants/$TENANT_A/si
 DEVICE_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 DEV_KEY_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 DEV_PUB_HEX="$(openssl rand -hex 32)"
-psql -h 127.0.0.1 -p "$SRC_PG_PORT" -U postgres -d ownrmm -v ON_ERROR_STOP=1 -q -c "
+PGHOST="$SRC_PG_SOCK" PGPORT="$SRC_PG_PORT" PGUSER=postgres PGPASSWORD="$SRC_SUPER_PASS" \
+  psql -d ownrmm -v ON_ERROR_STOP=1 -q -c "
   INSERT INTO app.devices (id, tenant_id, site_id, enrolled_at, hostname, os_family, arch, agent_version)
   VALUES ('$DEVICE_ID', '$TENANT_A', '$SITE_A', now(), 'drill-pc-01', 'windows', 'x86_64', '0.1.0');
   INSERT INTO app.device_keys (id, tenant_id, device_id, public_key, created_at)
@@ -860,8 +923,8 @@ OWNRMM_MIGRATION_DATABASE_URL="$SRC_MIG_URL" "$CLI_BIN" backup snapshot "$SRC_DU
 # Capture a second custom dump using ubuntu-vm-backup's exact `pg_dump --format=custom --create` flags
 # while no writes happen between the two dumps so both share the exact same audit chain state.
 UVB_DUMP="$BACKUP_DIR/ownrmm-uvb-create.dump"
-PGHOST=127.0.0.1 PGPORT="$SRC_PG_PORT" PGUSER=postgres \
-  pg_dump --format=custom --create --dbname=ownrmm > "$UVB_DUMP"
+PGHOST="$SRC_PG_SOCK" PGPORT="$SRC_PG_PORT" PGUSER=ownrmm_migration PGPASSWORD="$SRC_MIG_PASS" \
+  pg_dump --format=custom --create --role=ownrmm_owner --dbname=ownrmm > "$UVB_DUMP"
 
 step "Self-contained drill: advance source DB after backup to create measurable RPO"
 sleep 1
@@ -885,14 +948,16 @@ run_artifact_drill \
   "$REF_ANCHOR"
 
 step "Self-contained drill: verify ubuntu-vm-backup --create custom dump restores cleanly via --schema=app"
-UVB_PG_PORT="$(free_port)"
+UVB_PG_SOCK="$PG_CLUSTER_BASE/uvbcheck-sock"
+UVB_PG_PORT="5432"
+UVB_SUPER_PASS="uvb-super-$(openssl rand -hex 24)"
 UVB_WEB_PASS="uvb-web-$(openssl rand -hex 12)"
 UVB_MIG_PASS="uvb-mig-$(openssl rand -hex 12)"
-start_pg_cluster "uvbcheck" "$UVB_PG_PORT"
-provision_ownrmm_db "$UVB_PG_PORT" "$UVB_WEB_PASS" "$UVB_MIG_PASS"
-PGHOST=127.0.0.1 PGPORT="$UVB_PG_PORT" PGUSER=postgres \
-  pg_restore --schema=app --no-comments --exit-on-error -d ownrmm "$UVB_DUMP"
-UVB_MIG_URL="postgres://ownrmm_migration:${UVB_MIG_PASS}@127.0.0.1:${UVB_PG_PORT}/ownrmm"
+start_pg_cluster "uvbcheck" "$UVB_PG_PORT" "$UVB_SUPER_PASS"
+provision_ownrmm_db "$UVB_PG_SOCK" "$UVB_PG_PORT" "$UVB_SUPER_PASS" "$UVB_WEB_PASS" "$UVB_MIG_PASS"
+PGHOST="$UVB_PG_SOCK" PGPORT="$UVB_PG_PORT" PGUSER=ownrmm_migration PGPASSWORD="$UVB_MIG_PASS" \
+  pg_restore --schema=app --no-owner --role=ownrmm_owner --no-comments --exit-on-error -d ownrmm "$UVB_DUMP"
+UVB_MIG_URL="$(pg_socket_url ownrmm_migration "$UVB_MIG_PASS" "$UVB_PG_SOCK" "$UVB_PG_PORT" ownrmm)"
 OWNRMM_MIGRATION_DATABASE_URL="$UVB_MIG_URL" \
   "$CLI_BIN" audit verify --anchor "$SRC_ANCHOR" --max-anchor-age-secs "$MAX_ANCHOR_AGE_SECS" > /dev/null
 OWNRMM_MIGRATION_DATABASE_URL="$UVB_MIG_URL" OWNRMM_SEALING_KEYS="$LOADED_SEALING_KEYS" \
@@ -922,12 +987,14 @@ OLD_SESSION_STATUS="$(curl_with_proxy_mark "$DRILL_OP_MARK" -sS -o /dev/null -w 
   -H "cookie: $SESSION_COOKIE" "http://127.0.0.1:$ACT_OP_PORT/api/v1/session")"
 [[ "$OLD_SESSION_STATUS" == "401" ]] || die "expected 401 for pre-backup session, got $OLD_SESSION_STATUS"
 
-JOB_STATE="$(psql -h 127.0.0.1 -p "$DRILL_SCRATCH_PG_PORT" -U postgres -d ownrmm -XAtc \
-  "SELECT state || ':' || (secret_env_sealed IS NULL)::text FROM app.jobs WHERE id = '$JOB_ID'")"
+JOB_STATE="$(PGHOST="$DRILL_SCRATCH_PG_SOCK" PGPORT="$DRILL_SCRATCH_PG_PORT" PGUSER=postgres PGPASSWORD="$DRILL_SCRATCH_PG_SUPER_PASS" \
+  psql -d ownrmm -XAtc \
+    "SELECT state || ':' || (secret_env_sealed IS NULL)::text FROM app.jobs WHERE id = '$JOB_ID'")"
 [[ "$JOB_STATE" == "lost:true" ]] || die "unexpected restored job state: $JOB_STATE"
 
-DELIVERY_COUNT="$(psql -h 127.0.0.1 -p "$DRILL_SCRATCH_PG_PORT" -U postgres -d ownrmm -XAtc \
-  "SELECT count(*) FROM app.alert_deliveries")"
+DELIVERY_COUNT="$(PGHOST="$DRILL_SCRATCH_PG_SOCK" PGPORT="$DRILL_SCRATCH_PG_PORT" PGUSER=postgres PGPASSWORD="$DRILL_SCRATCH_PG_SUPER_PASS" \
+  psql -d ownrmm -XAtc \
+    "SELECT count(*) FROM app.alert_deliveries")"
 [[ "$DELIVERY_COUNT" == "0" ]] || die "expected 0 alert_deliveries during isolated drill, got $DELIVERY_COUNT"
 stop_pid "$ACT_PID"
 echo "ok: pre-backup session rejected (401), unfinished job lost/erased, 0 outbound deliveries"
@@ -1070,7 +1137,8 @@ PY
   NEG_STATE="$WORK/neg-state"
   "$CLI_BIN" restore arm-quarantine --state-dir "$NEG_STATE" > /dev/null
   OWNRMM_MIGRATION_DATABASE_URL="$UVB_MIG_URL" "$CLI_BIN" restore quarantine-db > /dev/null
-  SEQ_BEFORE="$(psql -h 127.0.0.1 -p "$UVB_PG_PORT" -U postgres -d ownrmm -XAtc 'SELECT seq FROM app.platform_audit_chain_head')"
+  SEQ_BEFORE="$(PGHOST="$UVB_PG_SOCK" PGPORT="$UVB_PG_PORT" PGUSER=postgres PGPASSWORD="$UVB_SUPER_PASS" \
+    psql -d ownrmm -XAtc 'SELECT seq FROM app.platform_audit_chain_head')"
 
   set +e
   OWNRMM_MIGRATION_DATABASE_URL="$UVB_MIG_URL" OWNRMM_SEALING_KEYS="$LOADED_SEALING_KEYS" \
@@ -1081,7 +1149,8 @@ PY
   set -e
   [[ "$rc" == "1" ]] || die "neg 3c (stale anchor restore release): expected exit 1, got $rc"
   [[ -f "$NEG_STATE/quarantine.json" ]] || die "neg 3c: quarantine.json was removed despite stale anchor!"
-  SEQ_AFTER="$(psql -h 127.0.0.1 -p "$UVB_PG_PORT" -U postgres -d ownrmm -XAtc 'SELECT seq FROM app.platform_audit_chain_head')"
+  SEQ_AFTER="$(PGHOST="$UVB_PG_SOCK" PGPORT="$UVB_PG_PORT" PGUSER=postgres PGPASSWORD="$UVB_SUPER_PASS" \
+    psql -d ownrmm -XAtc 'SELECT seq FROM app.platform_audit_chain_head')"
   [[ "$SEQ_BEFORE" == "$SEQ_AFTER" ]] || die "neg 3c: platform audit seq changed during blocked release"
   echo "ok    negative 3: stale & future-skewed anchor -> exit 1 on audit verify & restore release (quarantine stayed armed)"
 
@@ -1139,7 +1208,8 @@ h = hashlib.sha256(b"ownrmm.v1.audit\x00" + (b"\x00" * 32) + canonical).hexdiges
 print(h)
 PY
 )"
-  psql -h 127.0.0.1 -p "$UVB_PG_PORT" -U postgres -d ownrmm -v ON_ERROR_STOP=1 -q -c "
+  PGHOST="$UVB_PG_SOCK" PGPORT="$UVB_PG_PORT" PGUSER=postgres PGPASSWORD="$UVB_SUPER_PASS" \
+    psql -d ownrmm -v ON_ERROR_STOP=1 -q -c "
     UPDATE app.audit_events
     SET id = encode(substring(decode('$REWRITTEN_HASH', 'hex') FROM 1 FOR 16), 'hex')::uuid,
         time_ms = 1800000000999, actor_kind = 'system', actor_id = NULL,

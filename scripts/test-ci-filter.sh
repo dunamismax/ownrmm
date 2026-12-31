@@ -56,17 +56,18 @@ expect_jobs "docs, specs, decisions, roadmap and prose license notes" "$nothing"
 expect_jobs "scoped manuals inside crates and web" "$nothing" crates/ownrmm-db/AGENTS.md crates/ownrmm-server/AGENTS.md crates/ownrmm-agent/AGENTS.md web/AGENTS.md
 expect_jobs "no path at all" "$nothing" ""
 
-# Server/CLI/DB/Policy only: rust + server, never agent-windows.
+# Server/CLI/DB only: rust + server, never agent-windows.
 expect_jobs "a server source file does not start agent-windows" "true true false false false" crates/ownrmm-server/src/main.rs
 expect_jobs "a cli source file does not start agent-windows" "true true false false false" crates/ownrmm-cli/src/main.rs
 expect_jobs "a db crate manifest does not start agent-windows" "true true false false false" crates/ownrmm-db/Cargo.toml
 expect_jobs "a migration does not start agent-windows" "true true false false false" crates/ownrmm-db/migrations/0001_tenants.sql
 expect_jobs "sqlx offline metadata does not start agent-windows" "true true false false false" .sqlx/query-abc.json
 expect_jobs "the provisioning templates do not start agent-windows" "true true false false false" crates/ownrmm-db/provision/cluster.sql
-expect_jobs "the pure policy crate runs Rust gates and server tests without starting agent-windows" "true true false false false" crates/ownrmm-policy/src/lib.rs
-expect_jobs "policy backup and export modules do not start agent-windows" "true true false false false" crates/ownrmm-policy/src/backup.rs crates/ownrmm-policy/src/export_csv.rs
-expect_jobs "the policy crate manifest does not start agent-windows" "true true false false false" crates/ownrmm-policy/Cargo.toml
-expect_jobs "a pure policy crate's clippy settings do not start agent-windows" "true true false false false" crates/ownrmm-policy/clippy.toml
+# Pure policy crate: linked directly into ownrmm-agent.exe, so it starts agent-windows too (SR-040).
+expect_jobs "the pure policy crate runs Rust gates, server tests, and agent-windows" "true true true false false" crates/ownrmm-policy/src/lib.rs
+expect_jobs "policy backup and export modules start agent-windows" "true true true false false" crates/ownrmm-policy/src/backup.rs crates/ownrmm-policy/src/export_csv.rs
+expect_jobs "the policy crate manifest starts agent-windows" "true true true false false" crates/ownrmm-policy/Cargo.toml
+expect_jobs "a pure policy crate's clippy settings start agent-windows" "true true true false false" crates/ownrmm-policy/clippy.toml
 
 # Agent-only: rust + agent, never console-server.
 expect_jobs "an agent source file does not start console-server" "true false true false false" crates/ownrmm-agent/src/main.rs
@@ -114,6 +115,8 @@ expect_jobs "the PE header reader's test, which only the ops job runs" "false fa
 expect_jobs "the script the agent builds run" "false false true false true" scripts/ci-agent-build.sh
 expect_jobs "the script that builds the operator's tool" "true false false false true" scripts/ci-cli-build.sh
 expect_jobs "the check for the development release key" "true false true false true" scripts/agent-trusts-no-dev-key.sh
+expect_jobs "the release binary hygiene scanner starts rust, agent, and ops" "true false true false true" scripts/check-binary-hygiene.sh
+expect_jobs "the Caddy template starts web (header parity spec) and ops" "false false false true true" deploy/ownrmm-server.caddy.template
 expect_jobs "the PE import reader, which those builds run" "true false true false true" scripts/pe-imports.sh
 expect_jobs "the PE import reader's test, which only the ops job runs" "false false false false true" scripts/test-pe-imports.sh
 expect_jobs "the check of the test database's version, which each job with the service runs" "true true false false true" scripts/ci-postgres-version.sh
@@ -715,16 +718,17 @@ else
   printf '      %s\n' "${missing//$'\n'/$'\n'      }"
 fi
 
-# Every file embedded by ownrmm-proto, ownrmm-agent-core, or ownrmm-agent must
-# also start `agent` (or `everything`), except explicitly audited test-only
-# inputs that are never compiled into ownrmm-agent.exe (`docs/deploying.md` in
-# ownrmm-proto/src/manifest.rs tests and `web/src/lib/api/types.ts` in
-# ownrmm-proto/src/api.rs tests).
+# Every file embedded by ownrmm-proto, ownrmm-policy, ownrmm-agent-core, or ownrmm-agent
+# must also start `agent` (or `everything`), except explicitly audited test-only inputs
+# that are never compiled into ownrmm-agent.exe (`docs/deploying.md` in
+# ownrmm-proto/src/manifest.rs tests, `web/src/lib/api/types.ts` in
+# ownrmm-proto/src/api.rs tests, and `docs/spec/remote-access-catalog.md` in
+# ownrmm-policy/src/remote_access.rs tests).
 embedded_agent_gaps() {
   local root="$1" kind path where candidates candidate rule
   while IFS=$'\t' read -r kind path where; do
     case "$where" in
-      crates/ownrmm-proto/* | crates/ownrmm-agent-core/* | crates/ownrmm-agent/*) ;;
+      crates/ownrmm-proto/* | crates/ownrmm-policy/* | crates/ownrmm-agent-core/* | crates/ownrmm-agent/*) ;;
       *) continue ;;
     esac
     case "$kind" in
@@ -738,7 +742,7 @@ embedded_agent_gaps() {
     esac
     while IFS=$'\t' read -r rule candidate; do
       case "$candidate" in
-        docs/deploying.md | web/src/lib/api/types.ts) continue ;;
+        docs/deploying.md | web/src/lib/api/types.ts | docs/spec/remote-access-catalog.md) continue ;;
       esac
       case " $rule " in
         *" agent "* | " everything ") ;;

@@ -179,13 +179,24 @@ sys.exit(1)
 PY
 }
 
+# Escape backslash and double quote for curl --config double-quoted string values (`TM-47`, `SR-041`).
+curl_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
+
 # Send an HTTP request via curl passing proxy mark via stdin (--config -) so no secret appears on argv.
 probe_http() {
   local method="$1" url="$2" mark="$3" out_body="$4" extra_header="${5:-}"
-  local cfg
-  cfg="$(printf 'request = "%s"\nheader = "x-ownrmm-proxy: %s"\nheader = "x-ownrmm-client-address: 127.0.0.1"\n' "$method" "$mark")"
+  local esc_method esc_mark esc_extra cfg
+  esc_method="$(curl_escape "$method")"
+  esc_mark="$(curl_escape "$mark")"
+  cfg="$(printf 'request = "%s"\nheader = "x-ownrmm-proxy: %s"\nheader = "x-ownrmm-client-address: 127.0.0.1"\n' "$esc_method" "$esc_mark")"
   if [[ -n "$extra_header" ]]; then
-    cfg="${cfg}$(printf 'header = "%s"\n' "$extra_header")"
+    esc_extra="$(curl_escape "$extra_header")"
+    cfg="${cfg}$(printf 'header = "%s"\n' "$esc_extra")"
   fi
   printf '%s' "$cfg" | curl -sS -o "$out_body" -w '%{http_code}' --max-time 5 --config - "$url"
 }
@@ -399,7 +410,9 @@ cmd_cutover() {
 
   # --- 1. Preflight checks (BEFORE staging, dumping, migrating, or touching incumbent). ---
   step "$CURRENT_STEP"
-  [[ -f "$candidate/COMMIT" && -f "$candidate/release.sha256" && -d "$candidate/$RELEASE_DIR" ]] \
+  [[ ! -L "$candidate" && -d "$candidate" && ! -L "$candidate/$RELEASE_DIR" && -d "$candidate/$RELEASE_DIR" ]] \
+    || die 'candidate directory or release path is missing or a symbolic link'
+  [[ ! -L "$candidate/COMMIT" && -f "$candidate/COMMIT" && ! -L "$candidate/release.sha256" && -f "$candidate/release.sha256" ]] \
     || die 'candidate directory is incomplete; run deploy/update.sh prepare first'
   local commit
   commit="$(cat "$candidate/COMMIT")"
@@ -432,12 +445,20 @@ cmd_cutover() {
   local release="$SRV/releases/$commit"
   mkdir -p "$SRV/releases"
   if [[ -d "$release" ]]; then
+    [[ ! -L "$release" ]] || die "$release must not be a symbolic link"
+    [[ -z "$(find "$release" -type l -print)" ]] || die "$release contains a symbolic link"
     sha256_check "$release" "$candidate/release.sha256" || die "$release exists with different content"
     [[ "$(cd "$release" && find . -type f | wc -l | tr -d ' ')" == "$(wc -l < "$candidate/release.sha256" | tr -d ' ')" ]] \
       || die "$release exists with extra files"
   else
+    [[ ! -L "$release" ]] || die "$release must not be a symbolic link"
     rm -rf "$release.staging"
     cp -a "$candidate/$RELEASE_DIR" "$release.staging"
+    # Reject symlinks BEFORE root chown/chmod/sha256_check (`TM-47`, `TM-56`, `SR-041`).
+    if [[ -L "$release.staging" || -n "$(find "$release.staging" -type l -print)" ]]; then
+      rm -rf "$release.staging"
+      die 'staged release must hold no symbolic link'
+    fi
     if [[ "$REHEARSAL" != "1" ]]; then
       chown -R root:root "$release.staging"
       chmod -R u=rwX,go=rX "$release.staging"
@@ -446,7 +467,9 @@ cmd_cutover() {
         "$release.staging/deploy/check-ownrmm-health.sh"
     fi
     sha256_check "$release.staging" "$candidate/release.sha256" || die 'staged release checksum mismatch'
-    mv "$release.staging" "$release"
+    if ! mv -T "$release.staging" "$release" 2> /dev/null; then
+      mv "$release.staging" "$release"
+    fi
   fi
   echo "staged: $release"
 

@@ -194,6 +194,11 @@ else
   ./scripts/agent-trusts-no-dev-key.sh "$exe"
 fi
 
+# `TM-1` / `SR-001`, `TM-8`: scan the release binary for forbidden tokens,
+# private keys, database credentials, dev release keys, and dev-ca markers.
+./scripts/check-binary-hygiene.sh --self-test
+./scripts/check-binary-hygiene.sh --program agent "$exe"
+
 imports="-"
 if [[ "$windows" == yes ]]; then
   machine="$(./scripts/pe-machine.sh "$exe")"

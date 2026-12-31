@@ -34,7 +34,13 @@ done
 [[ "$name" == *-msi-* ]] && files=(ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1 make-transform.ps1 Msi.cs)
 [[ "$name" == ownrmm-agent-x86_64-pc-windows-msvc-windows-latest ]] && files=(ownrmm-agent.exe ownrmm-agent.THIRD-PARTY-NOTICES.txt)
 [[ "$name" == ownrmm-cli-* ]] && files=(ownrmm-cli.exe ownrmm-cli.THIRD-PARTY-NOTICES.txt)
-for file in "${files[@]}"; do cp "$WORLD/ci/$file" "$dir/$file"; done
+for file in "${files[@]}"; do
+  if [[ -L "$WORLD/ci/$file" ]]; then
+    cp -P "$WORLD/ci/$file" "$dir/$file"
+  else
+    cp "$WORLD/ci/$file" "$dir/$file"
+  fi
+done
 STUB
 cat > "$tmp/bin/ssh" << 'STUB'
 #!/usr/bin/env bash
@@ -56,7 +62,7 @@ if [[ -e "$WORLD/changes-on-the-way" ]]; then echo x >> "$to"; fi
 STUB
 chmod +x "$tmp/bin/"*
 
-cp scripts/compare-release.sh scripts/agent-trusts-no-dev-key.sh "$tmp/repo/scripts/"
+cp scripts/compare-release.sh scripts/agent-trusts-no-dev-key.sh scripts/check-binary-hygiene.sh "$tmp/repo/scripts/"
 g() { git -C "$tmp/repo" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
 g init -q -b main
 echo artifacts > "$tmp/repo/.gitignore"
@@ -139,6 +145,28 @@ refuses "does not say its version and its keys" --keys "$A,$B" "$commit" pc
 fresh
 echo "$NOTICE" | tee -a "$WORLD/ci/ownrmm-agent.exe" >> "$WORLD/pc/ownrmm-agent.exe"
 refuses "for a lab" --keys "$A,$B" "$commit" pc
+
+# SR-041 & SR-001: symlinked CI artifact, malformed/multi-line version, and binary-hygiene violation.
+fresh
+mv "$WORLD/ci/ownrmm-agent.exe" "$WORLD/ci/ownrmm-agent.real"
+ln -s "$WORLD/ci/ownrmm-agent.real" "$WORLD/ci/ownrmm-agent.exe"
+refuses "missing or not a regular file" --keys "$A,$B" "$commit" pc
+
+fresh
+printf 'release version 1.4.0\nrelease version 1.4.1\nrelease trusted release keys: 2 %s %s\n' "$A" "$B" > "$WORLD/said"
+refuses "not a single X.Y.Z line" --keys "$A,$B" "$commit" pc
+
+fresh
+printf 'release version 1.4.0-rc1\nrelease trusted release keys: 2 %s %s\n' "$A" "$B" > "$WORLD/said"
+refuses "not a single X.Y.Z line" --keys "$A,$B" "$commit" pc
+
+fresh
+printf 'ownrmm-enroll-v1.%s\n' "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop0" | tee -a "$WORLD/ci/ownrmm-agent.exe" >> "$WORLD/pc/ownrmm-agent.exe"
+refuses "ownrmm-agent.exe failed binary hygiene scan" --keys "$A,$B" "$commit" pc
+
+fresh
+printf 'ownrmm-enroll-v1.%s\n' "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop0" | tee -a "$WORLD/ci/ownrmm-cli.exe" >> "$WORLD/pc/ownrmm-cli.exe"
+refuses "ownrmm-cli.exe failed binary hygiene scan" --keys "$A,$B" "$commit" pc
 
 fresh
 : > "$WORLD/run"

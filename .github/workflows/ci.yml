@@ -133,6 +133,9 @@ jobs:
       - name: Test the isolated off-host restore drill offline
         run: ./scripts/test-restore-drill.sh
 
+      - name: Test the release binary hygiene scanner
+        run: ./scripts/check-binary-hygiene.sh --self-test
+
   rust-linux:
     name: Rust gate (Linux)
     needs: filter

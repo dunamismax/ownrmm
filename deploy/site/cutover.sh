@@ -13,7 +13,10 @@ set -Eeuo pipefail
 source "$(dirname "$0")/common.sh"
 require_lock
 candidate=${1:?usage: cutover.sh CANDIDATE_DIRECTORY}
-[[ -f $candidate/COMMIT && -f $candidate/release.sha256 && -d $candidate/$RELEASE_DIR ]] || die 'run deploy/site/prepare.sh first'
+[[ ! -L "$candidate" && -d "$candidate" && ! -L "$candidate/$RELEASE_DIR" && -d "$candidate/$RELEASE_DIR" ]] \
+  || die 'candidate directory or release path is missing or a symbolic link'
+[[ ! -L "$candidate/COMMIT" && -f "$candidate/COMMIT" && ! -L "$candidate/release.sha256" && -f "$candidate/release.sha256" ]] \
+  || die 'run deploy/site/prepare.sh first'
 commit=$(cat "$candidate/COMMIT")
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || die 'COMMIT is not a commit id'
 [[ $(cat "$candidate/$RELEASE_DIR/REVISION") == "$commit" ]] || die 'the prepared REVISION does not match COMMIT'
@@ -36,11 +39,19 @@ step "$current_step"
 release=$SRV/releases/$commit
 install -d -m 0755 -o root -g root "$SRV" "$SRV/releases"
 if [[ -d $release ]]; then
+  [[ ! -L "$release" ]] || die "$release must not be a symbolic link"
+  [[ -z "$(find "$release" -type l -print)" ]] || die "$release contains a symbolic link"
   (cd "$release" && sha256sum --quiet -c "$candidate/release.sha256") || die "$release exists with different content"
   [[ $(cd "$release" && find . -type f | wc -l) == $(wc -l < "$candidate/release.sha256") ]] || die "$release exists with extra files"
 else
+  [[ ! -L "$release" ]] || die "$release must not be a symbolic link"
   rm -rf "$release.staging"
   cp -a "$candidate/$RELEASE_DIR" "$release.staging"
+  # Reject symlinks BEFORE root chown/chmod/sha256sum (`TM-47`, `TM-56`, `SR-041`).
+  if [[ -L "$release.staging" || -n "$(find "$release.staging" -type l -print)" ]]; then
+    rm -rf "$release.staging"
+    die 'the staged release must hold no symbolic link'
+  fi
   chown -R root:root "$release.staging"
   chmod -R u=rwX,go=rX "$release.staging"
   (cd "$release.staging" && sha256sum --quiet -c "$candidate/release.sha256") || die 'the staged release does not match the prepared checksums'

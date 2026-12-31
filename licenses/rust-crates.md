@@ -359,7 +359,7 @@ Never in a release build of any binary: `proptest` is a dev-dependency, and `ts-
 
 ### The fuzz harness
 
-`crates/ownrmm-proto/fuzz/` is outside the workspace, has its own `Cargo.lock`, and is built only by `cargo fuzz` on a developer's machine. Beyond the crates above it uses:
+`crates/ownrmm-proto/fuzz/` and `crates/ownrmm-agent-core/fuzz/` are outside the workspace, each has its own `Cargo.lock`, and both are built only by `cargo fuzz` on a developer's machine (sharing the same external `libfuzzer-sys = "=0.4.13"` harness and adding zero new compiled crates beyond the workspace). Beyond the crates above they use:
 
 | Crate | Version | License | Purpose |
 | --- | --- | --- | --- |

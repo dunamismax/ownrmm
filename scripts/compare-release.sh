@@ -117,7 +117,9 @@ for file in "${FILES[@]}"; do scp -q -O "$pc:$there/out/$file" "$out/own/$file";
 
 different=no
 for file in "${FILES[@]}"; do
-  [[ -s "$out/own/$file" && -s "$out/ci/$file" ]] || fail "$file is missing on one side"
+  [[ -f "$out/own/$file" && ! -L "$out/own/$file" && -s "$out/own/$file" \
+    && -f "$out/ci/$file" && ! -L "$out/ci/$file" && -s "$out/ci/$file" ]] \
+    || fail "$file is missing or not a regular file on one side"
   sum="$(shasum -a 256 "$out/own/$file" | cut -d' ' -f1)"
   # What arrived is what the PC says it built.
   grep -qxF "release file $sum  $file" "$out/build.log" || fail "$file changed on its way from $pc"
@@ -134,8 +136,12 @@ version="$(sed -n 's/^release version //p' "$out/build.log")"
 said="$(sed -n 's/^release trusted release keys: //p' "$out/build.log")"
 echo "Version: $version. Release keys in the program: ${said:-not said}."
 [[ -n "$version" && -n "$said" ]] || fail "the program does not say its version and its keys"
+[[ "$version" != *$'\n'* && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the program's version is not a single X.Y.Z line"
+[[ "$said" != *$'\n'* ]] || fail "the program reported multiple trusted release key lines"
 [[ "$different" == no ]] || fail "CI's files are not what the source gives. $out/build.log has the sums of the tools, and CI's log has them too"
 ./scripts/agent-trusts-no-dev-key.sh "$out/own/ownrmm-agent.exe" || fail "the program is for a lab"
+./scripts/check-binary-hygiene.sh --program agent "$out/own/ownrmm-agent.exe" || fail "ownrmm-agent.exe failed binary hygiene scan"
+./scripts/check-binary-hygiene.sh --program cli "$out/own/ownrmm-cli.exe" || fail "ownrmm-cli.exe failed binary hygiene scan"
 
 on_pc "Remove-Item -LiteralPath \"\$HOME\\$there\" -Recurse -Force" || echo "$there is left over on $pc: delete it." >&2
 

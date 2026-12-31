@@ -40,4 +40,7 @@ machine="$(./scripts/pe-machine.sh "$exe")"
 [[ "$target" == "$machine"-* ]] || fail "$exe is built for $machine, not for $target"
 echo "$exe imports:"
 ./scripts/pe-imports.sh --no-c-runtime "$exe"
+# `TM-1` / `SR-001`: scan the release binary for forbidden tokens, private keys,
+# database credentials, and the development release key seed/public key.
+./scripts/check-binary-hygiene.sh --program cli "$exe"
 echo "cli-build target=$target size_bytes=$(wc -c < "$exe" | tr -d ' ') sha256=$(sha256sum "$exe" | cut -d' ' -f1) notices_sha256=$(sha256sum "$notices" | cut -d' ' -f1)"

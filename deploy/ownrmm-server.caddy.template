@@ -37,12 +37,14 @@
 <agent-host> {
 	import ownrmm-server-headers
 
-	# Outer proxy rate limits keyed by peer address; the server enforces stricter
-	# inner bounds per docs/security.md section 5 (TM-13).
+	# Outer proxy rate limits keyed by peer address ({remote_host}, IPv6 /128); the
+	# server enforces stricter inner Listener::Agent guard bounds keyed by salted IPv6 /64
+	# per docs/security.md section 5 (TM-13, Q-285).
 	rate_limit {
+		# Cover every HTTP method on /v1/agent/enroll (not just POST) so non-POST
+		# floods cannot bypass Caddy's rate limits (TM-13, SR-039).
 		zone ownrmm_agent_enroll {
 			match {
-				method POST
 				path /v1/agent/enroll
 			}
 			key {remote_host}
@@ -89,6 +91,8 @@
 				versions 1.1
 				keepalive 30s
 				keepalive_idle_conns_per_host 16
+				dial_timeout 5s
+				response_header_timeout 60s
 			}
 		}
 	}
@@ -123,7 +127,8 @@
 		respond 403
 	}
 
-	# Outer proxy rate limits for the operator origin (TM-13).
+	# Outer proxy rate limits for the operator origin keyed by peer address ({remote_host},
+	# IPv6 /128); ownrmm-server enforces inner salted IPv6 /64 guard bounds (TM-13, Q-285).
 	rate_limit {
 		zone ownrmm_operator_signin {
 			match {
@@ -157,6 +162,8 @@
 				versions 1.1
 				keepalive 30s
 				keepalive_idle_conns_per_host 16
+				dial_timeout 5s
+				response_header_timeout 60s
 			}
 		}
 	}

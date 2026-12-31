@@ -129,6 +129,30 @@ if command -v pg_restore > /dev/null 2>&1; then
   fi
 fi
 
+# 1b. Static security invariants on deploy/restore-drill.sh (`TM-48`, `TM-34`, `TM-53`, `SR-038`):
+#     Unix-domain socket ONLY (zero TCP listener, zero `-A trust`), mode-0700 socket dir/perms,
+#     and non-superuser `ownrmm_migration --no-owner --role=ownrmm_owner` for every `pg_restore`.
+if grep -Eq -- '-A[[:space:]]+trust|listen_addresses=127\.0\.0\.1|PGUSER=postgres[[:space:]]*\\?$' "$DRILL"; then
+  fail_case "restore-drill.sh must not use -A trust, TCP listen_addresses=127.0.0.1, or superuser pg_restore"
+else
+  pass_case "restore-drill.sh has zero -A trust, zero TCP listen_addresses, and zero superuser pg_restore"
+fi
+# shellcheck disable=SC2016 # matching the literal variable name in restore-drill.sh
+if grep -qF "listen_addresses = ''" "$DRILL" \
+  && grep -qF "unix_socket_permissions = 0700" "$DRILL" \
+  && grep -qF 'chmod 0700 "$sock_dir"' "$DRILL" \
+  && grep -qF -- "-A scram-sha-256" "$DRILL"; then
+  pass_case "restore-drill.sh enforces Unix-socket-only (listen_addresses=''), 0700 socket dir/perms, and SCRAM-SHA-256"
+else
+  fail_case "restore-drill.sh missing Unix-socket-only, 0700 socket dir/perms, or SCRAM-SHA-256 hardening"
+fi
+if grep -qF -- "PGUSER=ownrmm_migration" "$DRILL" \
+  && grep -qF -- "pg_restore --schema=app --no-owner --role=ownrmm_owner" "$DRILL"; then
+  pass_case "restore-drill.sh runs pg_restore as non-superuser ownrmm_migration --no-owner --role=ownrmm_owner"
+else
+  fail_case "restore-drill.sh must run pg_restore as non-superuser ownrmm_migration --no-owner --role=ownrmm_owner"
+fi
+
 # 2. Offline RPO anchor comparison checks (`MT-323.2`).
 RPO_OUT="$SCRATCH/rpo.out"
 if "$DRILL" --rpo-only --anchor "$ANCHOR_A" --reference-anchor "$ANCHOR_B" > "$RPO_OUT" 2> "$SCRATCH/rpo.err"; then
