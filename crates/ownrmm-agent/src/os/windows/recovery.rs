@@ -318,6 +318,11 @@ fn open_service(name: &str, access: u32) -> Result<Service, u32> {
     Ok(Service { _manager: manager, handle })
 }
 
+/// Query only, without retaining a service handle across a Windows Installer transaction (PK-44).
+pub(super) fn service_status(name: &str) -> Result<SERVICE_STATUS_PROCESS, u32> {
+    open_service(name, SERVICE_QUERY_STATUS)?.status()
+}
+
 impl Service {
     fn status(&self) -> Result<SERVICE_STATUS_PROCESS, u32> {
         let mut status = SERVICE_STATUS_PROCESS::default();

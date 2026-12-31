@@ -208,14 +208,14 @@ impl Drop for Environment {
 }
 
 /// An attribute list that puts the new process in one job from its first moment (`WU-85`, item 4).
-struct InJob {
+pub(super) struct InJob {
     list: Vec<usize>,
     /// The list points at this.
     _job: Box<HANDLE>,
 }
 
 impl InJob {
-    fn new(job: &OwnedHandle) -> Option<Self> {
+    pub(super) fn new(job: &OwnedHandle) -> Option<Self> {
         let mut bytes = 0;
         // SAFETY: only asks for the size.
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut bytes) };
@@ -241,7 +241,7 @@ impl InJob {
         (ok != 0).then_some(this)
     }
 
-    fn raw(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    pub(super) fn raw(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.list.as_mut_ptr().cast()
     }
 }

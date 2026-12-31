@@ -14,6 +14,7 @@ pub mod event_log;
 pub mod handle;
 pub mod hold;
 pub mod inspect;
+pub(crate) mod install_msi;
 pub mod inventory;
 pub mod inventory_net_accounts;
 pub mod inventory_readiness;

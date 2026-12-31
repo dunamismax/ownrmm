@@ -39,6 +39,29 @@ msiexec /i ownrmm-agent-x64.msi /qn SERVERHOST=agent.example.com
 - **The input is used once** and erased when the install succeeds. After a failure it stays for the next try. A job that gives up has to delete it (`write-input.ps1 -Remove`; `install-agent.ps1` does so by itself).
 - **Start it from an administrator's own prompt.** The settings are not passed on from a double-click or a prompt without administrator rights, because a standard user could then choose the server.
 
+## Native deployment job and recovery
+
+The local `install-msi` command is for an explicitly permitted LocalSystem job on x64 Windows ([PK-39 through PK-46](../../../docs/spec/installer.md#4d-a-native-windows-job-for-the-same-msi)). **Native proof and release verification are still pending.** Do not use it on a fleet. A policy refusal ends the affected operation. Never use this entry to attempt refused content.
+
+Before supplying a token, verify independent permission for the job, launcher, MSI and installed code. Exclude all other provisioning tools. Verify both staged files against the independently authenticated release and protect them from replacement through confirmed completion, including after launcher death. Use a protected local directory on `C:` outside the installed program and state trees, with trusted owners and protected ancestors. Use ordinary ASCII path components without aliases, percent signs, trailing dots or trailing spaces. Keep the package path under 260 characters. The launcher can check the adjacent package. It cannot authenticate itself.
+
+The staged `ownrmm-agent.exe` takes exactly these options, with no extra paths or properties.
+
+```text
+install-msi --server-host <lower-case DNS host> --sha256 <64 hex digits> --trust <complete independent SI-6 text> --token-variable OwnRMMToken
+```
+
+Only the masked, site-specific process variable `OwnRMMToken` supplies the one-use token. Never substitute its value in the command. The adjacent file must be `ownrmm-agent-x64.msi`. Keep a protected, independent dispatch record before submission. Record no secrets. Require the actual launcher result, confirmed Windows Installer completion and `cleanup=clear`. A denied start has no launcher result. Exit 1 means refusal, failure or uncertainty. After MSI success, 0 means authenticated, 2 means explicit enrollment refusal and 3 means no reliable verdict. Never send a replacement token based on 3. A required restart is reported separately.
+
+### If a job stops or its result is missing
+
+The launcher creates one protected file, `C:\ProgramData\OwnRMM-install.pending`, with no sharing. It holds that file by handle and never takes over a prior entry. This file sits outside the agent folders so an ordinary repair, removal, rollback or restart cannot discard it. A failed transaction, uncertain result, evidence mismatch or broken result stream can leave the reservation in place. Only the independent dispatch record can detect a result lost after the launcher wrote it. A missing record, a missing result, `cleanup=unconfirmed`, a request to reconcile or any remaining reservation blocks acceptance and further dispatch regardless of exit code.
+
+1. Stop and preserve the evidence and staging directory. Revoke a potentially exposed token. Do not infer transaction completion from the client process ending. Confirm completion or rollback separately, then verify registered product and sources, installed image, service instance, both removal markers, protected configuration, identity, trust and the waiting token's state.
+2. Check the proved state folder and both `enroll.input.native.tmp` and `enroll.input`. Leave the service's separate waiting copy alone. Follow PK-8, PK-9, PK-14 and PK-42, including the trust exception. Never delete by filename. A prior name, ACL or matching contents cannot establish which job created a file.
+3. **The launcher emits no file identifiers.** Recovery in place needs independent protected evidence from the time of creation that binds this job to each remaining file's volume and file ID. Without that evidence, keep the machine on hold. A disposable guest may instead return to an approved clean snapshot only after any evidence hold has been released. The designated Datto guest requires separate owner approval for reset.
+4. Only after reconciliation, an authorized administrator can check the reservation through an exclusive no-follow handle. Require no active launcher, the original volume and file ID, exact local path and trusted ancestors, a single regular file without links, Administrators owner, protected DACL for SYSTEM and Administrators only, and exactly `OwnRMM install-msi v1` followed by CRLF. On any uncertainty or unrelated object, preserve it and stop. Remove only the proven reservation through that same handle. Confirm absence separately from access failure before considering another job.
+
 ## Group Policy
 
 Group Policy can install the package on the PCs of a domain. It has no command line and nobody on the PC, so the settings come in a **transform**, and a **startup script** brings the token.

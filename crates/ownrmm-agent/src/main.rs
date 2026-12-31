@@ -56,7 +56,7 @@ use ownrmm_proto::manifest::trusted_release_keys;
 use ownrmm_proto::uninstall::{DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UninstallActorReport, UninstallMechanism};
 
 /// Agent version compiled into this binary (`PR-17`).
-const AGENT_VERSION: Version = Version::new(0, 3, 0);
+const AGENT_VERSION: Version = Version::new(0, 4, 0);
 
 /// A single fresh directory per inventory check. Leave the protected artifacts there for inspection.
 const INVENTORY_CHECK_DIR: &str = r"C:\ProgramData\OwnRMM-Inventory-Check";
@@ -1940,6 +1940,7 @@ fn print_usage() {
          \townrmm-agent reset-identity [--state-dir <dir>] [--service-name <name>] [--enroll-token-stdin] [--restart]\n\
          \townrmm-agent trust show\n\
          \townrmm-agent trust join <trust line> [--yes] [--accept-clock]\n\
+         \townrmm-agent install-msi --server-host <hostname> --sha256 <package hash> --trust <trust line> --token-variable OwnRMMToken (Windows x64 LocalSystem only)\n\
          \townrmm-agent trust new-record <trust line> [--yes] [--accept-clock]\n\
          \townrmm-agent trust leave [--yes]\n\
          \townrmm-agent updates show|keys\n\
@@ -1987,7 +1988,14 @@ fn said(result: Result<String, String>) -> ExitCode {
 fn main() -> ExitCode {
     // The Windows Installer package's own actions (PK-10). Their options are read apart, because no message about them
     // may repeat a value.
-    let args: Vec<String> = env::args().skip(1).collect();
+    // PK-40. An invalid UTF-16 argument must never reach Args' panicking conversion or a diagnostic.
+    let mut raw = env::args_os().skip(1);
+    if raw.next().is_some_and(|first| first == "install-msi") {
+        return os::install_msi::run(raw);
+    }
+    let Ok(args) = env::args_os().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>() else {
+        return ExitCode::FAILURE;
+    };
     if let Some((first, rest)) = args.split_first()
         && first == "msi"
     {

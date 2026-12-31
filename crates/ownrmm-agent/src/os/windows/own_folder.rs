@@ -177,7 +177,7 @@ fn is_inside(folder: &OwnedHandle, file: HANDLE) -> bool {
 }
 
 /// Where the thing that is open is now, with all links resolved.
-fn final_path(handle: HANDLE) -> Option<String> {
+pub(super) fn final_path(handle: HANDLE) -> Option<String> {
     let mut path = [0u16; 1024];
     // SAFETY: `handle` is open and `path` is valid for its length.
     let length = unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), 1024, 0) };
@@ -253,7 +253,7 @@ pub fn forget(root: &Path) {
 /// Makes the folder under a name that nobody can guess, with its proof, moves it into its place, which fails if somebody
 /// was faster, and records it last. So there is never a folder of ours with half a proof, or a second one that the record
 /// would fit.
-fn make(root: &Path) -> Result<(), CustodyError> {
+pub(super) fn make(root: &Path) -> Result<(), CustodyError> {
     let mut name = root.as_os_str().to_owned();
     name.push(format!(".{}", random_hex()?));
     let new = PathBuf::from(name);

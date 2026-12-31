@@ -439,6 +439,11 @@ impl ServiceFileEventLog {
 impl EventLog for ServiceFileEventLog {
     fn record(&self, event: LogEvent) {
         let ts = SystemWallClock.unix_ms();
+        // PK-44. FILETIME can exceed the JSON integer limit. Keep it exact and local to these three events.
+        let instance = || {
+            super::recovery::process(std::process::id())
+                .map_or_else(String::new, |p| format!(r#","pid":{},"created":"{}""#, p.pid, p.created))
+        };
         let line = match event {
             LogEvent::StoreLoaded {
                 has_policy,
@@ -450,17 +455,21 @@ impl EventLog for ServiceFileEventLog {
                 journal_corrupt,
                 inventory_corrupt,
             } => format!(
-                "{{\"ts_ms\":{ts},\"event\":\"store_loaded\",\"has_policy\":{has_policy},\"spooled_results\":{spooled_results},\"journal_entries\":{journal_entries},\"stale_temps_removed\":{stale_temps_removed},\"policy_corrupt\":{policy_corrupt},\"spool_corrupt\":{spool_corrupt},\"journal_corrupt\":{journal_corrupt},\"inventory_corrupt\":{inventory_corrupt}}}\n"
+                "{{\"ts_ms\":{ts},\"event\":\"store_loaded\",\"has_policy\":{has_policy},\"spooled_results\":{spooled_results},\"journal_entries\":{journal_entries},\"stale_temps_removed\":{stale_temps_removed},\"policy_corrupt\":{policy_corrupt},\"spool_corrupt\":{spool_corrupt},\"journal_corrupt\":{journal_corrupt},\"inventory_corrupt\":{inventory_corrupt}{}}}\n",
+                instance()
             ),
             LogEvent::Enrolled { device_id } => {
                 format!("{{\"ts_ms\":{ts},\"event\":\"enrolled\",\"device_id\":\"{device_id}\"}}\n")
             }
-            LogEvent::EnrollmentRefused => format!("{{\"ts_ms\":{ts},\"event\":\"enrollment_refused\"}}\n"),
+            LogEvent::EnrollmentRefused => {
+                format!("{{\"ts_ms\":{ts},\"event\":\"enrollment_refused\"{}}}\n", instance())
+            }
             LogEvent::TlsFailure(cause) => {
                 format!("{{\"ts_ms\":{ts},\"event\":\"tls_failure\",\"cause\":\"{}\"}}\n", cause.code())
             }
             LogEvent::ChannelAuthenticated { session_id, heartbeat_interval_s } => format!(
-                "{{\"ts_ms\":{ts},\"event\":\"channel_authenticated\",\"session_id\":\"{session_id}\",\"heartbeat_interval_s\":{heartbeat_interval_s}}}\n"
+                "{{\"ts_ms\":{ts},\"event\":\"channel_authenticated\",\"session_id\":\"{session_id}\",\"heartbeat_interval_s\":{heartbeat_interval_s}{}}}\n",
+                instance()
             ),
             LogEvent::ChannelEnded { ending, wait_ms } => {
                 format!(

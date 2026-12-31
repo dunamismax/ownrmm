@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-31 · Track O · Windows walkthrough prerequisites (`P1.10`).**
+
+- [One attempt stopped before Step 1.1](docs/community-priorities.md#windows-lab-walkthrough-findings). No console or desktop sign-in, installation, enrollment or policy change.
+- Seven x64 digests matched CI run `52970914442`. The agent imported no C runtime DLLs. The lab helper suite and 38 PE import checks passed.
+- Windows 10 Pro 22H2 x64 (`19045.6466`) reported `Restricted` and Remote Desktop disabled. Step 4B specifies a policy override. Keep existing policy in place.
+- Restored the checkpoint with `reset --no-wait` for an untimed check. `check-clean` passed with Defender on and a separate check found zero detections. The restored checkpoint had one active console session. Verify identity before use. Verified the VM was off after shutdown.
+
 **2026-12-31 · Track P · Native installer contract (`P4.4d`, Q-315).**
 
 - [PK-39 to PK-46](spec/installer.md#4d-a-native-windows-job-for-the-same-msi) specify a LocalSystem-only command in the staged x64 agent. Both parent architectures must use the same MSI and protected input.

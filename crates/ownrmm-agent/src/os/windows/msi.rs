@@ -1142,12 +1142,21 @@ fn input_path(given: &str) -> Result<PathBuf, Refusal> {
 ///
 /// While the handle is open nobody can write to the file, and with `erase` nobody else can open it at all.
 pub(super) fn open_input(path: &Path, erase: bool) -> Result<Option<(OwnedHandle, Vec<u8>)>, Refusal> {
+    open_protected_input(path, erase, true)
+}
+
+/// Native deployment must never change attributes on a file before proving it belongs to this job.
+pub(super) fn open_protected_input(
+    path: &Path,
+    erase: bool,
+    clear_readonly: bool,
+) -> Result<Option<(OwnedHandle, Vec<u8>)>, Refusal> {
     match verify_ancestors(path, true) {
         Ok(()) => {}
         Err(CustodyError::NotFound) => return Ok(None),
         Err(_) => return Err(Refusal::InputNotProtected),
     }
-    if erase {
+    if erase && clear_readonly {
         allow_writing(path);
     }
     let wide = path_to_wide_null(path).map_err(|_| Refusal::InputNotProtected)?;
@@ -1250,7 +1259,16 @@ pub(super) fn erase_input(path: &Path, may_go: &dyn Fn(&EnrollInput) -> bool) ->
         Ok(_) => return Ok(()),
         Err(_) => return Err(Refusal::InputNotErased),
     }
-    let length = u32::try_from(raw.len()).map_err(|_| Refusal::InputNotErased)?;
+    erase_verified(handle, raw.len())
+}
+
+/// Both callers have verified the file on this exclusive handle.
+pub(super) fn erase_verified(handle: OwnedHandle, size: usize) -> Result<(), Refusal> {
+    if size > MAX_ENROLL_INPUT_BYTES {
+        return Err(Refusal::InputNotErased);
+    }
+    let raw = [0u8; MAX_ENROLL_INPUT_BYTES];
+    let length = u32::try_from(size).map_err(|_| Refusal::InputNotErased)?;
     let mut written: u32 = 0;
     // SAFETY: `handle` is open for writing, and `raw` is valid for `length` bytes.
     let written = unsafe {
